@@ -1,0 +1,27 @@
+{
+  "name": "codechisel",
+  "version": "0.1.0",
+  "description": "Run the CodeChisel CLI and MCP server via npx: downloads the checksum-verified prebuilt binary from GitHub Releases.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prathamekad/codechisel.git",
+    "directory": "packages/npm"
+  },
+  "homepage": "https://github.com/prathamekad/codechisel#readme",
+  "keywords": ["ai", "code-quality", "lint", "mcp", "tree-sitter", "refactoring"],
+  "type": "commonjs",
+  "bin": {
+    "codechisel": "bin/codechisel.js"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
