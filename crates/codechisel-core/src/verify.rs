@@ -408,10 +408,10 @@ mod proc_tree {
     }
 
     pub fn prepare(cmd: &mut Command) -> PreSpawn {
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008.
         unsafe {
             cmd.pre_exec(|| {
-                // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008.
-                if unsafe { setpgid(0, 0) } != 0 {
+                if setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
