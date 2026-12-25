@@ -140,7 +140,10 @@ fn release_assets() -> Vec<(String, String)> {
     let mut assets = Vec::new();
     while let Some(line) = lines.next() {
         if let Some(target) = line.strip_prefix("target: ").filter(|t| !t.contains("${{")) {
-            let asset = lines.next().and_then(|l| l.strip_prefix("asset: ")).unwrap();
+            let asset = lines
+                .next()
+                .and_then(|l| l.strip_prefix("asset: "))
+                .unwrap();
             assets.push((target.to_string(), asset.to_string()));
         }
     }
@@ -159,7 +162,8 @@ fn release_publishes_checksums_and_binstall_urls_for_every_archive() {
     assert!(publish.contains("dist/SHA256SUMS.txt"));
     assert!(workflow.contains("permissions:\n  contents: read"));
 
-    let manifest: toml::Table = toml::from_str(&source("crates/codechisel-cli/Cargo.toml")).unwrap();
+    let manifest: toml::Table =
+        toml::from_str(&source("crates/codechisel-cli/Cargo.toml")).unwrap();
     let overrides = manifest["package"]["metadata"]["binstall"]["overrides"]
         .as_table()
         .unwrap();
@@ -170,7 +174,11 @@ fn release_publishes_checksums_and_binstall_urls_for_every_archive() {
             entry["pkg-url"].as_str().unwrap(),
             format!("{{ repo }}/releases/download/v{{ version }}/{asset}")
         );
-        let format = if asset.ends_with(".zip") { "zip" } else { "tgz" };
+        let format = if asset.ends_with(".zip") {
+            "zip"
+        } else {
+            "tgz"
+        };
         assert_eq!(entry["pkg-fmt"].as_str(), Some(format), "{target}");
     }
 }
@@ -245,11 +253,23 @@ fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_script
     assert_eq!(action["runs"]["using"].as_str(), Some("composite"));
     assert_eq!(
         keys(&action["inputs"]),
-        ["version", "base", "mode", "format", "fail-on-findings", "upload-sarif"]
+        [
+            "version",
+            "base",
+            "mode",
+            "format",
+            "fail-on-findings",
+            "upload-sarif"
+        ]
     );
     assert_eq!(
         keys(&action["outputs"]),
-        ["total_findings", "safe_fixable", "diagnostics", "sarif_path"]
+        [
+            "total_findings",
+            "safe_fixable",
+            "diagnostics",
+            "sarif_path"
+        ]
     );
     assert_eq!(
         action["inputs"]["version"]["default"].as_str(),
@@ -261,7 +281,10 @@ fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_script
     for step in steps.iter().filter(|s| !s["run"].is_badvalue()) {
         assert_eq!(step["shell"].as_str(), Some("bash"), "{step:?}");
         let script = step["run"].as_str().unwrap();
-        assert!(!script.contains("${{"), "use env: instead of expressions in scripts:\n{script}");
+        assert!(
+            !script.contains("${{"),
+            "use env: instead of expressions in scripts:\n{script}"
+        );
     }
     let install = scripts[0];
     assert!(install.contains("SHA256SUMS.txt") && install.contains("refusing to run it"));
@@ -269,8 +292,15 @@ fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_script
     for (_, asset) in release_assets() {
         assert!(install.contains(&format!("asset={asset} ;;")), "{asset}");
     }
-    let run = scripts.iter().find(|s| s.contains("codechisel scan")).unwrap();
-    for annotation in [r#"["warning", "SAFE-FIX"]"#, r#"["notice", "DIAGNOSTIC"]"#, r"::\($level) file="] {
+    let run = scripts
+        .iter()
+        .find(|s| s.contains("codechisel scan"))
+        .unwrap();
+    for annotation in [
+        r#"["warning", "SAFE-FIX"]"#,
+        r#"["notice", "DIAGNOSTIC"]"#,
+        r"::\($level) file=",
+    ] {
         assert!(run.contains(annotation), "{annotation}");
     }
     assert_cli_accepts("codechisel scan --base main --format json");
@@ -285,9 +315,14 @@ fn wrapper_packages_and_action_pin_the_workspace_version() {
     assert_eq!(package["version"], version.as_str());
     assert!(package.get("dependencies").is_none());
     let pyproject: toml::Table = toml::from_str(&source("packages/pypi/pyproject.toml")).unwrap();
-    assert_eq!(pyproject["project"]["version"].as_str(), Some(version.as_str()));
     assert_eq!(
-        pyproject["project"]["dependencies"].as_array().map(Vec::len),
+        pyproject["project"]["version"].as_str(),
+        Some(version.as_str())
+    );
+    assert_eq!(
+        pyproject["project"]["dependencies"]
+            .as_array()
+            .map(Vec::len),
         Some(0)
     );
     assert!(
@@ -306,7 +341,166 @@ fn release_renders_homebrew_formula_from_the_published_checksums() {
         .unwrap();
     assert!(sums < render && render < publish.find("dist/codechisel.rb\n").unwrap());
     let template = source("packaging/homebrew/codechisel.rb.tmpl");
-    for (_, asset) in release_assets().iter().filter(|(_, a)| a.ends_with(".tar.gz")) {
-        assert!(template.contains(&format!("{{{{sha256:{asset}}}}}")), "{asset}");
+    for (_, asset) in release_assets()
+        .iter()
+        .filter(|(_, a)| a.ends_with(".tar.gz"))
+    {
+        assert!(
+            template.contains(&format!("{{{{sha256:{asset}}}}}")),
+            "{asset}"
+        );
     }
+}
+const AGENT_PLUGINS: [&str; 4] = ["kiro", "claude-code", "cursor", "codex"];
+
+fn plugin_files(plugin: &str) -> Vec<String> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut pending = vec![root.join("plugin").join(plugin)];
+    let mut files = Vec::new();
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let rel = path.strip_prefix(&root).unwrap();
+                files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Every `codechisel ...` command line in a JSON document's `command`/`args` fields.
+fn json_commands(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(command) = map.get("command").and_then(Value::as_str) {
+                let args = map
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                let line = std::iter::once(command)
+                    .chain(args.filter_map(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push(line);
+            }
+            map.values().for_each(|v| json_commands(v, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| json_commands(v, out)),
+        _ => {}
+    }
+}
+
+fn split_front_matter(text: &str) -> (Yaml, &str) {
+    let rest = text
+        .strip_prefix("---\n")
+        .expect("front matter must be first");
+    let (front, body) = rest.split_once("\n---\n").unwrap();
+    (YamlLoader::load_from_str(front).unwrap().remove(0), body)
+}
+
+#[test]
+fn agent_plugin_files_parse_and_only_reference_real_cli_commands() {
+    let agents_md = source("plugin/antigravity/rules/AGENTS.md");
+    let mut commands = Vec::new();
+    let mut rule_bodies = 0;
+    for plugin in AGENT_PLUGINS {
+        let files = plugin_files(plugin);
+        assert!(files.iter().any(|f| f.ends_with("README.md")), "{plugin}");
+        for file in files {
+            let text = source(&file);
+            if file.ends_with(".json") {
+                let value: Value =
+                    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"));
+                json_commands(&value, &mut commands);
+            } else if file.ends_with(".toml") {
+                let table: toml::Table =
+                    toml::from_str(&text).unwrap_or_else(|e| panic!("{file}: {e}"));
+                let server = &table["mcp_servers"]["codechisel"];
+                let args = server["args"].as_array().unwrap().iter();
+                let line = std::iter::once(server["command"].as_str().unwrap())
+                    .chain(args.map(|a| a.as_str().unwrap()))
+                    .collect::<Vec<_>>();
+                commands.push(line.join(" "));
+            } else if file.ends_with(".mdc") || file.contains("/steering/") {
+                let (front, body) = split_front_matter(&text);
+                assert!(!front.is_badvalue() && !front.is_null(), "{file}");
+                assert_eq!(body, agents_md, "{file}: rules drifted from AGENTS.md");
+                rule_bodies += 1;
+            } else if file.ends_with("AGENTS.md") {
+                assert_eq!(text, agents_md, "{file}: rules drifted from AGENTS.md");
+                rule_bodies += 1;
+            }
+            if file.ends_with(".md") {
+                commands.extend(
+                    text.lines()
+                        .filter(|line| line.starts_with("codechisel "))
+                        .map(str::to_string),
+                );
+            }
+        }
+    }
+    assert_eq!(rule_bodies, 3);
+    let codechisel: Vec<_> = commands
+        .iter()
+        .filter(|c| c.starts_with("codechisel"))
+        .collect();
+    assert!(codechisel.len() >= 8, "{commands:?}");
+    for command in codechisel {
+        assert_cli_accepts(command);
+    }
+}
+
+#[test]
+fn agent_plugin_configs_match_each_host_schema() {
+    let mcp = json!({"mcpServers": {"codechisel": {"command": "codechisel", "args": ["mcp"]}}});
+    for file in [
+        "plugin/kiro/settings/mcp.json",
+        "plugin/claude-code/.mcp.json",
+        "plugin/cursor/.cursor/mcp.json",
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Value>(&source(file)).unwrap(),
+            mcp,
+            "{file}"
+        );
+    }
+
+    let kiro: Value = serde_json::from_str(&source("plugin/kiro/hooks/codechisel.json")).unwrap();
+    assert_eq!(kiro["version"], "v1");
+    let hooks = kiro["hooks"].as_array().unwrap();
+    for (hook, (trigger, event, timeout)) in hooks
+        .iter()
+        .zip([("UserPromptSubmit", "baseline", 10), ("Stop", "stop", 15)])
+    {
+        assert_eq!(hook["trigger"], trigger);
+        assert_eq!(hook["timeout"], timeout);
+        assert_eq!(
+            hook["action"],
+            json!({"type": "command", "command": format!("codechisel hook {event} --format claude-code")})
+        );
+    }
+
+    let claude: Value = serde_json::from_str(&source("plugin/claude-code/settings.json")).unwrap();
+    for (event, command) in [("UserPromptSubmit", "baseline"), ("Stop", "stop")] {
+        let handler = &claude["hooks"][event][0]["hooks"][0];
+        assert_eq!(handler["type"], "command");
+        assert_eq!(
+            handler["command"],
+            format!("codechisel hook {command} --format claude-code")
+        );
+    }
+
+    let (cursor, _) = split_front_matter(&source("plugin/cursor/.cursor/rules/codechisel.mdc"));
+    assert_eq!(cursor["alwaysApply"].as_bool(), Some(false));
+    assert!(cursor["globs"].as_str().unwrap().contains("py"));
+    assert!(!cursor["description"].as_str().unwrap().is_empty());
+    let (steering, _) = split_front_matter(&source("plugin/kiro/steering/codechisel.md"));
+    assert_eq!(steering["inclusion"].as_str(), Some("fileMatch"));
+    let patterns = steering["fileMatchPattern"].as_vec().unwrap();
+    assert!(patterns.iter().any(|p| p.as_str() == Some("**/*.py")));
 }

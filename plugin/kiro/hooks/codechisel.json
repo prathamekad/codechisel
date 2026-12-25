@@ -1,0 +1,25 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "codechisel-baseline",
+      "description": "Record Tier 1 findings already in the working-tree diff so the Stop hook reports only new ones.",
+      "trigger": "UserPromptSubmit",
+      "action": {
+        "type": "command",
+        "command": "codechisel hook baseline --format claude-code"
+      },
+      "timeout": 10
+    },
+    {
+      "name": "codechisel-stop-guard",
+      "description": "Before the agent finishes, hand it any new SAFE-FIX findings it introduced in this session.",
+      "trigger": "Stop",
+      "action": {
+        "type": "command",
+        "command": "codechisel hook stop --format claude-code"
+      },
+      "timeout": 15
+    }
+  ]
+}

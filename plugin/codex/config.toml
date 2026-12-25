@@ -1,0 +1,4 @@
+# Append to ~/.codex/config.toml (or a project .codex/config.toml).
+[mcp_servers.codechisel]
+command = "codechisel"
+args = ["mcp"]
