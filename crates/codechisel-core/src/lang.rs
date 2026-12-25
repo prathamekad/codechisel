@@ -1,6 +1,238 @@
 use crate::error::{ChiselError, Result};
-use crate::model::{ExportSignature, Language};
+use crate::model::{ExportSignature, Finding, Language, UtilitySymbol};
+use crate::rules::{py_rules, ts_rules};
+use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser, Tree};
+
+/// How a language spells comments, so comment rules and the profiler stay grammar-agnostic.
+#[derive(Debug, Clone, Copy)]
+pub struct CommentSyntax {
+    /// Tree-sitter node kinds that hold a comment.
+    pub node_kinds: &'static [&'static str],
+    pub line_prefixes: &'static [&'static str],
+    pub block_delimiters: Option<(&'static str, &'static str)>,
+    /// Conventional start of continuation lines inside a block comment (JSDoc ` * `).
+    pub block_line_prefix: Option<&'static str>,
+    /// Documentation comments are API surface (and may hold doctests), so they are never rewritten.
+    pub doc_prefixes: &'static [&'static str],
+    /// Tools read these comments, so a comment whose body starts with one is never rewritten.
+    pub directive_prefixes: &'static [&'static str],
+    /// A comment starting with one of these turns the rest of its contiguous comment run into
+    /// data that tooling compares verbatim (Go example `// Output:` blocks).
+    pub verbatim_markers: &'static [&'static str],
+}
+
+/// Everything the engine needs to know about one language. Supporting a new language means
+/// implementing this trait in one module and adding a `REGISTRY` entry for its extensions.
+pub trait LanguageAdapter: Sync {
+    fn language(&self) -> Language;
+    fn tree_sitter_language(&self) -> tree_sitter::Language;
+    fn comment_syntax(&self) -> CommentSyntax;
+    /// Unsorted public export signatures; a rewrite that changes them is aborted.
+    fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature>;
+    /// Language-specific AST rules. `existing_utils` only holds utilities from the same
+    /// `LanguageFamily`.
+    fn check_rules(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        findings: &mut Vec<Finding>,
+    );
+    /// Node kinds counted as functions when profiling average function length.
+    fn fn_node_kinds(&self) -> &'static [&'static str];
+    /// `ExportSignature::kind` values the utility index treats as reusable functions.
+    fn export_fn_kinds(&self) -> &'static [&'static str];
+    fn find_symbol_line(&self, source: &str, name: &str) -> Option<usize>;
+    /// 1-indexed lines of comments the language gives meaning beyond prose (such as GoDoc
+    /// on exported declarations). Comment rules never edit them.
+    fn protected_comment_lines(&self, _source: &str, _root: Node<'_>) -> BTreeSet<usize> {
+        BTreeSet::new()
+    }
+}
+
+struct Registration {
+    extensions: &'static [&'static str],
+    adapter: &'static dyn LanguageAdapter,
+}
+
+static REGISTRY: &[Registration] = &[
+    Registration {
+        extensions: &["ts", "mts", "cts"],
+        adapter: &JsTsAdapter(Language::TypeScript),
+    },
+    Registration {
+        extensions: &["tsx"],
+        adapter: &JsTsAdapter(Language::Tsx),
+    },
+    Registration {
+        extensions: &["js", "mjs", "cjs"],
+        adapter: &JsTsAdapter(Language::JavaScript),
+    },
+    Registration {
+        extensions: &["jsx"],
+        adapter: &JsTsAdapter(Language::Jsx),
+    },
+    Registration {
+        extensions: &["py", "pyi"],
+        adapter: &PythonAdapter,
+    },
+];
+
+pub fn adapter_for(language: Language) -> &'static dyn LanguageAdapter {
+    REGISTRY
+        .iter()
+        .map(|entry| entry.adapter)
+        .find(|adapter| adapter.language() == language)
+        .expect("every Language variant has a REGISTRY entry")
+}
+
+/// Expects a lowercase extension without the leading dot.
+pub fn language_for_extension(ext: &str) -> Option<Language> {
+    REGISTRY
+        .iter()
+        .find(|entry| entry.extensions.contains(&ext))
+        .map(|entry| entry.adapter.language())
+}
+
+const JS_COMMENTS: CommentSyntax = CommentSyntax {
+    node_kinds: &["comment"],
+    line_prefixes: &["//"],
+    block_delimiters: Some(("/*", "*/")),
+    block_line_prefix: Some("*"),
+    doc_prefixes: &["/**"],
+    directive_prefixes: &[
+        "@ts-",
+        "eslint-",
+        "prettier-",
+        "biome-",
+        "istanbul",
+        "v8",
+        "c8",
+        "vite-ignore",
+        "webpack",
+    ],
+    verbatim_markers: &[],
+};
+
+const PY_COMMENTS: CommentSyntax = CommentSyntax {
+    node_kinds: &["comment"],
+    line_prefixes: &["#"],
+    block_delimiters: None,
+    block_line_prefix: None,
+    doc_prefixes: &[],
+    directive_prefixes: &[
+        "noqa", "type:", "pylint:", "pyright:", "pragma:", "fmt:", "isort:", "ruff:",
+    ],
+    verbatim_markers: &[],
+};
+
+struct JsTsAdapter(Language);
+
+impl LanguageAdapter for JsTsAdapter {
+    fn language(&self) -> Language {
+        self.0
+    }
+
+    fn tree_sitter_language(&self) -> tree_sitter::Language {
+        match self.0 {
+            Language::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Language::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            _ => tree_sitter_javascript::LANGUAGE.into(),
+        }
+    }
+
+    fn comment_syntax(&self) -> CommentSyntax {
+        JS_COMMENTS
+    }
+
+    fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
+        extract_js_exports(source, root)
+    }
+
+    fn check_rules(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        findings: &mut Vec<Finding>,
+    ) {
+        ts_rules::check_ts(file, source, root, self.0, existing_utils, findings);
+    }
+
+    fn fn_node_kinds(&self) -> &'static [&'static str] {
+        &["function_declaration", "method_definition"]
+    }
+
+    fn export_fn_kinds(&self) -> &'static [&'static str] {
+        &["function"]
+    }
+
+    fn find_symbol_line(&self, source: &str, name: &str) -> Option<usize> {
+        find_declaration_line(source, "function", name)
+    }
+}
+
+struct PythonAdapter;
+
+impl LanguageAdapter for PythonAdapter {
+    fn language(&self) -> Language {
+        Language::Python
+    }
+
+    fn tree_sitter_language(&self) -> tree_sitter::Language {
+        tree_sitter_python::LANGUAGE.into()
+    }
+
+    fn comment_syntax(&self) -> CommentSyntax {
+        PY_COMMENTS
+    }
+
+    fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
+        extract_py_exports(source, root)
+    }
+
+    fn check_rules(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        findings: &mut Vec<Finding>,
+    ) {
+        py_rules::check_py(
+            file,
+            source,
+            root,
+            Language::Python,
+            existing_utils,
+            findings,
+        );
+    }
+
+    fn fn_node_kinds(&self) -> &'static [&'static str] {
+        &["function_definition"]
+    }
+
+    fn export_fn_kinds(&self) -> &'static [&'static str] {
+        &["def"]
+    }
+
+    fn find_symbol_line(&self, source: &str, name: &str) -> Option<usize> {
+        find_declaration_line(source, "def", name)
+    }
+}
+
+/// 1-indexed line of the first `{keyword} {name}` occurrence.
+pub(crate) fn find_declaration_line(source: &str, keyword: &str, name: &str) -> Option<usize> {
+    let pattern = format!("{keyword} {name}");
+    source
+        .lines()
+        .position(|line| line.contains(&pattern))
+        .map(|idx| idx + 1)
+}
 
 pub struct ParsedFile {
     pub tree: Tree,
@@ -10,7 +242,7 @@ pub struct ParsedFile {
 pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
     let mut parser = Parser::new();
     parser
-        .set_language(&language.tree_sitter_language())
+        .set_language(&adapter_for(language).tree_sitter_language())
         .map_err(|e| ChiselError::ParserInit {
             language: language.as_str().to_string(),
             message: e.to_string(),
@@ -56,11 +288,7 @@ pub fn extract_public_exports(
     tree: &Tree,
     language: Language,
 ) -> Vec<ExportSignature> {
-    let mut exports = if language.is_js_like() {
-        extract_js_exports(source, tree.root_node())
-    } else {
-        extract_py_exports(source, tree.root_node())
-    };
+    let mut exports = adapter_for(language).extract_public_exports(source, tree.root_node());
     exports.sort();
     exports
 }
@@ -299,4 +527,58 @@ fn strip_comments_in_sig(text: &str) -> String {
 
 fn normalize_sig(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn all_languages() -> Vec<Language> {
+        let all = [
+            Language::TypeScript,
+            Language::Tsx,
+            Language::JavaScript,
+            Language::Jsx,
+            Language::Python,
+        ];
+        for language in all {
+            // Fails to compile when a variant is added, so `all` cannot silently fall behind.
+            match language {
+                Language::TypeScript
+                | Language::Tsx
+                | Language::JavaScript
+                | Language::Jsx
+                | Language::Python => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    #[test]
+    fn every_language_has_exactly_one_registry_entry() {
+        for language in all_languages() {
+            let entries = REGISTRY
+                .iter()
+                .filter(|entry| entry.adapter.language() == language)
+                .count();
+            assert_eq!(entries, 1, "{language:?}");
+            assert!(parse_source("", language).is_ok(), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn extensions_round_trip_through_the_registry() {
+        for entry in REGISTRY {
+            for ext in entry.extensions {
+                let path = format!("dir/file.{}", ext.to_ascii_uppercase());
+                assert_eq!(
+                    Language::from_path(Path::new(&path)),
+                    Some(entry.adapter.language())
+                );
+            }
+        }
+        assert_eq!(Language::from_path(Path::new("notes.txt")), None);
+        assert_eq!(Language::from_path(Path::new("Makefile")), None);
+    }
 }

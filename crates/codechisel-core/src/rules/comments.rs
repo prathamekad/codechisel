@@ -1,4 +1,4 @@
-use crate::lang::node_text;
+use crate::lang::{CommentSyntax, adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier};
 use crate::rules::standalone_line_span;
 use std::collections::{BTreeMap, BTreeSet};
@@ -129,8 +129,11 @@ pub fn check_comments(
     language: Language,
     findings: &mut Vec<Finding>,
 ) {
+    let adapter = adapter_for(language);
+    let syntax = adapter.comment_syntax();
+    let language_protected_lines = adapter.protected_comment_lines(source, root);
     let mut comment_nodes = Vec::new();
-    collect_comment_nodes_iter(root, &mut comment_nodes);
+    collect_comment_nodes_iter(root, syntax.node_kinds, &mut comment_nodes);
 
     // Map 1-indexed line -> comment body for neighborhood checks (multi-line
     // paragraphs, license borders, ASCII tables, and ✅/❌ paired examples).
@@ -141,37 +144,49 @@ pub fn check_comments(
     for &n in &comment_nodes {
         let raw = node_text(n, source);
         let line = n.start_position().row + 1;
-        if let Some((_, body)) = split_single_line_comment(raw, language) {
+        if let Some((_, body)) = split_single_line_comment(raw, &syntax) {
             let trimmed = body.trim();
             line_bodies.insert(line, trimmed);
             if is_protected_comment(trimmed) {
                 protected_lines.insert(line);
             }
-            if !is_divider_comment(trimmed, language) {
+            if !is_divider_comment(trimmed) {
                 non_divider_comment_lines.insert(line);
             }
         }
     }
+    let verbatim_lines = verbatim_comment_lines(&line_bodies, syntax.verbatim_markers);
 
     for node in comment_nodes {
         let raw = node_text(node, source);
-        if raw.starts_with("/*") || raw.starts_with("#!") {
+        if raw.starts_with("#!")
+            || syntax
+                .block_delimiters
+                .is_some_and(|(open, _)| raw.starts_with(open))
+            || syntax.doc_prefixes.iter().any(|p| raw.starts_with(p))
+        {
             continue;
         }
-        let Some((prefix_len, body)) = split_single_line_comment(raw, language) else {
+        let Some((prefix_len, body)) = split_single_line_comment(raw, &syntax) else {
             continue;
         };
         let trimmed = body.trim();
-        if trimmed.is_empty() || is_protected_comment(trimmed) {
+        if trimmed.is_empty()
+            || is_protected_comment(trimmed)
+            || starts_with_any_ignore_case(trimmed, syntax.directive_prefixes)
+        {
             continue;
         }
 
         let span = Span::from_node(node);
         let line_no = span.start_line;
+        if language_protected_lines.contains(&line_no) || verbatim_lines.contains(&line_no) {
+            continue;
+        }
 
         // Rule 1: Decorative AI divider banners (`// ======`, `# ------`).
         // Never remove license box borders, heading underlines, or ASCII tables.
-        if is_divider_comment(trimmed, language) {
+        if is_divider_comment(trimmed) {
             if is_structural_divider(line_no, &line_bodies, &protected_lines) {
                 continue;
             }
@@ -257,10 +272,10 @@ pub fn check_comments(
 }
 
 /// Iterative tree walk so deeply nested ASTs never overflow the call stack.
-fn collect_comment_nodes_iter<'a>(root: Node<'a>, out: &mut Vec<Node<'a>>) {
+fn collect_comment_nodes_iter<'a>(root: Node<'a>, kinds: &[&str], out: &mut Vec<Node<'a>>) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "comment" {
+        if kinds.contains(&node.kind()) {
             out.push(node);
             continue;
         }
@@ -273,12 +288,36 @@ fn collect_comment_nodes_iter<'a>(root: Node<'a>, out: &mut Vec<Node<'a>>) {
     }
 }
 
-fn split_single_line_comment(raw: &str, language: Language) -> Option<(usize, &str)> {
-    if language.is_js_like() {
-        raw.strip_prefix("//").map(|rest| (2, rest))
-    } else {
-        raw.strip_prefix('#').map(|rest| (1, rest))
+fn split_single_line_comment<'a>(raw: &'a str, syntax: &CommentSyntax) -> Option<(usize, &'a str)> {
+    syntax
+        .line_prefixes
+        .iter()
+        .find_map(|prefix| raw.strip_prefix(prefix).map(|rest| (prefix.len(), rest)))
+}
+
+fn starts_with_any_ignore_case(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+fn verbatim_comment_lines(
+    line_bodies: &BTreeMap<usize, &str>,
+    markers: &[&str],
+) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    for (&line, body) in line_bodies {
+        if lines.contains(&line) || !starts_with_any_ignore_case(body, markers) {
+            continue;
+        }
+        let mut cur = line;
+        while line_bodies.contains_key(&cur) {
+            lines.insert(cur);
+            cur += 1;
+        }
     }
+    lines
 }
 
 fn is_protected_comment(trimmed: &str) -> bool {
@@ -292,7 +331,7 @@ fn is_protected_comment(trimmed: &str) -> bool {
 /// Pure single-character decorative divider (`======`, `------`, `******`, `~~~~~~`).
 /// Rejects internal spaces (e.g. ASCII table `------  -----`) and `#` runs in Python
 /// (which Sphinx-Gallery uses as cell separators).
-fn is_divider_comment(trimmed: &str, language: Language) -> bool {
+fn is_divider_comment(trimmed: &str) -> bool {
     if trimmed.len() < 6 {
         return false;
     }
@@ -300,12 +339,7 @@ fn is_divider_comment(trimmed: &str, language: Language) -> bool {
     let Some(first) = chars.next() else {
         return false;
     };
-    let allowed = if language.is_js_like() {
-        matches!(first, '=' | '-' | '*' | '~' | '_')
-    } else {
-        matches!(first, '=' | '-' | '*' | '~' | '_')
-    };
-    allowed && chars.all(|c| c == first)
+    matches!(first, '=' | '-' | '*' | '~' | '_') && chars.all(|c| c == first)
 }
 
 /// Protects license boxes of any height, doc-block heading underlines, and multi-line comment tables.

@@ -2,7 +2,9 @@ pub mod comments;
 pub mod py_rules;
 pub mod ts_rules;
 
+use crate::lang::adapter_for;
 use crate::model::{Finding, Language, UtilitySymbol};
+use std::borrow::Cow;
 use tree_sitter::Tree;
 
 pub fn analyze_tree(
@@ -17,11 +19,21 @@ pub fn analyze_tree(
 
     comments::check_comments(file, source, root, language, &mut findings);
 
-    if language.is_js_like() {
-        ts_rules::check_ts(file, source, root, language, existing_utils, &mut findings);
-    } else {
-        py_rules::check_py(file, source, root, language, existing_utils, &mut findings);
-    }
+    // A file cannot import a helper from another language family, so adapters never see one.
+    let family = language.family();
+    let same_family: Cow<'_, [UtilitySymbol]> =
+        if existing_utils.iter().all(|u| u.language.family() == family) {
+            Cow::Borrowed(existing_utils)
+        } else {
+            Cow::Owned(
+                existing_utils
+                    .iter()
+                    .filter(|u| u.language.family() == family)
+                    .cloned()
+                    .collect(),
+            )
+        };
+    adapter_for(language).check_rules(file, source, root, &same_family, &mut findings);
 
     findings.sort_by_key(|f| (f.span.start_byte, f.span.end_byte, f.rule_id.clone()));
     findings

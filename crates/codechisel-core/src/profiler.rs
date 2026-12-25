@@ -1,6 +1,6 @@
 use crate::diff::walk_directory;
 use crate::error::{ChiselError, Result};
-use crate::lang::{extract_public_exports, parse_source};
+use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_source};
 use crate::model::{RepoConventions, TargetFile, UtilitySymbol};
 use crate::rules::normalize_symbol_name;
 use std::fs;
@@ -37,23 +37,27 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
             continue;
         }
         files_sampled += 1;
+        let adapter = adapter_for(target.language);
+        let syntax = adapter.comment_syntax();
 
         for line in source.lines() {
             let t = line.trim();
             if t.is_empty() {
                 continue;
             }
-            if (target.language.is_js_like()
-                && (t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')))
-                || (!target.language.is_js_like() && t.starts_with('#'))
-            {
+            if starts_comment_line(t, &syntax) {
                 total_comment_lines += 1;
             } else {
                 total_code_lines += 1;
             }
         }
 
-        collect_fn_stats(parsed.tree.root_node(), &mut total_fns, &mut total_fn_lines);
+        collect_fn_stats(
+            parsed.tree.root_node(),
+            adapter.fn_node_kinds(),
+            &mut total_fns,
+            &mut total_fn_lines,
+        );
 
         if target.language.is_js_like() {
             collect_js_style(
@@ -138,8 +142,9 @@ fn extract_utility_symbols(files: &[TargetFile]) -> Vec<UtilitySymbol> {
         if parsed.parse_errors > 0 {
             continue;
         }
+        let adapter = adapter_for(target.language);
         for exp in extract_public_exports(&source, &parsed.tree, target.language) {
-            if matches!(exp.kind.as_str(), "function" | "def") && !exp.name.is_empty() {
+            if adapter.export_fn_kinds().contains(&exp.kind.as_str()) && !exp.name.is_empty() {
                 let normalized_name = normalize_symbol_name(&exp.name);
                 if matches!(
                     normalized_name.replace('_', "").as_str(),
@@ -161,7 +166,7 @@ fn extract_utility_symbols(files: &[TargetFile]) -> Vec<UtilitySymbol> {
                 ) {
                     continue;
                 }
-                let line = find_symbol_line(&source, &exp.name).unwrap_or(1);
+                let line = adapter.find_symbol_line(&source, &exp.name).unwrap_or(1);
                 utils.push(UtilitySymbol {
                     normalized_name,
                     name: exp.name,
@@ -206,13 +211,25 @@ fn is_utility_module_path(rel_path: &str) -> bool {
         })
 }
 
-fn collect_fn_stats(root: Node<'_>, total_fns: &mut usize, total_lines: &mut usize) {
+fn starts_comment_line(trimmed: &str, syntax: &CommentSyntax) -> bool {
+    syntax.line_prefixes.iter().any(|p| trimmed.starts_with(p))
+        || syntax
+            .block_delimiters
+            .is_some_and(|(open, _)| trimmed.starts_with(open))
+        || syntax
+            .block_line_prefix
+            .is_some_and(|p| trimmed.starts_with(p))
+}
+
+fn collect_fn_stats(
+    root: Node<'_>,
+    fn_kinds: &[&str],
+    total_fns: &mut usize,
+    total_lines: &mut usize,
+) {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if matches!(
-            n.kind(),
-            "function_declaration" | "method_definition" | "function_definition"
-        ) {
+        if fn_kinds.contains(&n.kind()) {
             *total_fns += 1;
             let lines = n.end_position().row.saturating_sub(n.start_position().row) + 1;
             *total_lines += lines;
@@ -242,18 +259,6 @@ fn collect_js_style(
         *single_q += t.matches('\'').count();
         *double_q += t.matches('"').count();
     }
-}
-
-fn find_symbol_line(source: &str, name: &str) -> Option<usize> {
-    let pat_fn = format!("function {name}");
-    let pat_def = format!("def {name}");
-    source.lines().enumerate().find_map(|(idx, line)| {
-        if line.contains(&pat_fn) || line.contains(&pat_def) {
-            Some(idx + 1)
-        } else {
-            None
-        }
-    })
 }
 
 fn round2(val: f64) -> f64 {

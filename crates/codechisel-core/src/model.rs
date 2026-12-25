@@ -12,17 +12,20 @@ pub enum Language {
     Python,
 }
 
+/// Languages whose code can call each other's utilities, so duplicate-utility
+/// detection never suggests a helper the current file cannot import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageFamily {
+    JsTs,
+    Python,
+}
+
 impl Language {
+    /// Extensions are registered once, next to each language's adapter, in `lang::REGISTRY`.
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "ts" | "mts" | "cts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "js" | "mjs" | "cjs" => Some(Self::JavaScript),
-            "jsx" => Some(Self::Jsx),
-            "py" | "pyi" => Some(Self::Python),
-            _ => None,
-        }
+        crate::lang::language_for_extension(&ext)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -35,20 +38,19 @@ impl Language {
         }
     }
 
+    pub fn family(self) -> LanguageFamily {
+        match self {
+            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => LanguageFamily::JsTs,
+            Self::Python => LanguageFamily::Python,
+        }
+    }
+
     pub fn is_js_like(self) -> bool {
-        matches!(
-            self,
-            Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx
-        )
+        self.family() == LanguageFamily::JsTs
     }
 
     pub fn tree_sitter_language(self) -> tree_sitter::Language {
-        match self {
-            Self::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Self::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Self::JavaScript | Self::Jsx => tree_sitter_javascript::LANGUAGE.into(),
-            Self::Python => tree_sitter_python::LANGUAGE.into(),
-        }
+        crate::lang::adapter_for(self).tree_sitter_language()
     }
 }
 
