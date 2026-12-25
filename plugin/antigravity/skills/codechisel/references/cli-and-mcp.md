@@ -33,14 +33,23 @@ codechisel clean --apply --verify "npm test" --verify-timeout 60
 codechisel clean --base main --apply
 ```
 
-## Fail-Open Stop Hook
+## Fail-Open Baseline and Stop Hooks
 
-Automatically checks the working-tree git diff before an agent ends a turn, skipping non-git repos, clean diffs, canceled turns, and duplicate findings for the same conversation:
+At the start of each prompt, `codechisel hook baseline` records existing Tier 1 findings in the working-tree diff and returns `{}`. `codechisel hook stop` reports only new `SAFE-FIX` findings in that session. A changed line number alone does not count. Tier 2 diagnostics never interrupt a turn.
 
-```bash
-# Antigravity format (emits {"decision":"continue","reason":"..."} or {})
-codechisel hook stop --format antigravity
+**Antigravity:** The plugin registers `PreInvocation` (baseline, 10 seconds) and `Stop` (15 seconds). Nonzero `invocationNum` skips the baseline scan. Stop returns `{"decision":"continue","reason":"..."}` or `{}`.
 
-# Claude Code format (emits {"decision":"block","reason":"..."} or {})
-codechisel hook stop --format claude-code
+**Claude Code:** Use both handlers below. Stop returns `{"decision":"block","reason":"..."}` or `{}`. Without a session ID or a Git worktree, the hooks return `{}`.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "codechisel hook baseline --format claude-code", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "codechisel hook stop --format claude-code", "timeout": 15 }] }
+    ]
+  }
+}
 ```

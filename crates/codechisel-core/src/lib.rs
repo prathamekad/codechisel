@@ -31,19 +31,26 @@ const MAX_CLEAN_PASSES: usize = 5;
 /// Read-only scan of the repository or selected diff/paths. Never mutates files.
 pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
     let (scope_label, targets) = discover_targets(root, scope)?;
+    let mut report = ScanReport {
+        tool_version: TOOL_VERSION.to_string(),
+        root: root.to_string_lossy().to_string(),
+        scope: scope_label,
+        files_scanned: 0,
+        files_skipped: 0,
+        total_findings: 0,
+        safe_fixable: 0,
+        diagnostics: 0,
+        files: Vec::with_capacity(targets.len()),
+    };
+    if targets.is_empty() {
+        return Ok(report);
+    }
     let existing_utils = index_repo_utilities(root);
-
-    let mut files = Vec::with_capacity(targets.len());
-    let mut files_scanned = 0usize;
-    let mut files_skipped = 0usize;
-    let mut total_findings = 0usize;
-    let mut safe_fixable = 0usize;
-    let mut diagnostics = 0usize;
 
     for target in targets {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
-            files_skipped += 1;
-            files.push(FileReport {
+            report.files_skipped += 1;
+            report.files.push(FileReport {
                 path: target.rel_path,
                 language: target.language,
                 status: FileStatus::SkippedReadError,
@@ -55,8 +62,8 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
 
         let parsed = parse_source(&source, target.language)?;
         if parsed.parse_errors > 0 {
-            files_skipped += 1;
-            files.push(FileReport {
+            report.files_skipped += 1;
+            report.files.push(FileReport {
                 path: target.rel_path,
                 language: target.language,
                 status: FileStatus::SkippedParseError,
@@ -78,15 +85,15 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
         }
 
         for f in &findings {
-            total_findings += 1;
+            report.total_findings += 1;
             match f.tier {
-                Tier::Safe => safe_fixable += 1,
-                Tier::Diagnostic => diagnostics += 1,
+                Tier::Safe => report.safe_fixable += 1,
+                Tier::Diagnostic => report.diagnostics += 1,
             }
         }
-        files_scanned += 1;
+        report.files_scanned += 1;
 
-        files.push(FileReport {
+        report.files.push(FileReport {
             path: target.rel_path,
             language: target.language,
             status: FileStatus::Scanned,
@@ -95,17 +102,7 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
         });
     }
 
-    Ok(ScanReport {
-        tool_version: TOOL_VERSION.to_string(),
-        root: root.to_string_lossy().to_string(),
-        scope: scope_label,
-        files_scanned,
-        files_skipped,
-        total_findings,
-        safe_fixable,
-        diagnostics,
-        files,
-    })
+    Ok(report)
 }
 
 /// Applies Tier 1 provably behavior-preserving AST cleanups with transactional
@@ -446,6 +443,55 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf()
+    }
+
+    #[test]
+    fn preserves_concise_domain_docstrings() {
+        let src = r#"
+def timeout():
+    """Timeout in milliseconds."""
+    return 100
+
+def get_user():
+    """Get user from Redis cache."""
+    return cache.get()
+"#;
+        let findings = analyze_source_snippet("domain.py", src, Language::Python).unwrap();
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.rule_id != "docs/parroting-docstring"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn preserves_non_ascii_docstrings_even_when_words_echo_the_signature() {
+        assert!(!rules::is_parroting_docstring(
+            "四捨五入。",
+            "四捨五入",
+            &[]
+        ));
+        assert!(!rules::is_parroting_docstring("Returns café.", "café", &[]));
+    }
+
+    #[test]
+    fn empty_scope_skips_utility_indexing() {
+        let root = workspace_root();
+        profiler::INDEX_CALLS.set(0);
+        let report = scan_repo(&root, &ScanScope::Paths(Vec::new())).unwrap();
+        assert_eq!(profiler::INDEX_CALLS.get(), 0);
+        assert_eq!(report.scope, "paths");
+        assert!(report.files.is_empty());
+        assert_eq!(report.files_scanned, 0);
+        assert_eq!(report.files_skipped, 0);
+        assert_eq!(report.total_findings, 0);
+        assert_eq!(report.safe_fixable, 0);
+        assert_eq!(report.diagnostics, 0);
+
+        let scope = ScanScope::Paths(vec!["fixtures/ts_slop/sample.ts".into()]);
+        scan_repo(&root, &scope).unwrap();
+        assert_eq!(profiler::INDEX_CALLS.get(), 1);
     }
 
     #[test]

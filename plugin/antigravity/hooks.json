@@ -1,5 +1,12 @@
 {
   "codechisel-stop-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "codechisel hook baseline",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",

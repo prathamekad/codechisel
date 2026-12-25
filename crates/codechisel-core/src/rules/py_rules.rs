@@ -22,9 +22,11 @@ pub fn check_py(
         .collect();
 
     // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
+    let mut stack = vec![(root, false)];
+    let mut cursor = root.walk();
+    while let Some((node, in_class)) = stack.pop() {
+        let kind = node.kind();
+        match kind {
             "try_statement" => check_noop_try_except(file, source, node, findings),
             "if_statement" => {
                 check_redundant_bool_if(file, source, node, findings);
@@ -34,7 +36,7 @@ pub fn check_py(
             "function_definition" => {
                 check_deep_nesting(file, source, node, findings);
                 check_parroting_py_docstring(file, source, node, findings);
-                if !is_inside_class(node) {
+                if !in_class {
                     check_single_use_wrapper(file, source, node, &ident_counts, findings);
                     check_reinvented_util(file, source, node, &util_map, findings);
                 }
@@ -42,12 +44,18 @@ pub fn check_py(
             _ => {}
         }
 
-        let child_count = node.child_count();
-        for idx in (0..child_count).rev() {
-            if let Some(child) = node.child(idx) {
-                stack.push(child);
-            }
-        }
+        // Track the closest enclosing scope without walking back to the root.
+        let child_in_class = match kind {
+            "class_definition" => true,
+            "function_definition" => false,
+            _ => in_class,
+        };
+        let first = stack.len();
+        stack.extend(
+            node.named_children(&mut cursor)
+                .map(|ch| (ch, child_in_class)),
+        );
+        stack[first..].reverse();
     }
 }
 
@@ -136,11 +144,6 @@ fn extract_except_alias(except_clause: Node<'_>, source: &str) -> Option<String>
 /// pandas Series, SQLAlchemy expressions). Only `True`/`False`, `not`, `is`/`is not`,
 /// and `in`/`not in` (and `and`/`or` over them) on a single line are provably `bool`.
 fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
-    // Never delete comments anywhere inside the if/else statement.
-    if has_any_comment(node) {
-        return;
-    }
-
     let mut c = node.walk();
     let mut else_clause = None;
     for ch in node.named_children(&mut c) {
@@ -178,7 +181,13 @@ fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &
     let cond_text = node_text(inner_cond, source).trim();
     let is_single_line = !cond_text.contains('\n') && !cond_text.contains('\r');
 
-    if is_single_line && is_provably_py_bool(inner_cond, source) {
+    let safe = is_single_line && is_provably_py_bool(inner_cond, source);
+    // Only walk the whole statement for a candidate edit or diagnostic.
+    if (!safe && !is_comparison_expr(inner_cond)) || has_any_comment(node) {
+        return;
+    }
+
+    if safe {
         let replacement = if then_bool {
             format!("return {cond_text}")
         } else {
@@ -202,7 +211,7 @@ fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &
                 rule_id: "expr/redundant-bool".to_string(),
             }),
         });
-    } else if is_comparison_expr(inner_cond) {
+    } else {
         findings.push(Finding {
             rule_id: "expr/redundant-bool".to_string(),
             tier: Tier::Diagnostic,
@@ -226,9 +235,6 @@ fn check_empty_else_pass(file: &str, source: &str, node: Node<'_>, findings: &mu
     else {
         return;
     };
-    if has_any_comment(else_node) {
-        return;
-    }
     let Some(body) = else_node.child_by_field_name("body") else {
         return;
     };
@@ -248,6 +254,9 @@ fn check_empty_else_pass(file: &str, source: &str, node: Node<'_>, findings: &mu
     else {
         return;
     };
+    if has_any_comment(else_node) {
+        return;
+    }
 
     findings.push(Finding {
         rule_id: "syntax/empty-block".to_string(),
@@ -352,7 +361,8 @@ fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mu
 
 fn measure_py_nesting_iter(root: Node<'_>) -> usize {
     let mut max_d = 0usize;
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, 0)];
+    let mut stack = vec![(root, 0)];
+    let mut cursor = root.walk();
 
     while let Some((node, depth)) = stack.pop() {
         let next_depth = match node.kind() {
@@ -364,11 +374,8 @@ fn measure_py_nesting_iter(root: Node<'_>) -> usize {
         if next_depth > max_d {
             max_d = next_depth;
         }
-        let child_count = node.child_count();
-        for idx in (0..child_count).rev() {
-            if let Some(child) = node.child(idx) {
-                stack.push((child, next_depth));
-            }
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, next_depth));
         }
     }
     max_d
@@ -498,19 +505,6 @@ fn check_reinvented_util(
             edit: None,
         });
     }
-}
-
-fn is_inside_class(mut node: Node<'_>) -> bool {
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "class_definition" {
-            return true;
-        }
-        if parent.kind() == "function_definition" {
-            return false;
-        }
-        node = parent;
-    }
-    false
 }
 
 fn extract_py_param_names(fn_node: Node<'_>, source: &str) -> Vec<String> {

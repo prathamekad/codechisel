@@ -11,6 +11,8 @@ description: >-
 
 Prevent AI-generated bloat while writing code, match the repository's existing voice, and verify every diff deterministically with CodeChisel (MCP tools preferred, CLI fallback documented below).
 
+If the MCP server started outside the target repository, pass the workspace directory path explicitly as `root` to `repo_conventions`, `scan_slop`, `clean_safe`, and `verify_changes`. Otherwise the tools default to the server’s working directory.
+
 ## Phase 1 — Before Writing Code (Profile & Reuse)
 
 1. Call `repo_conventions` (CLI: `codechisel conventions`) to inspect:

@@ -24,5 +24,5 @@ cargo test --all-targets
 
 - `crates/codechisel-core` — Git diff scoping, Tree-sitter parsers, Tier 1/2 rules, repo convention profiler, byte-exact rewriter, and verification harness.
 - `crates/codechisel-mcp` — Lightweight stdio MCP JSON-RPC 2.0 server.
-- `crates/codechisel-cli` — Single binary entrypoint (`scan`, `clean`, `conventions`, `mcp`).
+- `crates/codechisel-cli` — Single binary entrypoint (`scan`, `clean`, `conventions`, `mcp`, `hook`).
 - `fixtures/` — Synthetic AI-slop test files and strict negative controls.

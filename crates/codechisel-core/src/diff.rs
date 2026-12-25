@@ -45,14 +45,44 @@ pub fn discover_targets(root: &Path, scope: &ScanScope) -> Result<(String, Vec<T
     }
 }
 
+fn read_only_git(root: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.current_dir(root)
+        // `git diff` can still refresh stat-only changes with optional locks disabled.
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "diff.autoRefreshIndex=false",
+        ]);
+    git
+}
+
+pub fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
+    let out = read_only_git(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8(out.stdout).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    fs::canonicalize(&path).ok().or(Some(path))
+}
+
 fn discover_git_diff_targets(root: &Path, base: Option<&str>) -> Result<Vec<TargetFile>> {
-    let check = Command::new("git")
+    let check = read_only_git(root)
         .args(["rev-parse", "--is-inside-work-tree"])
-        .current_dir(root)
         .output()
         .map_err(|e| ChiselError::GitFailed(e.to_string()))?;
 
-    if !check.status.success() {
+    if !check.status.success() || check.stdout.trim_ascii() != b"true" {
         return Err(ChiselError::NotAGitRepo(root.to_path_buf()));
     }
 
@@ -133,9 +163,8 @@ fn resolve_safe_git_commit(root: &Path, base_ref: &str) -> Result<String> {
     }
 
     let spec = format!("{trimmed}^{{commit}}");
-    let out = Command::new("git")
+    let out = read_only_git(root)
         .args(["rev-parse", "--verify", "--end-of-options", &spec])
-        .current_dir(root)
         .output()
         .map_err(|e| ChiselError::GitFailed(e.to_string()))?;
 
@@ -149,17 +178,15 @@ fn resolve_safe_git_commit(root: &Path, base_ref: &str) -> Result<String> {
 }
 
 fn has_head_commit(root: &Path) -> bool {
-    Command::new("git")
+    read_only_git(root)
         .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .current_dir(root)
         .output()
         .is_ok_and(|o| o.status.success())
 }
 
 fn resolve_merge_base(root: &Path, base_sha: &str) -> Option<String> {
-    let out = Command::new("git")
+    let out = read_only_git(root)
         .args(["merge-base", base_sha, "HEAD"])
-        .current_dir(root)
         .output()
         .ok()?;
     if !out.status.success() {
@@ -170,7 +197,7 @@ fn resolve_merge_base(root: &Path, base_sha: &str) -> Option<String> {
 }
 
 fn run_git_diff_against(root: &Path, commit_ref: &str) -> Result<String> {
-    let out = Command::new("git")
+    let out = read_only_git(root)
         .args([
             "-c",
             "core.quotepath=false",
@@ -179,6 +206,8 @@ fn run_git_diff_against(root: &Path, commit_ref: &str) -> Result<String> {
             "--inter-hunk-context=0",
             "--diff-filter=ACMR",
             "--no-ext-diff",
+            "--no-textconv",
+            "--text",
             "--no-color",
             "--src-prefix=a/",
             "--dst-prefix=b/",
@@ -187,7 +216,6 @@ fn run_git_diff_against(root: &Path, commit_ref: &str) -> Result<String> {
             "--",
             ".",
         ])
-        .current_dir(root)
         .output()
         .map_err(|e| ChiselError::GitFailed(e.to_string()))?;
 
@@ -201,9 +229,8 @@ fn run_git_diff_against(root: &Path, commit_ref: &str) -> Result<String> {
 fn list_git_files_nul(root: &Path, args: &[&str]) -> Result<Vec<String>> {
     let mut full_args = vec!["-c", "core.quotepath=false"];
     full_args.extend_from_slice(args);
-    let out = Command::new("git")
+    let out = read_only_git(root)
         .args(&full_args)
-        .current_dir(root)
         .output()
         .map_err(|e| ChiselError::GitFailed(e.to_string()))?;
 

@@ -1,7 +1,7 @@
 use crate::diff::walk_directory;
 use crate::error::{ChiselError, Result};
 use crate::lang::{extract_public_exports, parse_source};
-use crate::model::{RepoConventions, UtilitySymbol};
+use crate::model::{RepoConventions, TargetFile, UtilitySymbol};
 use crate::rules::normalize_symbol_name;
 use std::fs;
 use std::path::Path;
@@ -26,9 +26,7 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
     let mut single_quotes = 0usize;
     let mut double_quotes = 0usize;
 
-    let mut existing_utils = Vec::new();
-
-    for target in files.into_iter().take(MAX_PROFILE_FILES) {
+    for target in files.iter().take(MAX_PROFILE_FILES) {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
             continue;
         };
@@ -66,21 +64,6 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
                 &mut double_quotes,
             );
         }
-
-        if is_utility_module_path(&target.rel_path) {
-            for exp in extract_public_exports(&source, &parsed.tree, target.language) {
-                if matches!(exp.kind.as_str(), "function" | "def") && !exp.name.is_empty() {
-                    let line = find_symbol_line(&source, &exp.name).unwrap_or(1);
-                    existing_utils.push(UtilitySymbol {
-                        normalized_name: normalize_symbol_name(&exp.name),
-                        name: exp.name,
-                        file: target.rel_path.clone(),
-                        line,
-                        language: target.language,
-                    });
-                }
-            }
-        }
     }
 
     let avg_comment_ratio = if total_code_lines > 0 {
@@ -108,6 +91,7 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
         None
     };
 
+    let mut existing_utils = extract_utility_symbols(&files);
     existing_utils.sort_by(|a, b| a.file.cmp(&b.file).then(a.name.cmp(&b.name)));
 
     Ok(RepoConventions {
@@ -121,19 +105,30 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn index_repo_utilities(root: &Path) -> Vec<UtilitySymbol> {
+    #[cfg(test)]
+    INDEX_CALLS.with(|calls| calls.set(calls.get() + 1));
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return Vec::new();
     };
     let Ok(files) = walk_directory(&canonical_root, &canonical_root) else {
         return Vec::new();
     };
-    let mut utils = Vec::new();
+    extract_utility_symbols(&files)
+}
 
-    for target in files.into_iter().take(MAX_PROFILE_FILES) {
-        if !is_utility_module_path(&target.rel_path) {
-            continue;
-        }
+fn extract_utility_symbols(files: &[TargetFile]) -> Vec<UtilitySymbol> {
+    let mut utils = Vec::new();
+    for target in files
+        .iter()
+        .filter(|target| is_utility_module_path(&target.rel_path))
+        .take(MAX_PROFILE_FILES)
+    {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
             continue;
         };
@@ -145,9 +140,30 @@ pub fn index_repo_utilities(root: &Path) -> Vec<UtilitySymbol> {
         }
         for exp in extract_public_exports(&source, &parsed.tree, target.language) {
             if matches!(exp.kind.as_str(), "function" | "def") && !exp.name.is_empty() {
+                let normalized_name = normalize_symbol_name(&exp.name);
+                if matches!(
+                    normalized_name.replace('_', "").as_str(),
+                    "main"
+                        | "init"
+                        | "setup"
+                        | "teardown"
+                        | "run"
+                        | "handler"
+                        | "index"
+                        | "render"
+                        | "get"
+                        | "post"
+                        | "put"
+                        | "patch"
+                        | "delete"
+                        | "head"
+                        | "options"
+                ) {
+                    continue;
+                }
                 let line = find_symbol_line(&source, &exp.name).unwrap_or(1);
                 utils.push(UtilitySymbol {
-                    normalized_name: normalize_symbol_name(&exp.name),
+                    normalized_name,
                     name: exp.name,
                     file: target.rel_path.clone(),
                     line,
@@ -161,13 +177,33 @@ pub fn index_repo_utilities(root: &Path) -> Vec<UtilitySymbol> {
 
 fn is_utility_module_path(rel_path: &str) -> bool {
     let lower = rel_path.to_ascii_lowercase();
-    lower.split('/').any(|seg| {
-        seg.contains("util")
-            || seg.contains("helper")
-            || seg == "common"
-            || seg == "shared"
-            || seg == "lib"
-    })
+    let file = lower.rsplit('/').next().unwrap_or_default();
+    if lower.split('/').any(|segment| {
+        matches!(
+            segment,
+            "test" | "tests" | "__tests__" | "spec" | "fixtures"
+        )
+    }) || file.starts_with("test_")
+        || file.ends_with("_test.py")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file == "__init__.py"
+        || matches!(
+            file.split('.').next(),
+            Some("route" | "routes" | "index" | "main")
+        )
+    {
+        return false;
+    }
+
+    crate::rules::split_identifier_words(rel_path)
+        .iter()
+        .any(|word| {
+            matches!(
+                word.as_str(),
+                "util" | "utils" | "helper" | "helpers" | "common" | "shared"
+            )
+        })
 }
 
 fn collect_fn_stats(root: Node<'_>, total_fns: &mut usize, total_lines: &mut usize) {

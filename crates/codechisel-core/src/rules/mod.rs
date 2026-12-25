@@ -64,6 +64,9 @@ pub fn split_identifier_words(name: &str) -> Vec<String> {
 
 /// Checks whether a docstring merely echoes the function name and parameter names.
 pub fn is_parroting_docstring(doc_text: &str, fn_name: &str, param_names: &[String]) -> bool {
+    if doc_text.chars().any(|c| !c.is_ascii() && c.is_alphabetic()) {
+        return false;
+    }
     let non_empty_lines = doc_text.lines().filter(|l| !l.trim().is_empty()).count();
     if non_empty_lines == 0 || non_empty_lines > 8 {
         return false;
@@ -113,7 +116,7 @@ pub fn is_parroting_docstring(doc_text: &str, fn_name: &str, param_names: &[Stri
         }
     }
 
-    novel_words.len() <= 2
+    novel_words.is_empty()
 }
 
 /// Computes the byte range of the full line containing `start..end`, returning `Some`

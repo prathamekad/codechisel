@@ -17,13 +17,15 @@ Concise before/after patterns to prevent common AI-generated bloat while preserv
 if (user) {
   if (user.active) {
     if (hasAccess(user)) {
-      return render(user);
+      if (isVisible(user)) {
+        return render(user);
+      }
     }
   }
 }
 
 // Prefer
-if (!user || !user.active || !hasAccess(user)) return null;
+if (!user || !user.active || !hasAccess(user) || !isVisible(user)) return;
 return render(user);
 ```
 

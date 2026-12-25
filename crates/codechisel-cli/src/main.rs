@@ -7,7 +7,7 @@ use codechisel_core::model::{
 use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{clean_repo_with_timeout, get_repo_conventions, scan_repo};
 use codechisel_mcp::McpConfig;
-use hook::{HookFormat, run_stop_hook};
+use hook::{HookFormat, run_hook};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -80,6 +80,11 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum HookEvent {
+    /// Record pre-existing findings before the agent starts a turn.
+    Baseline {
+        #[arg(long, value_enum, default_value_t = HookFormat::Antigravity)]
+        format: HookFormat,
+    },
     /// Check the current git diff before the agent ends a turn; emits JSON on stdout.
     Stop {
         /// Output schema format matching the host agent runtime.
@@ -122,7 +127,20 @@ fn resolve_scope(args: &ScopeArgs) -> ScanScope {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err)
+            if !matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) && std::env::args_os().nth(1).is_some_and(|arg| arg == "hook") =>
+        {
+            // Claude Code interprets clap's usual exit code 2 as a block.
+            println!("{{}}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => err.exit(),
+    };
 
     match cli.command {
         Commands::Scan {
@@ -227,10 +245,8 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Commands::Hook {
-            event: HookEvent::Stop { format },
-        } => {
-            let _ = run_stop_hook(std::io::stdin(), std::io::stdout(), format);
+        Commands::Hook { event } => {
+            let _ = run_hook(std::io::stdin(), std::io::stdout(), event);
             ExitCode::SUCCESS
         }
     }

@@ -4,7 +4,7 @@
 
 AI coding agents ship working code quickly—and leave behind rough edges: narration comments restating every line, decorative divider banners, emoji prefixes, redundant `if (...) return true; else return false;`, empty `else {}` blocks, no-op `try/catch` rethrows, parroting docstrings, and reinvented helpers.
 
-CodeChisel cleans those edges deterministically using **Tree-sitter AST analysis** (single static Rust binary, zero runtime dependencies, zero LLM API keys required) and pairs with your existing coding agent over **MCP** for convention-aware refactors.
+CodeChisel cleans those edges deterministically using **Tree-sitter AST analysis** (single static Rust binary, zero Node/Python/LLM runtime dependencies (diff scoping uses `git`), zero LLM API keys required) and pairs with your existing coding agent over **MCP** for convention-aware refactors.
 
 ---
 
@@ -84,6 +84,8 @@ cd codechisel
 cargo install --path crates/codechisel-cli
 ```
 
+Restart Antigravity or your IDE if it was already running when you added `~/.cargo/bin` to `PATH`.
+
 ---
 
 ## CLI Usage
@@ -137,7 +139,7 @@ CodeChisel ships a built-in stdio MCP server inside the same binary—no Node ru
 | `verify_changes` | Tool | Verifies AST parse health and optionally runs a verification command (requires `--allow-exec`) |
 | `deslop-diff` | Prompt | Guided 4-step workflow for coding agents to clean a diff safely |
 
-A 3-layer Antigravity plugin bundle (`rules/AGENTS.md` always-on writing rules, full-lifecycle `skills/codechisel/` Agent Skill, `mcp_config.json`, and `hooks.json` automatic Stop guard) is included under `plugin/antigravity/`.
+A 3-layer Antigravity plugin bundle (`rules/AGENTS.md` always-on writing rules, full-lifecycle `skills/codechisel/` Agent Skill, `mcp_config.json`, and `hooks.json` baseline and Stop hooks) is included under `plugin/antigravity/`.
 
 ---
 
@@ -151,22 +153,24 @@ CodeChisel works **proactively while agents write code** as well as reactively o
    npx skills add prathamekad/codechisel
    ```
    Or copy `skills/codechisel/` into your agent's skills directory (e.g., `.agents/skills/codechisel/` or `.claude/skills/codechisel/`).
-3. **Fail-open Stop hook (`codechisel hook stop`):** Checks the working-tree git diff right before the agent finishes a turn. Exits silently (`{}`) on clean diffs, non-git repos, canceled turns, or duplicate findings; nudges the agent once with exact file/line findings when actionable bloat is detected.
-   - **Antigravity:** Bundled automatically in `plugin/antigravity/hooks.json` (`codechisel hook stop --format antigravity`).
-   - **Claude Code:** Wire into your `Stop` hook config:
-     ```json
-     {
-       "hooks": {
-         "Stop": [
-           {
-             "hooks": [
-               { "type": "command", "command": "codechisel hook stop --format claude-code" }
-             ]
-           }
-         ]
-       }
-     }
-     ```
+3. **Fail-open hooks:** `codechisel hook baseline` records existing uncommitted findings at the start of each prompt. `codechisel hook stop` reports only new Tier 1 (`SAFE-FIX`) findings. Moving lines or fixing just some findings does not repeat a warning. Tier 2 diagnostics remain available in `scan`.
+
+**Antigravity** ships both handlers in `plugin/antigravity/hooks.json`: `PreInvocation` runs the baseline on invocation zero, and `Stop` asks the agent to `continue` if needed.
+
+**Claude Code:** Add both `UserPromptSubmit` and `Stop` to your settings. Only Stop can return `block`. Both hooks return `{}` when no action is needed, including outside Git or without a session ID.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "codechisel hook baseline --format claude-code", "timeout": 10 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "codechisel hook stop --format claude-code", "timeout": 15 }] }
+    ]
+  }
+}
+```
 
 ---
 

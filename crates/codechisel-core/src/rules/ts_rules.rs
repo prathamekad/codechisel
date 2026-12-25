@@ -21,36 +21,55 @@ pub fn check_ts(
         .map(|u| (u.normalized_name.as_str(), u))
         .collect();
 
-    // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        match node.kind() {
+    // Tree-sitter searches from the root for parents and siblings. Carry their
+    // context so branches (including local functions) stay linear to inspect.
+    let mut stack = vec![(root, "", None)];
+    let mut cursor = root.walk();
+    while let Some((node, parent_kind, previous)) = stack.pop() {
+        let kind = node.kind();
+        match kind {
             "try_statement" => check_noop_try_catch(file, source, node, findings),
-            "if_statement" => {
+            "if_statement" if parent_kind != "else_clause" => {
                 check_redundant_bool_if(file, source, node, findings);
-                check_empty_else_block(file, source, node, findings);
+                // Only a statement list prevents dangling-else re-attachment.
+                if matches!(
+                    parent_kind,
+                    "statement_block" | "program" | "switch_case" | "switch_default"
+                ) {
+                    check_empty_else_block(file, source, node, findings);
+                }
             }
             "statement_block" => check_single_use_return_temp(file, source, node, findings),
-            "function_declaration"
-            | "arrow_function"
-            | "method_definition"
-            | "function_expression" => {
+            _ if is_function(kind) => {
                 check_deep_nesting(file, source, node, findings);
-                if node.kind() == "function_declaration" {
-                    check_parroting_jsdoc(file, source, node, findings);
-                    check_single_use_wrapper(file, source, node, &ident_counts, findings);
+                if kind == "function_declaration" {
+                    if let Some(prev) = previous {
+                        check_parroting_jsdoc(file, source, node, prev, findings);
+                    }
+                    if parent_kind != "export_statement" {
+                        check_single_use_wrapper(file, source, node, &ident_counts, findings);
+                    }
                     check_reinvented_util(file, source, node, &util_map, findings);
                 }
             }
             _ => {}
         }
 
-        let child_count = node.child_count();
-        for idx in (0..child_count).rev() {
-            if let Some(child) = node.child(idx) {
-                stack.push(child);
+        let first = stack.len();
+        let mut prev = None;
+        for child in node.children(&mut cursor) {
+            if child.is_named() {
+                // An exported declaration's JSDoc precedes `export`, not `function`.
+                let anchor = if kind == "export_statement" {
+                    previous
+                } else {
+                    prev
+                };
+                stack.push((child, kind, anchor));
             }
+            prev = Some(child);
         }
+        stack[first..].reverse();
     }
 }
 
@@ -109,14 +128,6 @@ fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut
 /// - Zero comments anywhere inside the entire `if_statement`
 /// - Condition is single-line and statically guaranteed boolean (no JS ASI or truthiness drift)
 fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
-    if node.parent().is_some_and(|p| p.kind() == "else_clause") {
-        return;
-    }
-    // Never drop comments anywhere inside the if/else construct (including between `}` and `else`).
-    if has_any_comment(node) {
-        return;
-    }
-
     let Some(cond) = node.child_by_field_name("condition") else {
         return;
     };
@@ -164,6 +175,10 @@ fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &
     if cond_text.contains('\n') || cond_text.contains('\r') {
         return;
     }
+    // Only walk candidates, but protect the entire construct, including the gap before `else`.
+    if has_any_comment(node) {
+        return;
+    }
 
     let replacement = if then_bool {
         format!("return {cond_text};")
@@ -191,17 +206,6 @@ fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &
 /// Tier 1 Safe: Remove empty `else {}` blocks with zero statements and zero comments,
 /// ONLY when the enclosing `if` is inside a braced block/program (never creating a dangling `else`).
 fn check_empty_else_block(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
-    // Prevent dangling-else re-attachment (e.g. `if (a) if (b) x(); else {} else y();`).
-    let safe_parent = node.parent().is_some_and(|p| {
-        matches!(
-            p.kind(),
-            "statement_block" | "program" | "switch_case" | "switch_default"
-        )
-    });
-    if !safe_parent {
-        return;
-    }
-
     let Some(cons) = node.child_by_field_name("consequence") else {
         return;
     };
@@ -315,6 +319,20 @@ fn check_single_use_return_temp(
     }
 }
 
+// The outer traversal starts one measurement at each of these boundaries;
+// the measurement must stop at exactly the same boundaries.
+fn is_function(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "function_expression"
+            | "generator_function_declaration"
+            | "generator_function"
+            | "arrow_function"
+            | "method_definition"
+    )
+}
+
 /// Tier 2 Diagnostic: Flag deep control-flow nesting (>= 4) using an iterative stack.
 fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mut Vec<Finding>) {
     let Some(body) = fn_node.child_by_field_name("body") else {
@@ -343,24 +361,16 @@ fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mu
 
 fn measure_ts_nesting_iter(root: Node<'_>) -> usize {
     let mut max_d = 0usize;
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, 0)];
+    let mut stack = vec![(root, 0, false)];
+    let mut cursor = root.walk();
 
-    while let Some((node, depth)) = stack.pop() {
-        let next_depth = match node.kind() {
+    while let Some((node, depth, in_else)) = stack.pop() {
+        let kind = node.kind();
+        let next_depth = match kind {
+            "if_statement" if in_else => depth,
             "if_statement" | "for_statement" | "for_in_statement" | "while_statement"
-            | "do_statement" | "switch_statement" | "try_statement" => {
-                if node.kind() == "if_statement"
-                    && node.parent().is_some_and(|p| p.kind() == "else_clause")
-                {
-                    depth
-                } else {
-                    depth + 1
-                }
-            }
-            "function_declaration"
-            | "arrow_function"
-            | "function_expression"
-            | "method_definition" => continue,
+            | "do_statement" | "switch_statement" | "try_statement" => depth + 1,
+            _ if is_function(kind) => continue,
             _ => depth,
         };
 
@@ -368,34 +378,26 @@ fn measure_ts_nesting_iter(root: Node<'_>) -> usize {
             max_d = next_depth;
         }
 
-        let child_count = node.child_count();
-        for idx in (0..child_count).rev() {
-            if let Some(child) = node.child(idx) {
-                stack.push((child, next_depth));
-            }
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, next_depth, kind == "else_clause"));
         }
     }
     max_d
 }
 
 /// Tier 2 Diagnostic: Flag verbose JSDoc that merely restates function + parameter names.
-fn check_parroting_jsdoc(file: &str, source: &str, fn_node: Node<'_>, findings: &mut Vec<Finding>) {
+fn check_parroting_jsdoc(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    prev: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
     let Some(name_node) = fn_node.child_by_field_name("name") else {
         return;
     };
     let fn_name = node_text(name_node, source);
 
-    let anchor = if fn_node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement")
-    {
-        fn_node.parent().unwrap()
-    } else {
-        fn_node
-    };
-    let Some(prev) = anchor.prev_sibling() else {
-        return;
-    };
     if prev.kind() != "comment" {
         return;
     }
@@ -431,12 +433,6 @@ fn check_single_use_wrapper(
     ident_counts: &HashMap<String, usize>,
     findings: &mut Vec<Finding>,
 ) {
-    if fn_node
-        .parent()
-        .is_some_and(|p| p.kind() == "export_statement")
-    {
-        return;
-    }
     let Some(name_node) = fn_node.child_by_field_name("name") else {
         return;
     };
@@ -512,20 +508,20 @@ fn extract_ts_param_names(fn_node: Node<'_>, source: &str) -> Vec<String> {
     let Some(params) = fn_node.child_by_field_name("parameters") else {
         return names;
     };
-    let mut stack = vec![params];
-    while let Some(n) = stack.pop() {
+    let mut stack = vec![(params, false)];
+    while let Some((n, direct_param)) = stack.pop() {
         if matches!(n.kind(), "required_parameter" | "optional_parameter") {
             if let Some(pat) = n.child_by_field_name("pattern")
                 && pat.kind() == "identifier"
             {
                 names.push(node_text(pat, source).to_string());
             }
-        } else if n.kind() == "identifier" && n.parent() == Some(params) {
+        } else if n.kind() == "identifier" && direct_param {
             names.push(node_text(n, source).to_string());
         } else {
             let mut c = n.walk();
             for ch in n.children(&mut c) {
-                stack.push(ch);
+                stack.push((ch, n == params));
             }
         }
     }

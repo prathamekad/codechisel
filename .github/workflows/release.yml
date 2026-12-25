@@ -20,6 +20,9 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             asset: codechisel-aarch64-macos.tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: codechisel-x86_64-macos.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: codechisel-x86_64-windows.zip
@@ -30,8 +33,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - name: Test workspace
+        run: cargo test --all-targets --locked
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }} -p codechisel-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p codechisel-cli
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |

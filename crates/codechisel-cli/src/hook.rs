@@ -1,18 +1,21 @@
+use crate::HookEvent;
 use clap::ValueEnum;
-use codechisel_core::model::{Finding, ScanScope, Tier};
+use codechisel_core::diff::git_worktree_root;
+use codechisel_core::model::{FileStatus, Finding, ScanReport, ScanScope, Tier};
 use codechisel_core::scan_repo;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAX_HOOK_INPUT_BYTES: u64 = 1024 * 1024;
 const MAX_REPORTED_FINDINGS: usize = 8;
-const HIGH_SIGNAL_DIAGNOSTICS: &[&str] = &[
-    "control/noop-try-catch",
-    "duplication/reinvented-util",
-    "docs/parroting-docstring",
-];
+const MESSAGE_LIMIT: usize = 200;
+const REASON_LIMIT: usize = 2_000;
+
+type Counts = BTreeMap<String, usize>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HookFormat {
@@ -20,210 +23,269 @@ pub enum HookFormat {
     ClaudeCode,
 }
 
-#[derive(Debug)]
-struct StopHookState {
-    conversation_id: String,
-    last_fingerprint: String,
-}
-
-/// Executes the fail-open CodeChisel `Stop` hook for AI coding agents.
-/// Always emits a single JSON line and returns `Ok(())` so broken hook input
-/// or non-git workspaces never block the user's session.
-pub fn run_stop_hook<R: Read, W: Write>(
-    reader: R,
-    mut writer: W,
-    format: HookFormat,
-) -> std::io::Result<()> {
-    let response = evaluate_stop_hook(reader, format).unwrap_or_else(|| json!({}));
+/// Both hosts require a single JSON object even on invalid input or storage failure.
+pub fn run_hook(reader: impl Read, mut writer: impl Write, event: HookEvent) -> io::Result<()> {
+    let response = evaluate_hook(reader, event).unwrap_or_else(|| json!({}));
     writeln!(writer, "{response}")?;
     writer.flush()
 }
 
-fn evaluate_stop_hook<R: Read>(reader: R, format: HookFormat) -> Option<Value> {
+fn evaluate_hook(reader: impl Read, event: HookEvent) -> Option<Value> {
     let mut raw = Vec::new();
     reader
-        .take(MAX_HOOK_INPUT_BYTES)
+        .take(MAX_HOOK_INPUT_BYTES + 1)
         .read_to_end(&mut raw)
         .ok()?;
-    let text = std::str::from_utf8(&raw).ok()?.trim();
-    if text.is_empty() {
+    if raw.len() as u64 > MAX_HOOK_INPUT_BYTES {
         return None;
     }
+    let payload: Value = serde_json::from_slice(&raw).ok()?;
+    match event {
+        HookEvent::Baseline {
+            format: HookFormat::Antigravity,
+        } if payload.get("invocationNum").is_some_and(|n| n != 0) => return None,
+        HookEvent::Stop { .. } if should_skip_stop(&payload) => return None,
+        _ => {}
+    }
 
-    let payload: Value = serde_json::from_str(text).ok()?;
-    let obj = payload.as_object()?;
-
-    // Anti-loop & non-interruption guards (Antigravity camelCase + Claude Code snake_case).
-    if obj.get("continuationActive").and_then(Value::as_bool) == Some(true)
-        || obj.get("stop_hook_active").and_then(Value::as_bool) == Some(true)
-    {
+    let id = non_empty_str(&payload, "conversationId")
+        .or_else(|| non_empty_str(&payload, "session_id"))?;
+    let repo_root = resolve_workspace_root(&payload)?;
+    let root_key = repo_root.to_string_lossy();
+    let path = state_path(&payload, id, &root_key);
+    let report = scan_repo(&repo_root, &ScanScope::GitDiff { base: None }).ok()?;
+    let previous = read_state(&path, id, &root_key).ok()?;
+    let (current, new) = compare_findings(&report, previous.as_ref());
+    // Never interrupt if we cannot persist deduplication. A corrupt cache is
+    // re-seeded silently instead of treating every finding as new.
+    write_state(&path, id, &root_key, &current).ok()?;
+    let HookEvent::Stop { format } = event else {
+        return None;
+    };
+    if previous.is_none() || new.is_empty() {
         return None;
     }
-    if obj.get("fullyIdle").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
-    if let Some(reason) = obj.get("terminationReason").and_then(Value::as_str)
-        && !reason.is_empty()
-        && reason != "NO_TOOL_CALL"
-    {
-        return None;
-    }
-
-    let cwd = resolve_hook_cwd(obj)?;
-    if !cwd.is_dir() {
-        return None;
-    }
-
-    let report = scan_repo(&cwd, &ScanScope::GitDiff { base: None }).ok()?;
-    let mut actionable: Vec<&Finding> = Vec::new();
-    for file in &report.files {
-        for finding in &file.findings {
-            if is_actionable_finding(finding) {
-                actionable.push(finding);
-            }
-        }
-    }
-
-    let state_ctx = resolve_state_context(obj);
-
-    if actionable.is_empty() {
-        if let Some((ref path, ref conv_id)) = state_ctx {
-            clear_state_if_matching(path, conv_id);
-        }
-        return None;
-    }
-
-    let fingerprint = fingerprint_findings(&actionable);
-    if let Some((ref path, ref conv_id)) = state_ctx {
-        if read_state(path)
-            .is_some_and(|s| s.conversation_id == *conv_id && s.last_fingerprint == fingerprint)
-        {
-            return None;
-        }
-        write_state(
-            path,
-            &StopHookState {
-                conversation_id: conv_id.clone(),
-                last_fingerprint: fingerprint,
-            },
-        );
-    }
-
-    let reason = format_reason(&actionable);
     let decision = match format {
         HookFormat::Antigravity => "continue",
         HookFormat::ClaudeCode => "block",
     };
-    Some(json!({
-        "decision": decision,
-        "reason": reason
-    }))
+    Some(json!({"decision":decision, "reason":format_reason(&new)}))
 }
 
-fn is_actionable_finding(finding: &Finding) -> bool {
-    finding.tier == Tier::Safe || HIGH_SIGNAL_DIAGNOSTICS.contains(&finding.rule_id.as_str())
+fn should_skip_stop(payload: &Value) -> bool {
+    payload["continuationActive"] == true
+        || payload["stop_hook_active"] == true
+        || payload["fullyIdle"] == false
+        || ["backgroundTasks", "background_tasks"].iter().any(|&key| {
+            payload[key] == true
+                || payload[key]
+                    .as_array()
+                    .is_some_and(|tasks| !tasks.is_empty())
+        })
+        || payload["terminationReason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty() && r != "NO_TOOL_CALL")
 }
 
-fn non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
-    obj.get(key)
-        .and_then(Value::as_str)
+fn non_empty_str<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload
+        .get(key)?
+        .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
 
-fn resolve_hook_cwd(obj: &serde_json::Map<String, Value>) -> Option<PathBuf> {
-    if let Some(cwd) = non_empty_str(obj, "cwd") {
-        return Some(PathBuf::from(cwd));
-    }
-    let first_ws = obj
-        .get("workspacePaths")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(first_ws))
-}
-
-fn resolve_state_context(obj: &serde_json::Map<String, Value>) -> Option<(PathBuf, String)> {
-    let artifact_dir = non_empty_str(obj, "artifactDirectoryPath")?;
-    let conv_id = non_empty_str(obj, "conversationId")?;
-    let path = Path::new(artifact_dir)
-        .join("scratch")
-        .join(".codechisel_stop_state.json");
-    Some((path, conv_id.to_string()))
-}
-
-fn read_state(path: &Path) -> Option<StopHookState> {
-    let text = fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&text).ok()?;
-    Some(StopHookState {
-        conversation_id: val.get("conversationId")?.as_str()?.to_string(),
-        last_fingerprint: val.get("lastFingerprint")?.as_str()?.to_string(),
-    })
-}
-
-fn write_state(path: &Path, state: &StopHookState) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let val = json!({
-        "conversationId": state.conversation_id,
-        "lastFingerprint": state.last_fingerprint
-    });
-    if let Ok(json_text) = serde_json::to_string(&val) {
-        let _ = fs::write(path, json_text);
-    }
-}
-
-fn clear_state_if_matching(path: &Path, conv_id: &str) {
-    if read_state(path).is_some_and(|s| s.conversation_id == conv_id) {
-        let _ = fs::remove_file(path);
-    }
-}
-
-fn fingerprint_findings(findings: &[&Finding]) -> String {
-    let mut entries: Vec<String> = findings
-        .iter()
-        .map(|f| {
-            format!(
-                "{}|{}|{}|{}",
-                f.file, f.span.start_line, f.rule_id, f.message
-            )
-        })
-        .collect();
-    entries.sort();
-
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for (idx, entry) in entries.iter().enumerate() {
-        if idx > 0 {
-            hash ^= u64::from(b'\n');
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        for byte in entry.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
+fn resolve_workspace_root(payload: &Value) -> Option<PathBuf> {
+    let workspaces = payload["workspacePaths"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for raw in non_empty_str(payload, "cwd").into_iter().chain(workspaces) {
+        let Some(dir) = workspace_path(raw.trim()).filter(|p| p.is_dir()) else {
+            continue;
+        };
+        if let Some(root) = git_worktree_root(&dir) {
+            return Some(root);
         }
     }
-    format!("{hash:016x}")
+    None
+}
+
+fn workspace_path(raw: &str) -> Option<PathBuf> {
+    let Some(uri) = raw.strip_prefix("file://") else {
+        return Some(PathBuf::from(raw));
+    };
+    if !uri.starts_with('/') {
+        return None;
+    }
+    let mut bytes = uri.bytes();
+    let mut decoded = Vec::with_capacity(uri.len());
+    while let Some(byte) = bytes.next() {
+        decoded.push(if byte == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            (hi * 16 + lo) as u8
+        } else {
+            byte
+        });
+    }
+    let path = String::from_utf8(decoded).ok()?;
+    #[cfg(windows)]
+    if path.as_bytes().get(2..4) == Some(b":/") && path.as_bytes()[1].is_ascii_alphabetic() {
+        return Some(PathBuf::from(&path[1..]));
+    }
+    Some(PathBuf::from(path))
+}
+
+fn cache_dir() -> PathBuf {
+    let dir = |key| {
+        env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    #[cfg(windows)]
+    let cache = dir("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let cache = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|p| p.join(".cache")));
+    cache
+        .unwrap_or_else(env::temp_dir)
+        .join("codechisel")
+        .join("hooks")
+}
+
+fn state_path(payload: &Value, id: &str, repo_root: &str) -> PathBuf {
+    let dir = non_empty_str(payload, "artifactDirectoryPath")
+        .map(|p| Path::new(p).join("scratch"))
+        .unwrap_or_else(cache_dir);
+    // FNV-1a keeps arbitrary host IDs and repo paths out of filenames.
+    let hash = id
+        .bytes()
+        .chain(std::iter::once(0))
+        .chain(repo_root.bytes())
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+    dir.join(format!(".codechisel_hook_{hash:016x}.json"))
+}
+
+fn read_state(path: &Path, id: &str, repo_root: &str) -> io::Result<Option<Counts>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(Counts::new())),
+        Err(e) => return Err(e),
+    };
+    let Ok(mut state) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    if state["sessionId"] != id || state["repoRoot"] != repo_root {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(state["seen"].take()).ok())
+}
+
+fn write_state(path: &Path, id: &str, repo_root: &str, seen: &Counts) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = serde_json::to_writer(
+        &mut file,
+        &json!({"sessionId":id, "repoRoot":repo_root, "seen":seen}),
+    );
+    drop(file);
+    if let Err(e) = result
+        .map_err(io::Error::from)
+        .and_then(|_| fs::rename(&tmp, path))
+    {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn is_actionable_finding(finding: &Finding) -> bool {
+    finding.tier == Tier::Safe
+}
+
+fn file_key(path: &str) -> String {
+    // Unix filenames may contain the field separator.
+    path.replace('%', "%25").replace('|', "%7C")
+}
+
+fn normalize_key_msg(message: &str) -> &str {
+    // Preserve whitespace inside quoted literals, which can distinguish two fixes.
+    message.trim()
+}
+
+fn compare_findings<'a>(
+    report: &'a ScanReport,
+    previous: Option<&Counts>,
+) -> (Counts, Vec<&'a Finding>) {
+    let mut current = Counts::new();
+    let mut new = Vec::new();
+    let mut skipped = HashSet::new();
+    for file in &report.files {
+        if file.status != FileStatus::Scanned {
+            skipped.insert(file_key(&file.path));
+            continue;
+        }
+        for f in file.findings.iter().filter(|f| is_actionable_finding(f)) {
+            let key = format!(
+                "{}|{}|{}",
+                file_key(&f.file),
+                f.rule_id,
+                normalize_key_msg(&f.message)
+            );
+            let known = previous
+                .and_then(|counts| counts.get(&key))
+                .copied()
+                .unwrap_or(0);
+            let count = current.entry(key).or_default();
+            *count += 1;
+            if *count > known {
+                new.push(f);
+            }
+        }
+    }
+    // A file that left the diff is clean; an unreadable one is unknown.
+    if let Some(previous) = previous
+        && !skipped.is_empty()
+    {
+        for (key, count) in previous {
+            if key
+                .split_once('|')
+                .is_some_and(|(path, _)| skipped.contains(path))
+            {
+                current.insert(key.clone(), *count);
+            }
+        }
+    }
+    (current, new)
+}
+
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().nth(limit).is_none() {
+        return text.to_owned();
+    }
+    let mut short: String = text.chars().take(limit - 3).collect();
+    short.push_str("...");
+    short
 }
 
 fn format_reason(findings: &[&Finding]) -> String {
-    let safe_count = findings.iter().filter(|f| f.tier == Tier::Safe).count();
-    let diag_count = findings.len() - safe_count;
-
     let mut lines = vec![format!(
-        "CodeChisel detected {} actionable finding(s) in your git diff ({safe_count} safe-fixable, {diag_count} high-signal diagnostic):",
+        "CodeChisel found {} new safe fix(es) in your git diff:",
         findings.len()
     )];
     for f in findings.iter().take(MAX_REPORTED_FINDINGS) {
-        let tier_label = match f.tier {
-            Tier::Safe => "SAFE-FIX",
-            Tier::Diagnostic => "DIAGNOSTIC",
-        };
         lines.push(format!(
-            "  - {}:{} [{tier_label}] ({}) {}",
-            f.file, f.span.start_line, f.rule_id, f.message
+            "  - {}:{} [SAFE-FIX] ({}) {}",
+            f.file,
+            f.span.start_line,
+            f.rule_id,
+            truncate(&f.message, MESSAGE_LIMIT)
         ));
     }
     if findings.len() > MAX_REPORTED_FINDINGS {
@@ -232,11 +294,9 @@ fn format_reason(findings: &[&Finding]) -> String {
             findings.len() - MAX_REPORTED_FINDINGS
         ));
     }
-    lines.push(
-        "Run `clean_safe` (or `codechisel clean --apply`) for safe fixes, review the high-signal diagnostics without changing behavior, and re-run relevant tests before finishing."
-            .to_string(),
-    );
-    lines.join("\n")
+    const ADVICE: &str =
+        "\nReview these changes with `clean_safe` or `codechisel clean` and re-run relevant tests.";
+    truncate(&lines.join("\n"), REASON_LIMIT - ADVICE.len()) + ADVICE
 }
 
 #[cfg(test)]
@@ -278,7 +338,12 @@ mod tests {
 
     fn invoke(input: &str, format: HookFormat) -> Value {
         let mut out = Vec::new();
-        run_stop_hook(Cursor::new(input.as_bytes()), &mut out, format).unwrap();
+        run_hook(
+            Cursor::new(input.as_bytes()),
+            &mut out,
+            HookEvent::Stop { format },
+        )
+        .unwrap();
         serde_json::from_slice(&out).unwrap()
     }
 
@@ -296,7 +361,7 @@ mod tests {
         fs::write(d.join("a.ts"), "// ==========\nexport const x = 1;\n").unwrap();
 
         let p = json!({
-            "cwd": d.to_str().unwrap(),
+            "cwd": d, "artifactDirectoryPath": d, "conversationId": "guards",
             "continuationActive": true,
             "terminationReason": "NO_TOOL_CALL",
             "fullyIdle": true
@@ -304,25 +369,26 @@ mod tests {
         assert_eq!(invoke(&p.to_string(), HookFormat::Antigravity), json!({}));
 
         let p2 = json!({
-            "cwd": d.to_str().unwrap(),
+            "cwd": d, "artifactDirectoryPath": d, "conversationId": "guards",
             "stop_hook_active": true
         });
         assert_eq!(invoke(&p2.to_string(), HookFormat::ClaudeCode), json!({}));
 
         let p3 = json!({
-            "cwd": d.to_str().unwrap(),
+            "cwd": d, "artifactDirectoryPath": d, "conversationId": "guards",
             "terminationReason": "USER_CANCELED",
             "fullyIdle": true
         });
         assert_eq!(invoke(&p3.to_string(), HookFormat::Antigravity), json!({}));
 
         let p4 = json!({
-            "cwd": d.to_str().unwrap(),
+            "cwd": d, "artifactDirectoryPath": d, "conversationId": "guards",
             "terminationReason": "NO_TOOL_CALL",
             "fullyIdle": false
         });
         assert_eq!(invoke(&p4.to_string(), HookFormat::Antigravity), json!({}));
 
+        assert!(!d.join("scratch").exists());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -330,7 +396,8 @@ mod tests {
     fn hook_ignores_non_git_and_clean_diff_repos() {
         let non_git = temp_dir("nongit");
         fs::write(non_git.join("a.ts"), "// ==========\nexport const x = 1;\n").unwrap();
-        let p = json!({ "cwd": non_git.to_str().unwrap() });
+        let p =
+            json!({ "cwd": non_git, "artifactDirectoryPath": non_git, "conversationId":"non-git" });
         assert_eq!(invoke(&p.to_string(), HookFormat::Antigravity), json!({}));
         let _ = fs::remove_dir_all(&non_git);
 
@@ -339,8 +406,10 @@ mod tests {
         fs::write(clean.join("a.ts"), "export const x = 1;\n").unwrap();
         run_git(&clean, &["add", "."]);
         run_git(&clean, &["commit", "-qm", "init"]);
-        let p = json!({ "workspacePaths": [clean.to_str().unwrap()] });
+        let p = json!({ "workspacePaths": [clean], "artifactDirectoryPath": clean, "conversationId":"clean" });
         assert_eq!(invoke(&p.to_string(), HookFormat::Antigravity), json!({}));
+        let clean_root = git_worktree_root(&clean).unwrap();
+        assert!(state_path(&p, "clean", &clean_root.to_string_lossy()).exists());
         let _ = fs::remove_dir_all(&clean);
     }
 
@@ -387,14 +456,20 @@ mod tests {
         assert_eq!(cc["decision"], "block");
         assert!(cc["reason"].as_str().unwrap().contains("a.ts"));
 
-        // Cleaning the file clears the state file cleanly on the next run.
+        // A clean diff resets counts so reintroduction triggers again.
         fs::write(repo.join("a.ts"), "export const x = 1;\n").unwrap();
         let after_clean = invoke(&payload.to_string(), HookFormat::Antigravity);
         assert_eq!(after_clean, json!({}));
-        assert!(
-            !art.join("scratch")
-                .join(".codechisel_stop_state.json")
-                .exists()
+        let repo_root = git_worktree_root(&repo).unwrap();
+        let root_key = repo_root.to_string_lossy();
+        assert_eq!(
+            read_state(
+                &state_path(&payload, "conv-123", &root_key),
+                "conv-123",
+                &root_key
+            )
+            .unwrap(),
+            Some(Counts::new())
         );
 
         let _ = fs::remove_dir_all(&repo);

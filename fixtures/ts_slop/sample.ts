@@ -3,7 +3,7 @@
 // ==========================================
 
 /**
- * Formats a user display name.
+ * Formats a display name.
  * @param first - The first name
  * @param last - The last name
  */

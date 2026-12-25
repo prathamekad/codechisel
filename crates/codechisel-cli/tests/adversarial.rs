@@ -936,3 +936,63 @@ fn readme_before_and_after_example_matches_actual_clean_output() {
     assert_eq!(actual_after.trim(), expected_after.trim());
     let _ = fs::remove_dir_all(&d);
 }
+#[test]
+fn git_scans_ignore_drivers_and_leave_the_index_untouched() {
+    let dir = fresh_dir("git-read-only");
+    run_git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join(".gitattributes"), "a.ts -diff\nb.ts diff=probe\n").unwrap();
+    for name in ["a.ts", "b.ts", "same.ts"] {
+        fs::write(dir.join(name), "export const x = 1;\n").unwrap();
+    }
+    run_git(&dir, &["add", "."]);
+    run_git(&dir, &["commit", "-qm", "initial"]);
+    for name in ["a.ts", "b.ts"] {
+        fs::write(dir.join(name), "// ==========\nexport const x = 1;\n").unwrap();
+    }
+    // Force a stat-cache miss without changing the tracked contents.
+    fs::File::options()
+        .write(true)
+        .open(dir.join("same.ts"))
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000),
+        )
+        .unwrap();
+    run_git(
+        &dir,
+        &[
+            "config",
+            "diff.probe.textconv",
+            "echo called > converted; cat",
+        ],
+    );
+    run_git(
+        &dir,
+        &["config", "core.fsmonitor", "echo called > monitored; echo"],
+    );
+    let index = dir.join(".git/index");
+    let original = fs::read(&index).unwrap();
+    for args in [vec!["scan"], vec!["scan", "--base", "HEAD"]] {
+        let out = Command::new(bin_path())
+            .current_dir(&dir)
+            .args(args)
+            .args(["--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!dir.join("monitored").exists(), "ran fsmonitor");
+        assert!(!dir.join("converted").exists(), "ran textconv");
+        assert_eq!(report["safe_fixable"], 2, "{report}");
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            original,
+            "scan rewrote the index"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
