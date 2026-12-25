@@ -10,6 +10,7 @@ pub enum Language {
     JavaScript,
     Jsx,
     Python,
+    Go,
 }
 
 /// Languages whose code can call each other's utilities, so duplicate-utility
@@ -19,6 +20,7 @@ pub enum Language {
 pub enum LanguageFamily {
     JsTs,
     Python,
+    Go,
 }
 
 impl Language {
@@ -35,6 +37,7 @@ impl Language {
             Self::JavaScript => "javascript",
             Self::Jsx => "jsx",
             Self::Python => "python",
+            Self::Go => "go",
         }
     }
 
@@ -42,6 +45,7 @@ impl Language {
         match self {
             Self::TypeScript | Self::Tsx | Self::JavaScript | Self::Jsx => LanguageFamily::JsTs,
             Self::Python => LanguageFamily::Python,
+            Self::Go => LanguageFamily::Go,
         }
     }
 

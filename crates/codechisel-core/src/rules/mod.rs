@@ -1,11 +1,15 @@
 pub mod comments;
+pub mod go_rules;
 pub mod py_rules;
 pub mod ts_rules;
 
-use crate::lang::adapter_for;
-use crate::model::{Finding, Language, UtilitySymbol};
+use crate::lang::{adapter_for, node_text};
+use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use std::borrow::Cow;
-use tree_sitter::Tree;
+use std::collections::HashMap;
+use tree_sitter::{Node, Tree};
+
+pub(crate) const MAX_NESTING_DEPTH: usize = 4;
 
 pub fn analyze_tree(
     file: &str,
@@ -164,4 +168,234 @@ pub fn standalone_line_span(source: &str, start: usize, end: usize) -> Option<(u
         }
     }
     Some((line_start, line_end))
+}
+
+pub(crate) fn starts_with_any_ignore_case(text: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|prefix| {
+        text.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+pub(crate) fn has_descendant_kind(node: Node<'_>, kinds: &[&str]) -> bool {
+    let mut stack = vec![node];
+    let mut cursor = node.walk();
+    while let Some(n) = stack.pop() {
+        if kinds.contains(&n.kind()) {
+            return true;
+        }
+        stack.extend(n.children(&mut cursor));
+    }
+    false
+}
+
+pub(crate) fn non_comment_named_children<'a>(
+    node: Node<'a>,
+    comment_kinds: &[&str],
+) -> Vec<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|n| !comment_kinds.contains(&n.kind()))
+        .collect()
+}
+
+pub(crate) fn count_identifiers(root: Node<'_>, source: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" {
+            *counts.entry(node_text(n, source).to_string()).or_insert(0) += 1;
+        } else {
+            stack.extend(n.children(&mut cursor));
+        }
+    }
+    counts
+}
+
+/// The current file is excluded so a utility module never reports itself as a duplicate.
+pub(crate) fn utility_map<'a>(
+    existing_utils: &'a [UtilitySymbol],
+    file: &str,
+) -> HashMap<&'a str, &'a UtilitySymbol> {
+    existing_utils
+        .iter()
+        .filter(|u| u.file != file)
+        .map(|u| (u.normalized_name.as_str(), u))
+        .collect()
+}
+
+pub(crate) fn span_covering(first: Node<'_>, last: Node<'_>) -> Span {
+    let mut span = Span::from_node(first);
+    let end = Span::from_node(last);
+    span.end_byte = end.end_byte;
+    span.end_line = end.end_line;
+    span.end_col = end.end_col;
+    span
+}
+
+pub(crate) fn safe_fix(
+    rule_id: &str,
+    file: &str,
+    span: Span,
+    range: (usize, usize),
+    replacement: String,
+    message: String,
+    rationale: &str,
+) -> Finding {
+    Finding {
+        rule_id: rule_id.to_string(),
+        tier: Tier::Safe,
+        severity: Severity::Low,
+        file: file.to_string(),
+        span,
+        message,
+        rationale: rationale.to_string(),
+        edit: Some(TextEdit {
+            start_byte: range.0,
+            end_byte: range.1,
+            replacement,
+            rule_id: rule_id.to_string(),
+        }),
+    }
+}
+
+pub(crate) fn diagnostic(
+    rule_id: &str,
+    severity: Severity,
+    file: &str,
+    span: Span,
+    message: String,
+    rationale: &str,
+) -> Finding {
+    Finding {
+        rule_id: rule_id.to_string(),
+        tier: Tier::Diagnostic,
+        severity,
+        file: file.to_string(),
+        span,
+        message,
+        rationale: rationale.to_string(),
+        edit: None,
+    }
+}
+
+/// Grammar vocabulary for measuring control-flow depth inside one function body.
+pub(crate) struct NestingKinds {
+    pub nesting: &'static [&'static str],
+    /// An `if` reached as the alternative of another `if` continues an `else if` chain at
+    /// the same depth.
+    pub if_kind: &'static str,
+    /// Nested functions are measured on their own, so the walk stops at them.
+    pub functions: &'static [&'static str],
+}
+
+pub(crate) fn measure_nesting(body: Node<'_>, kinds: &NestingKinds) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack = vec![(body, 0usize, false)];
+    let mut cursor = body.walk();
+    while let Some((node, depth, continues_chain)) = stack.pop() {
+        let kind = node.kind();
+        if kinds.functions.contains(&kind) {
+            continue;
+        }
+        let next_depth = if continues_chain || !kinds.nesting.contains(&kind) {
+            depth
+        } else {
+            depth + 1
+        };
+        max_depth = max_depth.max(next_depth);
+
+        let alternative = node.child_by_field_name("alternative");
+        for child in node.named_children(&mut cursor) {
+            let chained = child.kind() == kinds.if_kind
+                && (kind == "else_clause" || alternative.is_some_and(|alt| alt.id() == child.id()));
+            stack.push((child, next_depth, chained));
+        }
+    }
+    max_depth
+}
+
+pub(crate) fn check_deep_nesting(
+    file: &str,
+    fn_node: Node<'_>,
+    name: &str,
+    body: Node<'_>,
+    kinds: &NestingKinds,
+    findings: &mut Vec<Finding>,
+) {
+    let depth = measure_nesting(body, kinds);
+    if depth < MAX_NESTING_DEPTH {
+        return;
+    }
+    findings.push(diagnostic(
+        "complexity/deep-nesting",
+        Severity::Medium,
+        file,
+        Span::from_node(fn_node),
+        format!(
+            "Function `{name}` reaches control-flow nesting depth {depth} (threshold: {MAX_NESTING_DEPTH})."
+        ),
+        "Deeply nested branches can usually be flattened with early returns / guard clauses.",
+    ));
+}
+
+pub(crate) fn check_reinvented_util(
+    file: &str,
+    fn_node: Node<'_>,
+    name: &str,
+    util_map: &HashMap<&str, &UtilitySymbol>,
+    findings: &mut Vec<Finding>,
+) {
+    let norm = normalize_symbol_name(name);
+    if norm.len() < 4 {
+        return;
+    }
+    let Some(existing) = util_map.get(norm.as_str()) else {
+        return;
+    };
+    findings.push(diagnostic(
+        "duplication/reinvented-util",
+        Severity::Medium,
+        file,
+        Span::from_node(fn_node),
+        format!(
+            "Function `{name}` may duplicate existing utility `{}` in `{}:{}`.",
+            existing.name, existing.file, existing.line
+        ),
+        "Reusing the repository's existing utility prevents drift and duplicate maintenance.",
+    ));
+}
+
+pub(crate) fn single_use_wrapper(file: &str, fn_node: Node<'_>, name: &str) -> Finding {
+    diagnostic(
+        "abstraction/single-use-wrapper",
+        Severity::Low,
+        file,
+        Span::from_node(fn_node),
+        format!("Private helper `{name}` only forwards to a single call and is called once."),
+        "Single-use pass-through wrappers add indirection without isolating complexity.",
+    )
+}
+
+pub(crate) fn single_use_return_temp(file: &str, decl: Node<'_>, name: &str) -> Finding {
+    diagnostic(
+        "expr/single-use-return-temp",
+        Severity::Low,
+        file,
+        Span::from_node(decl),
+        format!("Variable `{name}` is assigned and immediately returned on the next line."),
+        "Returning the expression directly avoids unnecessary temporary variables unless the name adds domain clarity.",
+    )
+}
+
+pub(crate) fn parroting_doc(file: &str, span: Span, fn_name: &str) -> Finding {
+    diagnostic(
+        "docs/parroting-docstring",
+        Severity::Low,
+        file,
+        span,
+        format!("Doc comment for `{fn_name}` merely repeats its name and parameter names."),
+        "Boilerplate doc comments that restate the signature add clutter and go stale quickly.",
+    )
 }

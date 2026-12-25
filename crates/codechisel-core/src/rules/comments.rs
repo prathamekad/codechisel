@@ -1,6 +1,6 @@
 use crate::lang::{CommentSyntax, adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier};
-use crate::rules::standalone_line_span;
+use crate::rules::{standalone_line_span, starts_with_any_ignore_case};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
@@ -293,13 +293,6 @@ fn split_single_line_comment<'a>(raw: &'a str, syntax: &CommentSyntax) -> Option
         .line_prefixes
         .iter()
         .find_map(|prefix| raw.strip_prefix(prefix).map(|rest| (prefix.len(), rest)))
-}
-
-fn starts_with_any_ignore_case(text: &str, prefixes: &[&str]) -> bool {
-    prefixes.iter().any(|prefix| {
-        text.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    })
 }
 
 fn verbatim_comment_lines(

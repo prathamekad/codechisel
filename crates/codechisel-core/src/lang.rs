@@ -1,5 +1,6 @@
 use crate::error::{ChiselError, Result};
 use crate::model::{ExportSignature, Finding, Language, UtilitySymbol};
+use crate::rules::go_rules::GoAdapter;
 use crate::rules::{py_rules, ts_rules};
 use std::collections::BTreeSet;
 use tree_sitter::{Node, Parser, Tree};
@@ -77,6 +78,10 @@ static REGISTRY: &[Registration] = &[
     Registration {
         extensions: &["py", "pyi"],
         adapter: &PythonAdapter,
+    },
+    Registration {
+        extensions: &["go"],
+        adapter: &GoAdapter,
     },
 ];
 
@@ -525,8 +530,31 @@ fn strip_comments_in_sig(text: &str) -> String {
         .join(" ")
 }
 
-fn normalize_sig(raw: &str) -> String {
+pub(crate) fn normalize_sig(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whitespace-normalized source of `node` with every comment blanked out, so a comment
+/// cleanup inside a declaration never reads as a signature change.
+pub(crate) fn signature_text(node: Node<'_>, source: &str, comment_kinds: &[&str]) -> String {
+    let mut text = String::new();
+    let mut pos = node.start_byte();
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if comment_kinds.contains(&n.kind()) {
+            text.push_str(source.get(pos..n.start_byte()).unwrap_or(""));
+            text.push(' ');
+            pos = n.end_byte();
+            continue;
+        }
+        for idx in (0..n.child_count()).rev() {
+            if let Some(child) = n.child(idx) {
+                stack.push(child);
+            }
+        }
+    }
+    text.push_str(source.get(pos..node.end_byte()).unwrap_or(""));
+    normalize_sig(&text)
 }
 
 #[cfg(test)]
@@ -541,6 +569,7 @@ mod tests {
             Language::JavaScript,
             Language::Jsx,
             Language::Python,
+            Language::Go,
         ];
         for language in all {
             // Fails to compile when a variant is added, so `all` cannot silently fall behind.
@@ -549,7 +578,8 @@ mod tests {
                 | Language::Tsx
                 | Language::JavaScript
                 | Language::Jsx
-                | Language::Python => {}
+                | Language::Python
+                | Language::Go => {}
             }
         }
         all.to_vec()

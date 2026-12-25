@@ -1,0 +1,1103 @@
+use crate::lang::{
+    CommentSyntax, LanguageAdapter, field_text, find_declaration_line, node_text, normalize_sig,
+    signature_text,
+};
+use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
+use crate::rules::{
+    NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
+    has_descendant_kind, is_parroting_docstring, non_comment_named_children, parroting_doc,
+    safe_fix, single_use_return_temp, single_use_wrapper, span_covering, split_identifier_words,
+    starts_with_any_ignore_case, utility_map,
+};
+use std::collections::{BTreeSet, HashMap};
+use tree_sitter::Node;
+
+const COMMENT: &[&str] = &["comment"];
+
+const GO_COMMENTS: CommentSyntax = CommentSyntax {
+    node_kinds: COMMENT,
+    line_prefixes: &["//"],
+    block_delimiters: Some(("/*", "*/")),
+    block_line_prefix: None,
+    doc_prefixes: &[],
+    directive_prefixes: &[
+        "go:",
+        "nolint",
+        "lint:",
+        "+build",
+        "export ",
+        "line ",
+        "Output:",
+        "Unordered output:",
+    ],
+    verbatim_markers: &["Output:", "Unordered output:"],
+};
+
+const GO_NESTING: NestingKinds = NestingKinds {
+    nesting: &[
+        "if_statement",
+        "for_statement",
+        "expression_switch_statement",
+        "type_switch_statement",
+        "select_statement",
+    ],
+    if_kind: "if_statement",
+    functions: &["func_literal"],
+};
+
+const REDUNDANT_BOOL_RATIONALE: &str = "The condition is built only from comparisons and logical operators, so it is already an untyped boolean; branching to return true/false is boilerplate.";
+
+pub struct GoAdapter;
+
+impl LanguageAdapter for GoAdapter {
+    fn language(&self) -> Language {
+        Language::Go
+    }
+
+    fn tree_sitter_language(&self) -> tree_sitter::Language {
+        tree_sitter_go::LANGUAGE.into()
+    }
+
+    fn comment_syntax(&self) -> CommentSyntax {
+        GO_COMMENTS
+    }
+
+    fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
+        extract_go_exports(source, root)
+    }
+
+    fn check_rules(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        findings: &mut Vec<Finding>,
+    ) {
+        check_go(file, source, root, existing_utils, findings);
+    }
+
+    fn fn_node_kinds(&self) -> &'static [&'static str] {
+        &["function_declaration", "method_declaration"]
+    }
+
+    fn export_fn_kinds(&self) -> &'static [&'static str] {
+        &["function"]
+    }
+
+    fn find_symbol_line(&self, source: &str, name: &str) -> Option<usize> {
+        find_declaration_line(source, "func", name)
+    }
+
+    fn protected_comment_lines(&self, source: &str, root: Node<'_>) -> BTreeSet<usize> {
+        attached_doc_lines(source, root)
+    }
+}
+
+fn check_go(
+    file: &str,
+    source: &str,
+    root: Node<'_>,
+    existing_utils: &[UtilitySymbol],
+    findings: &mut Vec<Finding>,
+) {
+    let ident_counts = count_identifiers(root, source);
+    let util_map = utility_map(existing_utils, file);
+    let bools_rebound = rebinds_bool_constants(root, source);
+
+    for (decl, docs) in doc_comments_by_child(root) {
+        if !matches!(decl.kind(), "function_declaration" | "method_declaration") {
+            continue;
+        }
+        if !docs.is_empty() {
+            check_parroting_doc(file, source, decl, &docs, findings);
+        }
+        if decl.kind() == "function_declaration"
+            && let Some(name) = field_text(decl, "name", source)
+        {
+            check_single_use_wrapper(file, decl, &name, &ident_counts, findings);
+            check_reinvented_util(file, decl, &name, &util_map, findings);
+        }
+    }
+
+    // Each entry carries whether the node is the `else if` alternative of its parent.
+    let mut stack = vec![(root, false)];
+    let mut cursor = root.walk();
+    while let Some((node, is_else_if)) = stack.pop() {
+        match node.kind() {
+            "if_statement" => {
+                if !is_else_if && !bools_rebound {
+                    check_redundant_bool_if(file, source, node, findings);
+                }
+                check_empty_else(file, source, node, findings);
+            }
+            "statement_list" => {
+                if !bools_rebound {
+                    check_redundant_bool_tail(file, source, node, findings);
+                }
+                check_return_temp(file, source, node, findings);
+            }
+            "function_declaration" | "method_declaration" | "func_literal" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let name = field_text(node, "name", source)
+                        .unwrap_or_else(|| "<anonymous>".to_string());
+                    check_deep_nesting(file, node, &name, body, &GO_NESTING, findings);
+                }
+            }
+            _ => {}
+        }
+
+        let alternative = if node.kind() == "if_statement" {
+            node.child_by_field_name("alternative")
+        } else {
+            None
+        };
+        let first = stack.len();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, alternative.is_some_and(|alt| alt.id() == child.id())));
+        }
+        stack[first..].reverse();
+    }
+}
+
+/// `true` and `false` are predeclared identifiers in Go, not keywords, so a file that
+/// rebinds either one cannot have its boolean returns rewritten.
+fn rebinds_bool_constants(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        let rebinds = match node.kind() {
+            "identifier" | "type_identifier" => {
+                matches!(node_text(node, source), "true" | "false")
+            }
+            "short_var_declaration" | "range_clause" => node
+                .child_by_field_name("left")
+                .is_some_and(|left| has_descendant_kind(left, &["true", "false"])),
+            _ => false,
+        };
+        if rebinds {
+            return true;
+        }
+        stack.extend(node.children(&mut cursor));
+    }
+    false
+}
+
+/// Tier 1 Safe: `if <cond> { return true } else { return false }` becomes `return <cond>`.
+/// Skips `else if` chain members, `if` initializers, comments, and multi-line conditions.
+fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if node.child_by_field_name("initializer").is_some() {
+        return;
+    }
+    let (Some(cond), Some(cons), Some(alt)) = (
+        node.child_by_field_name("condition"),
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    if alt.kind() != "block" {
+        return;
+    }
+    let (Some(then_bool), Some(else_bool)) = (single_return_bool(cons), single_return_bool(alt))
+    else {
+        return;
+    };
+    if then_bool == else_bool {
+        return;
+    }
+    let Some(replacement) = bool_return(source, cond, then_bool) else {
+        return;
+    };
+    if has_descendant_kind(node, COMMENT) {
+        return;
+    }
+    findings.push(safe_fix(
+        "expr/redundant-bool",
+        file,
+        Span::from_node(node),
+        (node.start_byte(), node.end_byte()),
+        replacement.clone(),
+        format!("Simplify redundant boolean if/else to `{replacement}`."),
+        REDUNDANT_BOOL_RATIONALE,
+    ));
+}
+
+/// Tier 1 Safe: `if <cond> { return true }` directly followed by `return false` becomes
+/// `return <cond>`, under the same rules as the `else` form.
+fn check_redundant_bool_tail(
+    file: &str,
+    source: &str,
+    list: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let stmts = non_comment_named_children(list, COMMENT);
+    for pair in stmts.windows(2) {
+        let (if_stmt, ret) = (pair[0], pair[1]);
+        if if_stmt.kind() != "if_statement"
+            || if_stmt.child_by_field_name("initializer").is_some()
+            || if_stmt.child_by_field_name("alternative").is_some()
+        {
+            continue;
+        }
+        let (Some(cond), Some(cons)) = (
+            if_stmt.child_by_field_name("condition"),
+            if_stmt.child_by_field_name("consequence"),
+        ) else {
+            continue;
+        };
+        let (Some(then_bool), Some(after_bool)) = (single_return_bool(cons), return_bool(ret))
+        else {
+            continue;
+        };
+        if then_bool == after_bool {
+            continue;
+        }
+        // The merged rewrite deletes everything between the two statements.
+        let gap_is_blank = source
+            .get(if_stmt.end_byte()..ret.start_byte())
+            .is_some_and(|gap| gap.chars().all(|c| c.is_whitespace() || c == ';'));
+        if !gap_is_blank {
+            continue;
+        }
+        let Some(replacement) = bool_return(source, cond, then_bool) else {
+            continue;
+        };
+        if has_descendant_kind(if_stmt, COMMENT) || has_descendant_kind(ret, COMMENT) {
+            continue;
+        }
+        findings.push(safe_fix(
+            "expr/redundant-bool",
+            file,
+            span_covering(if_stmt, ret),
+            (if_stmt.start_byte(), ret.end_byte()),
+            replacement.clone(),
+            format!("Simplify redundant boolean if/return to `{replacement}`."),
+            REDUNDANT_BOOL_RATIONALE,
+        ));
+    }
+}
+
+fn bool_return(source: &str, cond: Node<'_>, value: bool) -> Option<String> {
+    let inner = unwrap_parens(cond);
+    if !is_untyped_bool(inner, source) {
+        return None;
+    }
+    let text = node_text(inner, source).trim();
+    if text.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(if value {
+        format!("return {text}")
+    } else {
+        format!("return !({text})")
+    })
+}
+
+/// Comparisons yield untyped booleans, and `!`, `&&`, `||` over untyped booleans stay
+/// untyped, so `return <cond>` converts to the result type exactly like the literals did.
+/// A bare identifier or call could be a named bool type (`type Flag bool`), which would
+/// not convert to a plain `bool` result.
+fn is_untyped_bool(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        let operator = node
+            .child_by_field_name("operator")
+            .map(|op| node_text(op, source));
+        match (node.kind(), operator) {
+            ("true" | "false", _) => {}
+            ("binary_expression", Some("==" | "!=" | "<" | "<=" | ">" | ">=")) => {}
+            ("binary_expression", Some("&&" | "||")) => {
+                let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return false;
+                };
+                stack.push(right);
+                stack.push(left);
+            }
+            ("unary_expression", Some("!")) => {
+                let Some(operand) = node.child_by_field_name("operand") else {
+                    return false;
+                };
+                stack.push(operand);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+/// Tier 1 Safe: drop an empty `else {}`. Go requires braces on every branch, so removing
+/// one can never re-attach a different `else`, even at the end of an `else if` chain.
+fn check_empty_else(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    if alt.kind() != "block" || alt.named_child_count() > 0 {
+        return;
+    }
+    // A comment between `}` and `else` would be deleted with the branch.
+    let gap_has_comment = source
+        .get(cons.end_byte()..alt.start_byte())
+        .is_none_or(|gap| gap.contains("//") || gap.contains("/*"));
+    if gap_has_comment {
+        return;
+    }
+    findings.push(safe_fix(
+        "syntax/empty-block",
+        file,
+        Span::from_node(alt),
+        (cons.end_byte(), alt.end_byte()),
+        String::new(),
+        "Remove empty `else {}` block.".to_string(),
+        "An empty else branch has no runtime effect.",
+    ));
+}
+
+fn block_statements(block: Node<'_>) -> Vec<Node<'_>> {
+    let mut stmts = Vec::new();
+    for child in non_comment_named_children(block, COMMENT) {
+        if child.kind() == "statement_list" {
+            stmts.extend(non_comment_named_children(child, COMMENT));
+        } else {
+            stmts.push(child);
+        }
+    }
+    stmts
+}
+
+fn single_return_bool(block: Node<'_>) -> Option<bool> {
+    match block_statements(block).as_slice() {
+        [stmt] => return_bool(*stmt),
+        _ => None,
+    }
+}
+
+fn return_bool(stmt: Node<'_>) -> Option<bool> {
+    if stmt.kind() != "return_statement" {
+        return None;
+    }
+    let values = stmt.named_child(0)?;
+    if values.kind() != "expression_list" || values.named_child_count() != 1 {
+        return None;
+    }
+    match values.named_child(0)?.kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Tier 2 Diagnostic: `res := expr` immediately followed by `return res`.
+fn check_return_temp(file: &str, source: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
+    let stmts = non_comment_named_children(list, COMMENT);
+    for pair in stmts.windows(2) {
+        let (decl, ret) = (pair[0], pair[1]);
+        if decl.kind() != "short_var_declaration" || ret.kind() != "return_statement" {
+            continue;
+        }
+        let Some(name) = sole_identifier(decl.child_by_field_name("left"), source) else {
+            continue;
+        };
+        if decl
+            .child_by_field_name("right")
+            .is_none_or(|values| values.named_child_count() != 1)
+        {
+            continue;
+        }
+        if sole_identifier(ret.named_child(0), source) != Some(name)
+            || shadows_named_result(decl, source, name)
+        {
+            continue;
+        }
+        findings.push(single_use_return_temp(file, decl, name));
+    }
+}
+
+fn sole_identifier<'a>(list: Option<Node<'_>>, source: &'a str) -> Option<&'a str> {
+    let list = list?;
+    if list.kind() != "expression_list" || list.named_child_count() != 1 {
+        return None;
+    }
+    let ident = list.named_child(0)?;
+    (ident.kind() == "identifier").then(|| node_text(ident, source))
+}
+
+fn shadows_named_result(node: Node<'_>, source: &str, name: &str) -> bool {
+    let mut current = node.parent();
+    while let Some(n) = current {
+        if matches!(
+            n.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            let Some(result) = n.child_by_field_name("result") else {
+                return false;
+            };
+            let mut cursor = result.walk();
+            return result.named_children(&mut cursor).any(|param| {
+                let mut names = param.walk();
+                param
+                    .children_by_field_name("name", &mut names)
+                    .any(|ident| node_text(ident, source) == name)
+            });
+        }
+        current = n.parent();
+    }
+    false
+}
+
+/// Tier 2 Diagnostic: unexported function whose body only returns one call and that is
+/// called once in this file. Other files of the package may call it too, so this stays
+/// a review hint.
+fn check_single_use_wrapper(
+    file: &str,
+    decl: Node<'_>,
+    name: &str,
+    ident_counts: &HashMap<String, usize>,
+    findings: &mut Vec<Finding>,
+) {
+    if is_exported(name) || matches!(name, "main" | "init") {
+        return;
+    }
+    let Some(body) = decl.child_by_field_name("body") else {
+        return;
+    };
+    let [ret] = block_statements(body)[..] else {
+        return;
+    };
+    let forwards_one_call = ret.kind() == "return_statement"
+        && ret.named_child(0).is_some_and(|values| {
+            values.kind() == "expression_list"
+                && values.named_child_count() == 1
+                && values
+                    .named_child(0)
+                    .is_some_and(|value| value.kind() == "call_expression")
+        });
+    // One identifier is the declaration itself, the other the only call site.
+    if forwards_one_call && ident_counts.get(name) == Some(&2) {
+        findings.push(single_use_wrapper(file, decl, name));
+    }
+}
+
+/// Tier 2 Diagnostic: GoDoc that only restates the function and parameter names.
+fn check_parroting_doc(
+    file: &str,
+    source: &str,
+    decl: Node<'_>,
+    docs: &[Node<'_>],
+    findings: &mut Vec<Finding>,
+) {
+    let (Some(name), Some(first), Some(last)) =
+        (field_text(decl, "name", source), docs.first(), docs.last())
+    else {
+        return;
+    };
+    let mut prose = Vec::new();
+    for doc in docs {
+        let Some(body) = node_text(*doc, source).strip_prefix("//") else {
+            return;
+        };
+        let body = body.trim();
+        if !starts_with_any_ignore_case(body, GO_COMMENTS.directive_prefixes) {
+            prose.push(body);
+        }
+    }
+    if prose.is_empty() {
+        return;
+    }
+    let params = param_names(decl, source);
+    let mut idents: Vec<&str> = params.iter().map(String::as_str).collect();
+    idents.push(&name);
+    let doc_text = spell_out_identifiers(&prose.join("\n"), &idents);
+    if is_parroting_docstring(&doc_text, &name, &params) {
+        findings.push(parroting_doc(file, span_covering(*first, *last), &name));
+    }
+}
+
+/// GoDoc opens with the declared name (`// ParseURL parses ...`). Splitting such identifiers
+/// into words lets that convention count as echoing the signature rather than as new prose.
+fn spell_out_identifiers(doc: &str, idents: &[&str]) -> String {
+    let mut out = String::with_capacity(doc.len());
+    let mut word = String::new();
+    for ch in doc.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            word.push(ch);
+            continue;
+        }
+        push_word(&mut out, &word, idents);
+        word.clear();
+        out.push(ch);
+    }
+    push_word(&mut out, &word, idents);
+    out
+}
+
+fn push_word(out: &mut String, word: &str, idents: &[&str]) {
+    if idents.contains(&word) {
+        out.push_str(&split_identifier_words(word).join(" "));
+    } else {
+        out.push_str(word);
+    }
+}
+
+fn param_names(decl: Node<'_>, source: &str) -> Vec<String> {
+    let Some(params) = decl.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut cursor = params.walk();
+    for param in params.named_children(&mut cursor) {
+        let mut inner = param.walk();
+        names.extend(
+            param
+                .children_by_field_name("name", &mut inner)
+                .map(|ident| node_text(ident, source).to_string()),
+        );
+    }
+    names
+}
+
+fn is_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
+}
+
+/// Pairs each named non-comment child of `parent` with the comments directly above it (no
+/// blank line between), which is how Go attaches doc comments. A comment trailing code on
+/// the same line never starts a doc run.
+fn doc_comments_by_child<'a>(parent: Node<'a>) -> Vec<(Node<'a>, Vec<Node<'a>>)> {
+    let mut pairs = Vec::new();
+    let mut run: Vec<Node<'a>> = Vec::new();
+    let mut last_code_row = None;
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        let row = child.start_position().row;
+        let follows_run = run
+            .last()
+            .is_some_and(|prev| row == prev.end_position().row + 1);
+        if child.kind() == "comment" {
+            if !follows_run {
+                run.clear();
+            }
+            if last_code_row != Some(row) {
+                run.push(child);
+            }
+            continue;
+        }
+        if child.is_named() {
+            let docs = if follows_run {
+                std::mem::take(&mut run)
+            } else {
+                Vec::new()
+            };
+            pairs.push((child, docs));
+        }
+        run.clear();
+        last_code_row = Some(child.end_position().row);
+    }
+    pairs
+}
+
+/// Lines of comments that GoDoc publishes (exported declarations, struct fields, interface
+/// methods, the package clause) or that cgo compiles (the preamble above `import "C"`).
+fn attached_doc_lines(source: &str, root: Node<'_>) -> BTreeSet<usize> {
+    let mut lines = BTreeSet::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        for (child, docs) in doc_comments_by_child(parent) {
+            if !docs.is_empty() && documents_public_api(child, source) {
+                for doc in &docs {
+                    lines.extend(doc.start_position().row + 1..=doc.end_position().row + 1);
+                }
+            }
+            // Function bodies never hold package-level declarations.
+            if !matches!(child.kind(), "block" | "func_literal") && child.named_child_count() > 0 {
+                stack.push(child);
+            }
+        }
+    }
+    lines
+}
+
+fn documents_public_api(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        "package_clause" | "import_declaration" => true,
+        "function_declaration"
+        | "method_declaration"
+        | "method_elem"
+        | "method_spec"
+        | "type_spec"
+        | "type_alias"
+        | "const_spec"
+        | "var_spec" => declares_exported(node, source),
+        // An embedded field has no name and is promoted into the struct's API.
+        "field_declaration" => {
+            node.child_by_field_name("name").is_none() || declares_exported(node, source)
+        }
+        "type_declaration" | "const_declaration" | "var_declaration" => declaration_specs(node)
+            .into_iter()
+            .any(|spec| declares_exported(spec, source)),
+        _ => false,
+    }
+}
+
+fn declares_exported(node: Node<'_>, source: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children_by_field_name("name", &mut cursor)
+        .any(|ident| is_exported(node_text(ident, source)))
+}
+
+fn declaration_specs(decl: Node<'_>) -> Vec<Node<'_>> {
+    let is_spec =
+        |kind: &str| matches!(kind, "const_spec" | "var_spec" | "type_spec" | "type_alias");
+    let mut specs = Vec::new();
+    let mut cursor = decl.walk();
+    for child in decl.named_children(&mut cursor) {
+        if child.kind().ends_with("_spec_list") {
+            let mut inner = child.walk();
+            specs.extend(
+                child
+                    .named_children(&mut inner)
+                    .filter(|n| is_spec(n.kind())),
+            );
+        } else if is_spec(child.kind()) {
+            specs.push(child);
+        }
+    }
+    specs
+}
+
+/// Exported package-level functions, methods, types, constants, and variables. Function
+/// bodies and variable initializers are left out, so cleanups inside them never read as
+/// contract changes.
+fn extract_go_exports(source: &str, root: Node<'_>) -> Vec<ExportSignature> {
+    let mut exports = Vec::new();
+    let part = |node: Node<'_>, field: &str| {
+        node.child_by_field_name(field)
+            .map(|n| signature_text(n, source, COMMENT))
+            .unwrap_or_default()
+    };
+    let mut cursor = root.walk();
+    for decl in root.named_children(&mut cursor) {
+        match decl.kind() {
+            "function_declaration" | "method_declaration" => {
+                let Some(name) = field_text(decl, "name", source).filter(|n| is_exported(n)) else {
+                    continue;
+                };
+                let params = part(decl, "parameters");
+                let result = part(decl, "result");
+                let (kind, signature) = match decl.child_by_field_name("receiver") {
+                    Some(receiver) => (
+                        "method",
+                        format!(
+                            "func ({}) {name}{params} {result}",
+                            receiver_types(receiver, source)
+                        ),
+                    ),
+                    None => (
+                        "function",
+                        format!(
+                            "func {name}{}{params} {result}",
+                            part(decl, "type_parameters")
+                        ),
+                    ),
+                };
+                exports.push(ExportSignature {
+                    kind: kind.to_string(),
+                    name,
+                    signature: normalize_sig(&signature),
+                });
+            }
+            "type_declaration" | "const_declaration" | "var_declaration" => {
+                for spec in declaration_specs(decl) {
+                    let mut names = spec.walk();
+                    let names: Vec<&str> = spec
+                        .children_by_field_name("name", &mut names)
+                        .map(|ident| node_text(ident, source))
+                        .collect();
+                    let (kind, signature) = match spec.kind() {
+                        "var_spec" => (
+                            "var",
+                            format!("var {} {}", names.join(", "), part(spec, "type")),
+                        ),
+                        "const_spec" => (
+                            "const",
+                            format!("const {}", signature_text(spec, source, COMMENT)),
+                        ),
+                        _ => (
+                            "type",
+                            format!("type {}", signature_text(spec, source, COMMENT)),
+                        ),
+                    };
+                    for name in names.iter().filter(|n| is_exported(n)) {
+                        exports.push(ExportSignature {
+                            kind: kind.to_string(),
+                            name: (*name).to_string(),
+                            signature: normalize_sig(&signature),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    exports
+}
+
+fn receiver_types(receiver: Node<'_>, source: &str) -> String {
+    let mut cursor = receiver.walk();
+    receiver
+        .named_children(&mut cursor)
+        .filter_map(|param| param.child_by_field_name("type"))
+        .map(|ty| signature_text(ty, source, COMMENT))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lang::{extract_public_exports, parse_source};
+    use crate::model::{Finding, Language, ScanScope};
+    use crate::rewrite::apply_non_overlapping_edits;
+    use crate::{analyze_source_snippet, clean_repo, scan_repo};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn findings(src: &str) -> Vec<Finding> {
+        let parsed = parse_source(src, Language::Go).unwrap();
+        assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+        analyze_source_snippet("pkg/app.go", src, Language::Go).unwrap()
+    }
+
+    fn rules(src: &str) -> Vec<String> {
+        findings(src).into_iter().map(|f| f.rule_id).collect()
+    }
+
+    fn cleaned(src: &str) -> String {
+        let edits: Vec<_> = findings(src).into_iter().filter_map(|f| f.edit).collect();
+        let (out, _) = apply_non_overlapping_edits(src, &edits);
+        let reparsed = parse_source(&out, Language::Go).unwrap();
+        assert_eq!(
+            reparsed.parse_errors, 0,
+            "cleaned output must parse:\n{out}"
+        );
+        out
+    }
+
+    fn temp_repo(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("codechisel-go-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn rewrites_provable_boolean_returns() {
+        let src = "package p\n\nfunc a(x, y int) bool {\n\tif x > y && y != 0 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n\nfunc b(x int) bool {\n\tif (x <= 3) {\n\t\treturn false\n\t}\n\treturn true\n}\n\nfunc c(x int) bool {\n\tif !(x == 1) || x > 9 { return true }; return false\n}\n";
+        let out = cleaned(src);
+        assert!(out.contains("\treturn x > y && y != 0\n}"), "{out}");
+        assert!(out.contains("\treturn !(x <= 3)\n}"), "{out}");
+        assert!(out.contains("\treturn !(x == 1) || x > 9\n}"), "{out}");
+        assert!(
+            findings(&out).is_empty(),
+            "second pass must be clean:\n{out}"
+        );
+    }
+
+    #[test]
+    fn keeps_boolean_branches_that_are_not_provably_equivalent() {
+        let cases = [
+            // Named bool types do not convert to the declared result type.
+            "package p\ntype Flag bool\nfunc f(v Flag) bool {\n\tif v {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(v bool) bool {\n\tif !v {\n\t\treturn true\n\t}\n\treturn false\n}\n",
+            "package p\nfunc f(m map[int]int) bool {\n\tif _, ok := m[1]; ok {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(x int) bool {\n\tif x > 0 {\n\t\t// positive inputs are always accepted\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t}\n\t// zero is rejected for the partner API\n\treturn false\n}\n",
+            "package p\nfunc f(x int) bool {\n\tif x > 0 &&\n\t\tx < 9 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(x int) bool {\n\tif x == 0 {\n\t\treturn false\n\t} else if x > 0 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t} else {\n\t\treturn true\n\t}\n}\n",
+            "package p\nvar true = false\nfunc f(x int) bool {\n\tif x > 0 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n",
+            "package p\nfunc f(x int) bool {\n\ttrue := x > 1\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n",
+        ];
+        for src in cases {
+            let found = rules(src);
+            assert!(
+                !found.contains(&"expr/redundant-bool".to_string()),
+                "{found:?}\n{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn removes_empty_else_blocks_including_chain_tails() {
+        let src = "package p\n\nfunc f(x int) {\n\tif x > 0 {\n\t\twork()\n\t} else {\n\t}\n\tif x == 1 {\n\t\twork()\n\t} else if x == 2 {\n\t\twork()\n\t} else {}\n}\n\nfunc work() {}\n";
+        let out = cleaned(src);
+        assert_eq!(
+            out,
+            "package p\n\nfunc f(x int) {\n\tif x > 0 {\n\t\twork()\n\t}\n\tif x == 1 {\n\t\twork()\n\t} else if x == 2 {\n\t\twork()\n\t}\n}\n\nfunc work() {}\n"
+        );
+    }
+
+    #[test]
+    fn keeps_else_blocks_holding_comments() {
+        let src = "package p\n\nfunc f(x int) {\n\tif x > 0 {\n\t\twork()\n\t} else {\n\t\t// nothing to do for negatives\n\t}\n\tif x > 1 {\n\t\twork()\n\t} /* keep */ else {}\n}\n\nfunc work() {}\n";
+        assert!(rules(src).is_empty(), "{:?}", findings(src));
+    }
+
+    #[test]
+    fn strips_comment_slop_but_preserves_directives_godoc_and_example_output() {
+        let src = r#"//go:build linux
+
+// ==========================================
+// Request helpers
+// ==========================================
+
+// Package web serves pages.
+package web
+
+// #include <stdio.h>
+// ==========
+import "C"
+
+import "fmt"
+
+//go:generate stringer -type=Mode
+
+// 🚀 Handler serves the index page.
+// Check if the request is valid
+func Handler(n int) int {
+	// 🚀 Compute the total
+	total := 0
+	// Loop through the values
+	for i := 0; i < n; i++ {
+		total += i
+	}
+	//nolint:gomnd
+	// TODO: cache the total
+	return total
+}
+
+func ExampleHandler() {
+	fmt.Println(Handler(3))
+	// Output:
+	// 🚀 3
+	// ==========
+}
+
+// Config holds settings.
+type Config struct {
+	// 🚀 Name is shown in the UI.
+	Name string
+	// ==========
+	hidden int
+}
+"#;
+        let out = cleaned(src);
+        for kept in [
+            "//go:build linux",
+            "// Package web serves pages.",
+            "// #include <stdio.h>\n// ==========\nimport \"C\"",
+            "//go:generate stringer -type=Mode",
+            "// 🚀 Handler serves the index page.\n// Check if the request is valid\nfunc Handler",
+            "//nolint:gomnd",
+            "// TODO: cache the total",
+            "// Output:\n\t// 🚀 3\n\t// ==========\n}",
+            "// 🚀 Name is shown in the UI.",
+        ] {
+            assert!(out.contains(kept), "missing {kept:?} in:\n{out}");
+        }
+        for removed in [
+            "// ==========================================",
+            "// 🚀 Compute the total",
+            "// Loop through the values",
+            "\t// ==========\n\thidden",
+        ] {
+            assert!(!out.contains(removed), "kept {removed:?} in:\n{out}");
+        }
+        assert!(out.contains("// Request helpers\n"), "{out}");
+        assert!(
+            out.contains("\t// Compute the total\n\ttotal := 0"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn reports_go_tier2_diagnostics() {
+        let src = r#"package p
+
+// Sum returns the sum of values.
+func Sum(values []int) (total int) {
+	for _, v := range values {
+		if v > 0 {
+			switch {
+			case v > 10:
+				select {
+				default:
+					total += v
+				}
+			}
+		}
+	}
+	return total
+}
+
+func abs(x int) int {
+	return absValue(x)
+}
+
+func absValue(x int) int {
+	res := x * x
+	return res
+}
+
+func named(x int) (res int) {
+	if x > 0 {
+		res := x + 1
+		return res
+	}
+	return 0
+}
+
+var _ = abs(1)
+"#;
+        let found = findings(src);
+        let rules: Vec<&str> = found.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(rules.contains(&"complexity/deep-nesting"), "{found:?}");
+        assert!(rules.contains(&"docs/parroting-docstring"), "{found:?}");
+        assert!(
+            rules.contains(&"abstraction/single-use-wrapper"),
+            "{found:?}"
+        );
+        let temps: Vec<_> = found
+            .iter()
+            .filter(|f| f.rule_id == "expr/single-use-return-temp")
+            .collect();
+        assert_eq!(temps.len(), 1, "{found:?}");
+        assert!(temps[0].message.contains("`res`"));
+        assert_eq!(temps[0].span.start_line, 24);
+        assert!(found.iter().all(|f| f.edit.is_none()));
+    }
+
+    #[test]
+    fn else_if_chains_do_not_deepen_nesting() {
+        let mut src = String::from(
+            "package p\n\nfunc classify(x int) int {\n\tif x == 0 {\n\t\treturn 0\n\t}",
+        );
+        for i in 1..200 {
+            src.push_str(&format!(" else if x == {i} {{\n\t\treturn {i}\n\t}}"));
+        }
+        src.push_str("\n\treturn -1\n}\n");
+        assert!(findings(&src).is_empty());
+    }
+
+    #[test]
+    fn exports_cover_public_declarations_only() {
+        let src = r#"package p
+
+func Public[T any](v T) (T, error) { return v, nil }
+func private() {}
+func (s *Server) Start(port int) error { return nil }
+func (s *Server) stop() {}
+
+type (
+	Server struct {
+		// ==========
+		Addr string
+	}
+	internal int
+	Alias = Server
+)
+
+const MaxSize, minSize = 10, 1
+
+var (
+	Version string = "1"
+	build   = "dev"
+)
+"#;
+        let parsed = parse_source(src, Language::Go).unwrap();
+        let exports = extract_public_exports(src, &parsed.tree, Language::Go);
+        let sigs: Vec<(&str, &str)> = exports
+            .iter()
+            .map(|e| (e.kind.as_str(), e.signature.as_str()))
+            .collect();
+        assert_eq!(
+            sigs,
+            vec![
+                ("const", "const MaxSize, minSize = 10, 1"),
+                ("function", "func Public[T any](v T) (T, error)"),
+                ("method", "func (*Server) Start(port int) error"),
+                ("type", "type Alias = Server"),
+                ("type", "type Server struct { Addr string }"),
+                ("var", "var Version string"),
+            ]
+        );
+    }
+
+    #[test]
+    fn utility_index_matches_go_helpers_but_never_test_files() {
+        let dir = temp_repo("util");
+        fs::create_dir_all(dir.join("internal/util")).unwrap();
+        fs::write(
+            dir.join("internal/util/strings.go"),
+            "package util\n\nfunc FormatDate(s string) string { return s }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("internal/util/strings_test.go"),
+            "package util\n\nfunc ParseDuration(s string) string { return s }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("report.go"),
+            "package report\n\nfunc formatDate(s string) string { return s }\n\nfunc parseDuration(s string) string { return s }\n",
+        )
+        .unwrap();
+        fs::write(dir.join("report.py"), "def format_date(s):\n    return s\n").unwrap();
+
+        let scope = ScanScope::Paths(vec!["report.go".into(), "report.py".into()]);
+        let report = scan_repo(&dir, &scope).unwrap();
+        let go = &report.files[0];
+        let dupes: Vec<_> = go
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "duplication/reinvented-util")
+            .collect();
+        assert_eq!(dupes.len(), 1, "{:?}", go.findings);
+        assert!(dupes[0].message.contains("internal/util/strings.go:3"));
+        assert!(report.files[1].findings.is_empty(), "{:?}", report.files[1]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_repo_rewrites_go_once_and_is_idempotent() {
+        let dir = temp_repo("clean");
+        let src = "package main\n\nimport \"fmt\"\n\n// ==========\n\nfunc positive(x int) bool {\n\t// Check if x is positive\n\tif x > 0 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n\nfunc main() {\n\tif positive(2) {\n\t\tfmt.Println(\"yes\")\n\t} else {\n\t}\n}\n";
+        fs::write(dir.join("main.go"), src).unwrap();
+        let first = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(first.files_modified, 1, "{:?}", first.files);
+        assert_eq!(
+            fs::read_to_string(dir.join("main.go")).unwrap(),
+            "package main\n\nimport \"fmt\"\n\n\nfunc positive(x int) bool {\n\treturn x > 0\n}\n\nfunc main() {\n\tif positive(2) {\n\t\tfmt.Println(\"yes\")\n\t}\n}\n"
+        );
+        let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.total_edits, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

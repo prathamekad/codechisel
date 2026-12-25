@@ -190,6 +190,7 @@ fn is_utility_module_path(rel_path: &str) -> bool {
         )
     }) || file.starts_with("test_")
         || file.ends_with("_test.py")
+        || file.ends_with("_test.go")
         || file.contains(".test.")
         || file.contains(".spec.")
         || file == "__init__.py"
