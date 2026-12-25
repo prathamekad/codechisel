@@ -80,6 +80,8 @@ jobs:
           sha256sum codechisel-*.tar.gz codechisel-*.zip > SHA256SUMS.txt
           test "$(wc -l < SHA256SUMS.txt)" -eq 5
           cat SHA256SUMS.txt
+      - name: Render Homebrew formula
+        run: python3 packaging/homebrew/render_formula.py --version "$GITHUB_REF_NAME" --checksums dist/SHA256SUMS.txt --output dist/codechisel.rb
       - name: Publish release assets
         uses: softprops/action-gh-release@v2
         with:
@@ -88,3 +90,4 @@ jobs:
             dist/codechisel-*.tar.gz
             dist/codechisel-*.zip
             dist/SHA256SUMS.txt
+            dist/codechisel.rb

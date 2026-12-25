@@ -1,0 +1,43 @@
+name: Distribution
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  wrappers:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported runtimes on Linux, current ones elsewhere.
+          - os: ubuntu-latest
+            node: "18"
+            python: "3.9"
+          - os: macos-latest
+            node: lts/*
+            python: "3.x"
+          - os: windows-latest
+            node: lts/*
+            python: "3.x"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: npm launcher tests
+        working-directory: packages/npm
+        run: npm test
+      - name: PyPI launcher tests
+        working-directory: packages/pypi
+        run: python -m unittest discover -s tests -v
+      - name: Homebrew formula renderer tests
+        run: python -m unittest discover -s packaging/homebrew -p "test_*.py" -v

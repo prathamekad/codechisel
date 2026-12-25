@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
+use yaml_rust2::{Yaml, YamlLoader};
 
 fn source(path: &str) -> String {
     fs::read_to_string(
@@ -170,5 +172,141 @@ fn release_publishes_checksums_and_binstall_urls_for_every_archive() {
         );
         let format = if asset.ends_with(".zip") { "zip" } else { "tgz" };
         assert_eq!(entry["pkg-fmt"].as_str(), Some(format), "{target}");
+    }
+}
+fn yaml(path: &str) -> Yaml {
+    YamlLoader::load_from_str(&source(path))
+        .unwrap_or_else(|err| panic!("{path}: {err}"))
+        .remove(0)
+}
+
+fn keys(map: &Yaml) -> Vec<&str> {
+    map.as_hash()
+        .unwrap()
+        .keys()
+        .map(|k| k.as_str().unwrap())
+        .collect()
+}
+
+fn workspace_version() -> String {
+    let manifest: toml::Table = toml::from_str(&source("Cargo.toml")).unwrap();
+    manifest["workspace"]["package"]["version"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Clap rejects unknown subcommands, flags, and enum values before it handles a trailing
+/// `--help`, so this validates a documented command line without running it.
+fn assert_cli_accepts(command: &str) {
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '"' || c == '\''))
+        .collect();
+    assert_eq!(words[0], "codechisel", "{command}");
+    let output = Command::new(env!("CARGO_BIN_EXE_codechisel"))
+        .args(&words[1..])
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("Usage:"),
+        "CLI rejects `{command}`: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
+    let hooks = yaml(".pre-commit-hooks.yaml");
+    let hooks = hooks.as_vec().unwrap();
+    let ids: Vec<&str> = hooks.iter().map(|h| h["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["codechisel-scan", "codechisel-clean"]);
+    for (hook, entry) in hooks.iter().zip([
+        "codechisel scan --fail-on-findings",
+        "codechisel clean --apply",
+    ]) {
+        assert_eq!(hook["entry"].as_str(), Some(entry));
+        assert_eq!(hook["language"].as_str(), Some("system"));
+        let types: Vec<&str> = hook["types_or"]
+            .as_vec()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_str().unwrap())
+            .collect();
+        assert_eq!(types, ["ts", "tsx", "javascript", "jsx", "python"]);
+        assert_cli_accepts(&format!("{entry} src/app.ts"));
+    }
+}
+
+#[test]
+fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_scripts() {
+    let action = yaml("action.yml");
+    assert_eq!(action["runs"]["using"].as_str(), Some("composite"));
+    assert_eq!(
+        keys(&action["inputs"]),
+        ["version", "base", "mode", "format", "fail-on-findings", "upload-sarif"]
+    );
+    assert_eq!(
+        keys(&action["outputs"]),
+        ["total_findings", "safe_fixable", "diagnostics", "sarif_path"]
+    );
+    assert_eq!(
+        action["inputs"]["version"]["default"].as_str(),
+        Some(workspace_version().as_str())
+    );
+
+    let steps = action["runs"]["steps"].as_vec().unwrap();
+    let scripts: Vec<&str> = steps.iter().filter_map(|s| s["run"].as_str()).collect();
+    for step in steps.iter().filter(|s| !s["run"].is_badvalue()) {
+        assert_eq!(step["shell"].as_str(), Some("bash"), "{step:?}");
+        let script = step["run"].as_str().unwrap();
+        assert!(!script.contains("${{"), "use env: instead of expressions in scripts:\n{script}");
+    }
+    let install = scripts[0];
+    assert!(install.contains("SHA256SUMS.txt") && install.contains("refusing to run it"));
+    assert!(install.contains("--proto '=https'"));
+    for (_, asset) in release_assets() {
+        assert!(install.contains(&format!("asset={asset} ;;")), "{asset}");
+    }
+    let run = scripts.iter().find(|s| s.contains("codechisel scan")).unwrap();
+    for annotation in [r#"["warning", "SAFE-FIX"]"#, r#"["notice", "DIAGNOSTIC"]"#, r"::\($level) file="] {
+        assert!(run.contains(annotation), "{annotation}");
+    }
+    assert_cli_accepts("codechisel scan --base main --format json");
+    assert_cli_accepts("codechisel clean --base main --format json");
+    assert_cli_accepts("codechisel scan --all");
+}
+
+#[test]
+fn wrapper_packages_and_action_pin_the_workspace_version() {
+    let version = workspace_version();
+    let package: Value = serde_json::from_str(&source("packages/npm/package.json")).unwrap();
+    assert_eq!(package["version"], version.as_str());
+    assert!(package.get("dependencies").is_none());
+    let pyproject: toml::Table = toml::from_str(&source("packages/pypi/pyproject.toml")).unwrap();
+    assert_eq!(pyproject["project"]["version"].as_str(), Some(version.as_str()));
+    assert_eq!(
+        pyproject["project"]["dependencies"].as_array().map(Vec::len),
+        Some(0)
+    );
+    assert!(
+        source("packages/pypi/codechisel_bin/__init__.py")
+            .contains(&format!("__version__ = \"{version}\""))
+    );
+}
+
+#[test]
+fn release_renders_homebrew_formula_from_the_published_checksums() {
+    let workflow = source(".github/workflows/release.yml");
+    let publish = workflow.split_once("\n  publish:\n").unwrap().1;
+    let sums = publish.find("> SHA256SUMS.txt").unwrap();
+    let render = publish
+        .find("render_formula.py --version \"$GITHUB_REF_NAME\" --checksums dist/SHA256SUMS.txt --output dist/codechisel.rb")
+        .unwrap();
+    assert!(sums < render && render < publish.find("dist/codechisel.rb\n").unwrap());
+    let template = source("packaging/homebrew/codechisel.rb.tmpl");
+    for (_, asset) in release_assets().iter().filter(|(_, a)| a.ends_with(".tar.gz")) {
+        assert!(template.contains(&format!("{{{{sha256:{asset}}}}}")), "{asset}");
     }
 }

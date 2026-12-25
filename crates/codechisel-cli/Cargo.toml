@@ -19,6 +19,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 toml = "1"
+yaml-rust2 = "0.13"
 
 # `cargo binstall codechisel-cli` downloads the GitHub Release archive for the host target.
 [package.metadata.binstall]
