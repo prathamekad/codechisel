@@ -1138,6 +1138,85 @@ mod tests {
     }
 
     #[test]
+    fn rust_slop_fixture_hits_every_rule_and_cleans_to_expected_output() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scope = ScanScope::Paths(vec!["fixtures/rust_slop/sample.rs".into()]);
+        let report = scan_repo(&root, &scope).unwrap();
+        assert_eq!(report.files_scanned, 1);
+        let found: Vec<&str> = report.files[0]
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        for rule in [
+            "comment/divider-banner",
+            "comment/emoji-noise",
+            "comment/narration",
+            "expr/redundant-bool",
+            "syntax/empty-block",
+            "complexity/deep-nesting",
+            "abstraction/single-use-wrapper",
+            "docs/parroting-docstring",
+            "expr/single-use-return-temp",
+        ] {
+            assert!(found.contains(&rule), "missing {rule}: {found:?}");
+        }
+
+        let dir = temp_repo("fixture");
+        let original = fs::read_to_string(root.join("fixtures/rust_slop/sample.rs")).unwrap();
+        fs::write(dir.join("sample.rs"), original.replace("\r\n", "\n")).unwrap();
+        let applied = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(applied.files_modified, 1, "{:?}", applied.files);
+        let cleaned = fs::read_to_string(dir.join("sample.rs")).unwrap();
+        assert_eq!(
+            cleaned,
+            r#"// Inventory Helpers
+
+use std::collections::HashMap;
+
+/// Formats the item label.
+pub fn format_item_label(name: &str, sku: &str) -> String {
+    let clean_name = name.trim();
+    let clean_sku = sku.trim();
+    let label = format!("{clean_name} ({clean_sku})");
+    return label;
+}
+
+pub fn is_low_stock(count: u32) -> bool {
+    return count < 5;
+}
+
+fn has_reorder_flag(flags: &HashMap<String, bool>, sku: &str) -> bool {
+    flags.contains_key(sku) && flags[sku]
+}
+
+fn normalize_sku(sku: &str) -> String {
+    sku.to_uppercase()
+}
+
+pub fn restock_total(levels: &[u32], flags: &HashMap<String, bool>, sku: &str) -> u32 {
+    let mut total = 0;
+    for level in levels {
+        if *level < 10 {
+            if has_reorder_flag(flags, sku) {
+                for _ in 0..*level {
+                    if normalize_sku(sku).starts_with('A') {
+                        total += 1;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+"#
+        );
+        let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.total_edits, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clean_repo_rewrites_rust_once_and_is_idempotent() {
         let dir = temp_repo("clean");
         let src = "// ==========\n\nfn positive(x: i32) -> bool {\n    // Check if x is positive\n    if x > 0 {\n        return true;\n    } else {\n        return false;\n    }\n}\n\nfn main() {\n    if positive(2) {\n        println!(\"yes\");\n    } else {\n    }\n}\n";

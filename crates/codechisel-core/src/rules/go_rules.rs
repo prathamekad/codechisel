@@ -1086,6 +1086,102 @@ var (
     }
 
     #[test]
+    fn go_slop_fixture_hits_every_rule_and_cleans_to_expected_output() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let scope = ScanScope::Paths(vec!["fixtures/go_slop/sample.go".into()]);
+        let report = scan_repo(&root, &scope).unwrap();
+        assert_eq!(report.files_scanned, 1);
+        let found: Vec<&str> = report.files[0]
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        for rule in [
+            "comment/divider-banner",
+            "comment/emoji-noise",
+            "comment/narration",
+            "expr/redundant-bool",
+            "syntax/empty-block",
+            "complexity/deep-nesting",
+            "abstraction/single-use-wrapper",
+            "docs/parroting-docstring",
+            "expr/single-use-return-temp",
+        ] {
+            assert!(found.contains(&rule), "missing {rule}: {found:?}");
+        }
+
+        let dir = temp_repo("fixture");
+        let original = fs::read_to_string(root.join("fixtures/go_slop/sample.go")).unwrap();
+        fs::write(dir.join("sample.go"), original.replace("\r\n", "\n")).unwrap();
+        let applied = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(applied.files_modified, 1, "{:?}", applied.files);
+        let cleaned = fs::read_to_string(dir.join("sample.go")).unwrap();
+        assert_eq!(
+            cleaned,
+            r#"package orders
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// Order Helpers
+
+// FormatCustomerName formats the customer name.
+func FormatCustomerName(first string, last string) string {
+	cleanFirst := strings.TrimSpace(first)
+	cleanLast := strings.TrimSpace(last)
+	result := cleanFirst + " " + cleanLast
+	return result
+}
+
+// IsBulkOrder reports whether a quantity qualifies for bulk pricing.
+func IsBulkOrder(quantity int) bool {
+	return quantity >= 100
+}
+
+func hasCoupon(code string) bool {
+	return len(code) > 0 && code != "NONE"
+}
+
+func normalizeCoupon(code string) string {
+	return strings.ToUpper(code)
+}
+
+// ParseQuantity converts raw form input into a positive item count.
+func ParseQuantity(raw string) (int, error) {
+	qty, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, err
+	}
+	if qty <= 0 {
+		return 0, errors.New("quantity must be positive")
+	}
+	return qty, nil
+}
+
+// ApplyCoupon returns the discounted total for a coupon code.
+func ApplyCoupon(total float64, code string, member bool, items int) float64 {
+	if hasCoupon(code) {
+		if member {
+			for i := 0; i < items; i++ {
+				if normalizeCoupon(code) == "VIP" {
+					total -= 1
+				}
+			}
+		}
+	}
+	return total
+}
+"#
+        );
+        let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.total_edits, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clean_repo_rewrites_go_once_and_is_idempotent() {
         let dir = temp_repo("clean");
         let src = "package main\n\nimport \"fmt\"\n\n// ==========\n\nfunc positive(x int) bool {\n\t// Check if x is positive\n\tif x > 0 {\n\t\treturn true\n\t} else {\n\t\treturn false\n\t}\n}\n\nfunc main() {\n\tif positive(2) {\n\t\tfmt.Println(\"yes\")\n\t} else {\n\t}\n}\n";
