@@ -1,36 +1,54 @@
+#[cfg(feature = "native")]
 pub mod diff;
 pub mod error;
+#[cfg(feature = "native")]
 pub mod history;
 pub mod lang;
 pub mod model;
+#[cfg(feature = "native")]
 pub mod profiler;
 pub mod rewrite;
 pub mod rules;
+#[cfg(feature = "native")]
 pub mod verify;
 
+#[cfg(feature = "native")]
 use crate::diff::discover_targets;
-use crate::error::{ChiselError, Result};
+#[cfg(feature = "native")]
+use crate::error::ChiselError;
+use crate::error::Result;
 use crate::lang::{extract_public_exports, parse_source};
+use crate::model::{CleanFileResult, Finding, Language, Tier};
+#[cfg(feature = "native")]
 use crate::model::{
-    CleanFileResult, CleanReport, FileReport, FileStatus, Finding, RepoConventions, ScanReport,
-    ScanScope, Tier, VerifyResult,
+    CleanReport, FileReport, FileStatus, RepoConventions, ScanReport, ScanScope, VerifyResult,
 };
+#[cfg(feature = "native")]
 use crate::profiler::{index_repo_utilities, profile_repository};
-use crate::rewrite::{apply_non_overlapping_edits, remap_changed_lines, unified_diff};
+use crate::rewrite::apply_non_overlapping_edits;
+#[cfg(feature = "native")]
+use crate::rewrite::remap_changed_lines;
+use crate::rewrite::unified_diff;
 use crate::rules::analyze_tree;
+#[cfg(feature = "native")]
 use crate::verify::{
     CommandOutcome, DEFAULT_VERIFY_TIMEOUT_SECS, build_verify_result, diff_exports,
     run_verify_command,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(feature = "native")]
 use std::fs;
+#[cfg(feature = "native")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "native")]
 use std::time::Duration;
 
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLEAN_PASSES: usize = 5;
 
 /// Read-only scan of the repository or selected diff/paths. Never mutates files.
+#[cfg(feature = "native")]
 pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
     let (scope_label, targets) = discover_targets(root, scope)?;
     let mut report = ScanReport {
@@ -109,6 +127,7 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
 
 /// Applies Tier 1 provably behavior-preserving AST cleanups with transactional
 /// rollback on write failure, spawn failure, or failed `--verify` checks.
+#[cfg(feature = "native")]
 pub fn clean_repo(
     root: &Path,
     scope: &ScanScope,
@@ -124,6 +143,7 @@ pub fn clean_repo(
     )
 }
 
+#[cfg(feature = "native")]
 pub fn clean_repo_with_timeout(
     root: &Path,
     scope: &ScanScope,
@@ -353,6 +373,7 @@ pub fn clean_repo_with_timeout(
     })
 }
 
+#[cfg(feature = "native")]
 fn restore_snapshots(snapshots: &[(PathBuf, String, Vec<u8>, Vec<u8>)]) -> Vec<String> {
     let mut errors = Vec::new();
     for (abs_path, rel_path, orig_bytes, written_bytes) in snapshots {
@@ -372,6 +393,7 @@ fn restore_snapshots(snapshots: &[(PathBuf, String, Vec<u8>, Vec<u8>)]) -> Vec<S
 }
 
 /// Runs syntax parse checks across scoped files and optionally executes a verification command.
+#[cfg(feature = "native")]
 pub fn verify_workspace(
     root: &Path,
     scope: &ScanScope,
@@ -385,6 +407,7 @@ pub fn verify_workspace(
     )
 }
 
+#[cfg(feature = "native")]
 pub fn verify_workspace_with_timeout(
     root: &Path,
     scope: &ScanScope,
@@ -427,6 +450,7 @@ pub fn verify_workspace_with_timeout(
     Ok(build_verify_result(syntax_ok, errors, cmd_outcome))
 }
 
+#[cfg(feature = "native")]
 pub fn get_repo_conventions(root: &Path) -> Result<RepoConventions> {
     profile_repository(root)
 }
@@ -443,7 +467,129 @@ pub fn analyze_source_snippet(
     Ok(analyze_tree(file, source, &parsed.tree, language, &[]))
 }
 
-#[cfg(test)]
+/// Result of [`clean_source_snippet`]: the findings on the original source, the cleaned
+/// source, and the same per-file diff and impact fields `clean_repo` reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnippetCleanResult {
+    pub language: Language,
+    pub parse_errors: usize,
+    pub findings: Vec<Finding>,
+    /// Equals the input when no edit applies or a safety gate rejected the rewrite.
+    pub cleaned: String,
+    #[serde(flatten)]
+    pub file: CleanFileResult,
+}
+
+/// In-memory equivalent of a dry-run `clean_repo` on one file, with the same passes and
+/// fail-closed gates but no repository utility index, filesystem, git, or processes.
+pub fn clean_source_snippet(
+    file: &str,
+    source: &str,
+    language: Language,
+) -> Result<SnippetCleanResult> {
+    let baseline = parse_source(source, language)?;
+    let mut result = SnippetCleanResult {
+        language,
+        parse_errors: baseline.parse_errors,
+        findings: Vec::new(),
+        cleaned: source.to_string(),
+        file: CleanFileResult {
+            path: file.to_string(),
+            exports_preserved: true,
+            ..CleanFileResult::default()
+        },
+    };
+    if baseline.parse_errors > 0 {
+        result.file.skipped_reason = Some(format!(
+            "fail-closed: {} syntax parse error(s) in source",
+            baseline.parse_errors
+        ));
+        return Ok(result);
+    }
+    result.findings = analyze_tree(file, source, &baseline.tree, language, &[]);
+    let baseline_exports = extract_public_exports(source, &baseline.tree, language);
+
+    let mut current = source.to_string();
+    let mut rule_counts = BTreeMap::<String, usize>::new();
+    for _pass in 0..MAX_CLEAN_PASSES {
+        let parsed = parse_source(&current, language)?;
+        if parsed.parse_errors > 0 {
+            break;
+        }
+        let safe_edits: Vec<_> = analyze_tree(file, &current, &parsed.tree, language, &[])
+            .into_iter()
+            .filter(|f| f.tier == Tier::Safe)
+            .filter_map(|f| f.edit)
+            .collect();
+        let (next, applied) = apply_non_overlapping_edits(&current, &safe_edits);
+        if applied.is_empty() || next == current {
+            break;
+        }
+        for edit in applied {
+            *rule_counts.entry(edit.rule_id.clone()).or_default() += 1;
+        }
+        current = next;
+    }
+    if current == source {
+        return Ok(result);
+    }
+
+    let after = parse_source(&current, language)?;
+    if after.parse_errors > 0 {
+        result.file.exports_preserved = false;
+        result.file.skipped_reason = Some(
+            "aborted rewrite: resulting AST had parse errors (original kept untouched)".to_string(),
+        );
+        return Ok(result);
+    }
+    let after_exports = extract_public_exports(&current, &after.tree, language);
+    let export_diffs = diff_exports(file, &baseline_exports, &after_exports);
+    if !export_diffs.is_empty() {
+        result.file.exports_preserved = false;
+        result.file.skipped_reason = Some(format!(
+            "aborted rewrite: public export signature changed ({})",
+            export_diffs.join("; ")
+        ));
+        return Ok(result);
+    }
+
+    let (diff, lines_removed, lines_added) = unified_diff(file, source, &current);
+    result.file = CleanFileResult {
+        path: file.to_string(),
+        edits_applied: rule_counts.values().sum(),
+        diff,
+        exports_preserved: true,
+        skipped_reason: None,
+        rule_counts,
+        lines_removed,
+        lines_added,
+        net_lines_saved: lines_removed as i64 - lines_added as i64,
+        bytes_saved: source.len() as i64 - current.len() as i64,
+    };
+    result.cleaned = current;
+    Ok(result)
+}
+
+/// Same contract as `verify::diff_exports`, which is unavailable without `native`.
+#[cfg(not(feature = "native"))]
+fn diff_exports(
+    path: &str,
+    before: &[crate::model::ExportSignature],
+    after: &[crate::model::ExportSignature],
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let before: BTreeSet<_> = before.iter().collect();
+    let after: BTreeSet<_> = after.iter().collect();
+    let removed = before
+        .difference(&after)
+        .map(|e| format!("{path}: export changed or removed: {}", e.signature));
+    let added = after
+        .difference(&before)
+        .map(|e| format!("{path}: unexpected export introduced: {}", e.signature));
+    removed.chain(added).collect()
+}
+
+#[cfg(all(test, feature = "native"))]
 mod tests {
     use super::*;
     use crate::model::Language;

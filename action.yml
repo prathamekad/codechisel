@@ -1,0 +1,218 @@
+name: CodeChisel
+description: Scan pull request diffs for AI-generated code bloat and annotate findings, using a checksum-verified CodeChisel release.
+author: prathamekad
+branding:
+  icon: scissors
+  color: orange
+
+inputs:
+  version:
+    description: CodeChisel release to install, without the leading `v`.
+    default: "0.1.0"
+  base:
+    description: Git ref or SHA to diff against. Defaults to the pull request base SHA, then the commit before a push. Without either, the whole repository is scanned.
+    default: ""
+  mode:
+    description: "`scan` fails on any finding or unparsable file. `clean-check` fails only when Tier 1 safe fixes are pending."
+    default: scan
+  format:
+    description: Report format printed to the log, `text`, `json`, or `sarif`.
+    default: text
+  fail-on-findings:
+    description: Fail the step according to `mode`. Set to `false` to only annotate.
+    default: "true"
+  upload-sarif:
+    description: "Upload SARIF to GitHub code scanning (the job needs `security-events: write`). Skipped with a warning if this CodeChisel version cannot write SARIF."
+    default: "false"
+
+outputs:
+  total_findings:
+    description: Number of findings in the scanned diff.
+    value: ${{ steps.scan.outputs.total_findings }}
+  safe_fixable:
+    description: Number of Tier 1 (SAFE-FIX) findings.
+    value: ${{ steps.scan.outputs.safe_fixable }}
+  diagnostics:
+    description: Number of Tier 2 (DIAGNOSTIC) findings.
+    value: ${{ steps.scan.outputs.diagnostics }}
+  sarif_path:
+    description: Path to the SARIF report, or empty when none was written.
+    value: ${{ steps.scan.outputs.sarif_path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install CodeChisel
+      shell: bash
+      env:
+        CODECHISEL_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}-${RUNNER_ARCH}" in
+          Linux-X64) asset=codechisel-x86_64-linux.tar.gz ;;
+          Linux-ARM64) asset=codechisel-aarch64-linux.tar.gz ;;
+          macOS-ARM64) asset=codechisel-aarch64-macos.tar.gz ;;
+          macOS-X64) asset=codechisel-x86_64-macos.tar.gz ;;
+          Windows-X64) asset=codechisel-x86_64-windows.zip ;;
+          *) echo "::error::CodeChisel has no prebuilt binary for ${RUNNER_OS}-${RUNNER_ARCH}"; exit 1 ;;
+        esac
+        version="${CODECHISEL_VERSION#v}"
+        if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+          echo "::error::version must look like 1.2.3, got '${CODECHISEL_VERSION}'"
+          exit 1
+        fi
+        dir="$(cd "$RUNNER_TEMP" && pwd)/codechisel-$version"
+        mkdir -p "$dir"
+        url="https://github.com/prathamekad/codechisel/releases/download/v$version"
+        for file in SHA256SUMS.txt "$asset"; do
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
+            --output "$dir/$file" "$url/$file"
+        done
+        expected="$(awk -v name="$asset" '$2 == name || $2 == "*" name { print $1 }' "$dir/SHA256SUMS.txt")"
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "$dir/$asset" | cut -d ' ' -f 1)"
+        else
+          actual="$(shasum -a 256 "$dir/$asset" | cut -d ' ' -f 1)"
+        fi
+        if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+          echo "::error::checksum mismatch for $asset (expected '$expected', got '$actual'); refusing to run it"
+          exit 1
+        fi
+        if [ "$RUNNER_OS" = Windows ]; then
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -q -o "$dir/$asset" codechisel.exe -d "$dir"
+          else
+            pwsh -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$dir/$asset")' -DestinationPath '$(cygpath -w "$dir")' -Force"
+          fi
+          cygpath -w "$dir" >> "$GITHUB_PATH"
+        else
+          tar -xzf "$dir/$asset" -C "$dir" codechisel
+          echo "$dir" >> "$GITHUB_PATH"
+        fi
+
+    - name: Resolve diff base
+      id: base
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: |
+        set -euo pipefail
+        base="${INPUT_BASE:-${PR_BASE:-}}"
+        if [ -z "$base" ] && [ -n "${PUSH_BEFORE:-}" ] && [[ ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
+          base="$PUSH_BEFORE"
+        fi
+        if [ -n "$base" ] && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+          # Shallow checkouts lack the base commit and the history the merge-base needs.
+          if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+            git fetch --no-tags --quiet --unshallow origin || true
+          fi
+          git cat-file -e "${base}^{commit}" 2>/dev/null || git fetch --no-tags --quiet origin "$base" || true
+        fi
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+
+    - name: Run CodeChisel
+      id: scan
+      shell: bash
+      env:
+        CODECHISEL_BASE: ${{ steps.base.outputs.base }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+        INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+      run: |
+        set -euo pipefail
+        case "$INPUT_MODE" in scan | clean-check) ;; *) echo "::error::mode must be scan or clean-check, got '$INPUT_MODE'"; exit 1 ;; esac
+        case "$INPUT_FORMAT" in text | json | sarif) ;; *) echo "::error::format must be text, json, or sarif, got '$INPUT_FORMAT'"; exit 1 ;; esac
+        for flag in "$INPUT_FAIL_ON_FINDINGS" "$INPUT_UPLOAD_SARIF"; do
+          case "$flag" in true | false) ;; *) echo "::error::boolean inputs must be true or false, got '$flag'"; exit 1 ;; esac
+        done
+
+        if [ -n "$CODECHISEL_BASE" ]; then
+          scope=(--base "$CODECHISEL_BASE")
+        else
+          echo "::notice::No pull request or push base found; scanning the whole repository."
+          scope=(--all)
+        fi
+        out="$RUNNER_TEMP/codechisel-report"
+        mkdir -p "$out"
+        codechisel scan "${scope[@]}" --format json > "$out/scan.json"
+
+        # Workflow commands need %, CR, and LF escaped, plus : and , inside properties.
+        jq -r '
+          def data: gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+          def prop: data | gsub(":"; "%3A") | gsub(","; "%2C");
+          .files[] | .path as $path
+          | if .status != "scanned" then
+              "::warning file=\($path | prop),title=codechisel skipped file::\(.status) (parse errors: \(.parse_errors))"
+            else
+              .findings[]
+              | (if .tier == "safe" then ["warning", "SAFE-FIX"] else ["notice", "DIAGNOSTIC"] end) as [$level, $tag]
+              | "::\($level) file=\($path | prop),line=\(.span.start_line),endLine=\(.span.end_line),title=\("codechisel \($tag) \(.rule_id)" | prop)::\("\(.message) \(.rationale)" | data)"
+            end
+        ' "$out/scan.json" | tr -d '\r'
+
+        total="$(jq '.total_findings' "$out/scan.json")"
+        safe="$(jq '.safe_fixable' "$out/scan.json")"
+        diagnostics="$(jq '.diagnostics' "$out/scan.json")"
+        skipped="$(jq '.files_skipped' "$out/scan.json")"
+
+        sarif_path=""
+        if [ "$INPUT_FORMAT" = sarif ] || [ "$INPUT_UPLOAD_SARIF" = true ]; then
+          if codechisel scan "${scope[@]}" --format sarif > "$out/codechisel.sarif" 2> "$out/sarif.log"; then
+            sarif_path="$out/codechisel.sarif"
+          else
+            echo "::warning::This CodeChisel version cannot write SARIF ($(head -n 1 "$out/sarif.log")); skipping SARIF output."
+          fi
+        fi
+
+        case "$INPUT_FORMAT" in
+          text) codechisel scan "${scope[@]}" ;;
+          json) cat "$out/scan.json" ;;
+          sarif) if [ -n "$sarif_path" ]; then cat "$sarif_path"; fi ;;
+        esac
+
+        failed=false
+        if [ "$INPUT_MODE" = scan ]; then
+          reason="CodeChisel found $total finding(s) ($safe safe-fix, $diagnostics diagnostic) and skipped $skipped file(s)."
+          if [ "$total" -gt 0 ] || [ "$skipped" -gt 0 ]; then failed=true; fi
+        else
+          codechisel clean "${scope[@]}" --format json > "$out/clean.json"
+          edits="$(jq '.total_edits' "$out/clean.json")"
+          jq -r '.files[].diff' "$out/clean.json"
+          reason="$edits Tier 1 safe fix(es) are pending. Run \`codechisel clean --apply\` and commit the result."
+          if [ "$edits" -gt 0 ]; then failed=true; fi
+        fi
+
+        {
+          echo "### CodeChisel"
+          echo
+          echo "| Findings | Safe-fix | Diagnostic | Skipped files |"
+          echo "| --- | --- | --- | --- |"
+          echo "| $total | $safe | $diagnostics | $skipped |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        {
+          echo "total_findings=$total"
+          echo "safe_fixable=$safe"
+          echo "diagnostics=$diagnostics"
+          echo "sarif_path=$sarif_path"
+          echo "failed=$failed"
+          echo "reason=$reason"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upload SARIF
+      if: inputs.upload-sarif == 'true' && steps.scan.outputs.sarif_path != ''
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif_path }}
+        category: codechisel
+
+    - name: Enforce result
+      if: inputs.fail-on-findings == 'true' && steps.scan.outputs.failed == 'true'
+      shell: bash
+      env:
+        REASON: ${{ steps.scan.outputs.reason }}
+      run: |
+        echo "::error::$REASON"
+        exit 1

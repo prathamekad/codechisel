@@ -7,10 +7,16 @@ license.workspace = true
 repository.workspace = true
 description = "Deterministic AST analysis, safe rewriting, repo convention profiling, and verification engine for CodeChisel."
 
+[features]
+default = ["native"]
+# Filesystem, git, and process APIs (`scan_repo`, `clean_repo`, `verify`, `history`, ...).
+# Disable for `wasm32-unknown-unknown` to keep only the pure in-memory AST engine.
+native = ["dep:ignore", "dep:serde_json"]
+
 [dependencies]
-ignore.workspace = true
+ignore = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, optional = true }
 similar.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
@@ -19,3 +25,15 @@ tree-sitter-javascript.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-rust.workspace = true
 tree-sitter-typescript.workspace = true
+
+[[test]]
+name = "chains"
+required-features = ["native"]
+
+[[test]]
+name = "utility_index"
+required-features = ["native"]
+
+[[test]]
+name = "snippet"
+required-features = ["native"]

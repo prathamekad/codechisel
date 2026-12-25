@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codechisel": {
+      "command": "codechisel",
+      "args": ["mcp"]
+    }
+  }
+}

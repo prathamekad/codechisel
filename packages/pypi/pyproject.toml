@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codechisel"
+version = "0.1.0"
+description = "Run the CodeChisel CLI and MCP server via uvx or pip: downloads the checksum-verified prebuilt binary from GitHub Releases."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["ai", "code-quality", "lint", "mcp", "tree-sitter", "refactoring"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/prathamekad/codechisel"
+Source = "https://github.com/prathamekad/codechisel/tree/main/packages/pypi"
+
+[project.scripts]
+codechisel = "codechisel_bin:main"
+
+[tool.setuptools]
+packages = ["codechisel_bin"]
