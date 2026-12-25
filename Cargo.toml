@@ -4,6 +4,7 @@ members = [
     "crates/codechisel-core",
     "crates/codechisel-mcp",
     "crates/codechisel-cli",
+    "crates/codechisel-wasm",
 ]
 
 [workspace.package]

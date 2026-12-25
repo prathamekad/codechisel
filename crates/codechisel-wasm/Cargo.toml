@@ -1,0 +1,17 @@
+[package]
+name = "codechisel-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "WebAssembly bindings for the in-memory CodeChisel AST engine (browser playground)."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+codechisel-core = { path = "../codechisel-core", default-features = false }
+serde_json.workspace = true
+wasm-bindgen = "0.2"

@@ -504,3 +504,29 @@ fn agent_plugin_configs_match_each_host_schema() {
     let patterns = steering["fileMatchPattern"].as_vec().unwrap();
     assert!(patterns.iter().any(|p| p.as_str() == Some("**/*.py")));
 }
+
+#[test]
+fn playground_setup_snippets_reference_real_cli_commands() {
+    let setup = source("playground/src/setup.js");
+    let subcommands = ["scan", "clean", "mcp", "hook", "stats", "conventions"];
+    let mut checked = 0;
+    for line in setup.lines() {
+        let Some(start) = subcommands
+            .iter()
+            .filter_map(|sub| line.find(&format!("codechisel {sub}")))
+            .min()
+        else {
+            continue;
+        };
+        let command = line[start..].split(['\'', '`', '\\']).next().unwrap();
+        assert_cli_accepts(command);
+        checked += 1;
+    }
+    assert!(checked >= 5, "only {checked} commands found");
+    for (id, path) in [
+        ("codechisel-scan", ".pre-commit-hooks.yaml"),
+        ("codechisel-clean", ".pre-commit-hooks.yaml"),
+    ] {
+        assert!(setup.contains(&format!("- id: {id}")) && source(path).contains(id));
+    }
+}

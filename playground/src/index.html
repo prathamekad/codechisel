@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="description" content="Paste AI-generated TypeScript, JavaScript, or Python and watch CodeChisel's Rust AST engine strip the bloat in your browser. Nothing leaves the page." />
+    <title>CodeChisel Playground</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23b4441f'/%3E%3Cpath d='M9 23 21 7l3 2-12 16z' fill='%23fff'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="brand">
+        <h1>CodeChisel <span class="brand-sub">Playground</span></h1>
+        <p class="tagline">Deterministic AST cleanup for AI-generated code. Runs entirely in this tab: no server, no telemetry, no API keys.</p>
+      </div>
+      <nav class="masthead-links" aria-label="Project">
+        <a href="https://github.com/prathamekad/codechisel" rel="noopener">GitHub</a>
+        <button type="button" id="theme-toggle" class="ghost" aria-label="Toggle light or dark theme" title="Toggle theme (Alt+T)">Theme</button>
+      </nav>
+    </header>
+
+    <section class="toolbar" aria-label="Controls">
+      <label class="field">
+        <span>Sample</span>
+        <select id="sample"></select>
+      </label>
+      <label class="field">
+        <span>File name</span>
+        <input id="file" type="text" spellcheck="false" autocomplete="off" aria-describedby="language" />
+      </label>
+      <output id="language" class="chip" aria-live="polite">…</output>
+      <label class="switch" title="Apply Tier 1 safe fixes (Alt+S)">
+        <input id="safe-clean" type="checkbox" checked />
+        <span>Safe clean</span>
+      </label>
+      <div class="segmented" role="tablist" aria-label="Output view">
+        <button type="button" role="tab" data-view="split" aria-selected="true" title="Alt+1">Side by side</button>
+        <button type="button" role="tab" data-view="cleaned" aria-selected="false" title="Alt+2">Cleaned output</button>
+        <button type="button" role="tab" data-view="diff" aria-selected="false" title="Alt+3">Unified diff</button>
+      </div>
+    </section>
+
+    <dl id="stats" class="stats" aria-live="polite"></dl>
+    <p id="status" class="status" role="status">Loading the WebAssembly engine…</p>
+
+    <main id="workspace" class="workspace" data-view="split">
+      <section class="pane pane-input" aria-label="Input">
+        <h2 class="pane-title">Before <span class="pane-hint">editable</span></h2>
+        <div class="editor">
+          <div id="gutter" class="gutter" aria-hidden="false"></div>
+          <div class="editor-body">
+            <pre id="backdrop" class="code backdrop" aria-hidden="true"></pre>
+            <textarea id="source" class="code source" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off" aria-label="Source code to scan"></textarea>
+          </div>
+        </div>
+      </section>
+      <section class="pane pane-output" aria-label="Cleaned output">
+        <h2 class="pane-title" id="output-title">After</h2>
+        <pre id="output" class="code output" tabindex="0"></pre>
+      </section>
+      <section class="pane pane-diff" aria-label="Unified diff">
+        <h2 class="pane-title">Unified diff</h2>
+        <pre id="diff" class="code diff" tabindex="0"></pre>
+      </section>
+    </main>
+
+    <section class="findings" aria-labelledby="findings-title">
+      <h2 id="findings-title">Findings</h2>
+      <div id="findings" class="finding-groups"></div>
+    </section>
+
+    <section class="setup" aria-labelledby="setup-title">
+      <h2 id="setup-title">Use it on your repo</h2>
+      <div id="setup-tabs" class="setup-tabs" role="tablist" aria-label="Install options"></div>
+      <div class="setup-snippet">
+        <p id="setup-path" class="setup-path"></p>
+        <pre id="setup-code" class="code"></pre>
+        <button type="button" id="copy" class="copy">Copy</button>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <p><kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>Enter</kbd> re-run · <kbd>Alt</kbd>+<kbd>1</kbd>–<kbd>3</kbd> views · <kbd>Alt</kbd>+<kbd>S</kbd> safe clean · <kbd>Alt</kbd>+<kbd>N</kbd> next sample · <kbd>Alt</kbd>+<kbd>T</kbd> theme</p>
+      <p>Tier 1 <span class="badge badge-safe">SAFE-FIX</span> edits are provably behavior-preserving. Tier 2 <span class="badge badge-diagnostic">DIAGNOSTIC</span> findings are reported, never rewritten.</p>
+    </footer>
+  </body>
+</html>

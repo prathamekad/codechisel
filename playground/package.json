@@ -1,0 +1,15 @@
+{
+  "name": "codechisel-playground",
+  "private": true,
+  "description": "Static, offline CodeChisel playground: the Rust AST engine compiled to WebAssembly.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build": "node scripts/build.mjs",
+    "test": "node --test"
+  }
+}

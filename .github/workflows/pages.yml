@@ -1,0 +1,83 @@
+name: Playground
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "playground/**"
+      - "crates/codechisel-core/**"
+      - "crates/codechisel-wasm/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "playground/**"
+      - "crates/codechisel-core/**"
+      - "crates/codechisel-wasm/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Install wasm-bindgen CLI matching Cargo.lock
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)"
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked
+          fi
+      - name: Check the WASM build has no native-only dependencies
+        run: |
+          tree="$(cargo tree -p codechisel-wasm -e normal --target wasm32-unknown-unknown --prefix none)"
+          echo "$tree"
+          if echo "$tree" | grep -E '^(ignore|globset|walkdir|same-file) '; then
+            echo "::error::native-only crates leaked into the WASM dependency tree"
+            exit 1
+          fi
+      - name: Build WASM bundle
+        env:
+          CC_wasm32_unknown_unknown: clang
+        run: node playground/scripts/build-wasm.mjs
+      - name: Build site
+        run: node playground/scripts/build.mjs --require-wasm
+      - name: Test playground
+        working-directory: playground
+        run: npm test
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: playground/dist
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

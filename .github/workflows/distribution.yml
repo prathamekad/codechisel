@@ -41,3 +41,6 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Homebrew formula renderer tests
         run: python -m unittest discover -s packaging/homebrew -p "test_*.py" -v
+      - name: Playground unit tests (WASM smoke test runs in pages.yml)
+        working-directory: playground
+        run: npm test
