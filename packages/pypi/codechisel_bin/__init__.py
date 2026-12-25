@@ -118,32 +118,39 @@ def safe_entry_name(raw: str) -> str:
     return str(PurePosixPath(*[part for part in name.split("/") if part not in ("", ".")]))
 
 
+def _zip_binary(archive: bytes, binary: str) -> Optional[bytes]:
+    found = None
+    with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+        for info in bundle.infolist():
+            name = safe_entry_name(info.filename)
+            if info.flag_bits & 0x1:
+                raise LauncherError(f"refusing encrypted zip entry {info.filename!r}")
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                raise LauncherError(f"refusing zip symlink entry {info.filename!r}")
+            if not info.is_dir() and name == binary:
+                found = bundle.read(info)
+    return found
+
+
+def _tar_binary(archive: bytes, binary: str) -> Optional[bytes]:
+    found = None
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
+        for member in bundle.getmembers():
+            name = safe_entry_name(member.name)
+            if not (member.isfile() or member.isdir()):
+                raise LauncherError(f"refusing tar entry {member.name!r} that is not a file or directory")
+            if member.isfile() and name == binary:
+                extracted = bundle.extractfile(member)
+                found = extracted.read() if extracted else None
+    return found
+
+
 def extract_binary(archive: bytes, asset: str, binary: str) -> bytes:
     """Returns `binary` from the archive after checking every entry, not just that one."""
-    found = None
-    if asset.endswith(".zip"):
-        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
-            for info in bundle.infolist():
-                name = safe_entry_name(info.filename)
-                if info.flag_bits & 0x1:
-                    raise LauncherError(f"refusing encrypted zip entry {info.filename!r}")
-                if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                    raise LauncherError(f"refusing zip symlink entry {info.filename!r}")
-                if not info.is_dir() and name == binary:
-                    found = bundle.read(info)
-    else:
-        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
-            for member in bundle.getmembers():
-                name = safe_entry_name(member.name)
-                if not (member.isfile() or member.isdir()):
-                    raise LauncherError(f"refusing tar entry {member.name!r} that is not a file or directory")
-                if member.isfile() and name == binary:
-                    extracted = bundle.extractfile(member)
-                    found = extracted.read() if extracted else None
+    found = _zip_binary(archive, binary) if asset.endswith(".zip") else _tar_binary(archive, binary)
     if found is None:
         raise LauncherError(f"{asset} does not contain {binary}")
     return found
-
 
 def install_binary(contents: bytes, target: Path) -> None:
     """Writes to a temp file and renames it so a crash never leaves a partial binary."""

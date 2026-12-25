@@ -15,6 +15,6 @@ cp plugin/kiro/settings/mcp.json .kiro/settings/
 cp plugin/kiro/steering/codechisel.md .kiro/steering/
 ```
 
-The hooks need `codechisel` on `PATH` (`npm i -g codechisel`, `pipx install codechisel`, `brew install codechisel`, or `cargo binstall codechisel-cli`). Both hooks fail open: they print `{}` when there is nothing to report, outside a Git worktree, or when the input has no session ID.
+The hooks need `codechisel` on `PATH` (`npm i -g codechisel`, `pipx install codechisel`, or `cargo binstall --git https://github.com/prathamekad/codechisel codechisel-cli`). Both hooks fail open: they print `{}` when there is nothing to report, outside a Git worktree, or when the input has no session ID.
 
 Custom Kiro CLI agents load steering only through `resources`. Add `"file://.kiro/steering/codechisel.md"` to the agent's `resources` and set `"includeMcpJson": true` to use the MCP server.

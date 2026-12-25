@@ -66,8 +66,13 @@ function zip(entries) {
   return Buffer.concat([...locals, directory, end]);
 }
 
-function sha256(buffer) {
-  return crypto.createHash('sha256').update(buffer).digest('hex');
+/** Routes for a release with `archive` listed in SHA256SUMS.txt under `listedAs`. */
+function releaseFiles(asset, archive, { digest, listedAs = asset } = {}) {
+  const actual = digest ?? crypto.createHash('sha256').update(archive).digest('hex');
+  return {
+    '/SHA256SUMS.txt': Buffer.from(`${'0'.repeat(64)}  other.tar.gz\n${actual}  ${listedAs}\n`),
+    [`/${asset}`]: archive,
+  };
 }
 
 /** Serves `routes` (path -> Buffer, or { redirect }) on loopback and counts requests. */
@@ -99,4 +104,4 @@ function isolatedEnv(extra = {}) {
   return { XDG_CACHE_HOME: home, LOCALAPPDATA: home, ...extra };
 }
 
-module.exports = { isolatedEnv, serve, sha256, tarGz, zip };
+module.exports = { isolatedEnv, releaseFiles, serve, tarGz, zip };

@@ -1,5 +1,5 @@
 # Both hooks run the `codechisel` binary from PATH. Install it first with any of:
-#   npm i -g codechisel | pipx install codechisel | brew install codechisel | cargo binstall codechisel-cli
+#   npm i -g codechisel | pipx install codechisel | cargo binstall --git https://github.com/prathamekad/codechisel codechisel-cli
 - id: codechisel-scan
   name: codechisel scan
   description: Read-only AST scan of staged TypeScript, JavaScript, and Python files. Fails on any finding or unparsable file.

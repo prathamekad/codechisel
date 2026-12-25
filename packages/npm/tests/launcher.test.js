@@ -6,19 +6,13 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const { test } = require('node:test');
 const { extractBinary } = require('../lib/archive');
-const { CHECKSUMS, TARGETS, cacheDir, ensureBinary, expectedDigest, resolveTarget } = require('../lib/launcher');
+const { TARGETS, cacheDir, ensureBinary, expectedDigest, resolveTarget } = require('../lib/launcher');
 const { version } = require('../package.json');
-const { isolatedEnv, serve, sha256, tarGz, zip } = require('./support');
+const { isolatedEnv, releaseFiles, serve, tarGz, zip } = require('./support');
 
 const REPO = path.join(__dirname, '..', '..', '..');
 const BINARY = Buffer.from('#!/bin/sh\necho fake codechisel\n');
 
-function releaseFiles(asset, archive, digest = sha256(archive)) {
-  return {
-    [`/${CHECKSUMS}`]: Buffer.from(`${'0'.repeat(64)}  other.tar.gz\n${digest}  ${asset}\n`),
-    [`/${asset}`]: archive,
-  };
-}
 
 test('maps every supported platform to the asset name the release workflow builds', () => {
   const workflow = fs.readFileSync(path.join(REPO, '.github', 'workflows', 'release.yml'), 'utf8');
@@ -74,18 +68,13 @@ test('extracts codechisel.exe from the Windows zip and follows redirects', async
   }
 });
 
-for (const [label, digest] of [
-  ['a checksum mismatch', 'f'.repeat(64)],
-  ['a missing checksum entry', null],
+for (const [label, listing] of [
+  ['a checksum mismatch', { digest: 'f'.repeat(64) }],
+  ['a missing checksum entry', { listedAs: 'some-other-asset.tar.gz' }],
 ]) {
   test(`fails closed on ${label} without installing anything`, async () => {
     const asset = TARGETS['linux-x64'];
-    const archive = tarGz([{ name: 'codechisel', data: BINARY }]);
-    const routes = releaseFiles(asset, archive, digest ?? undefined);
-    if (digest === null) {
-      routes[`/${CHECKSUMS}`] = Buffer.from(`${sha256(archive)}  some-other-asset.tar.gz\n`);
-    }
-    const server = await serve(routes);
+    const server = await serve(releaseFiles(asset, tarGz([{ name: 'codechisel', data: BINARY }]), listing));
     try {
       const env = isolatedEnv({ CODECHISEL_DOWNLOAD_BASE_URL: server.base });
       await assert.rejects(ensureBinary({ env, platform: 'linux', arch: 'x64' }), /refusing to install/);
@@ -131,7 +120,7 @@ test('forwards arguments, stdin, stdout, and the exit code to the binary', () =>
 
 test('the launcher exits 1 and never runs a binary whose checksum fails', async () => {
   const { asset } = resolveTarget();
-  const server = await serve(releaseFiles(asset, tarGz([{ name: 'codechisel', data: BINARY }]), 'e'.repeat(64)));
+  const server = await serve(releaseFiles(asset, tarGz([{ name: 'codechisel', data: BINARY }]), { digest: 'e'.repeat(64) }));
   try {
     const env = { ...process.env, ...isolatedEnv({ CODECHISEL_DOWNLOAD_BASE_URL: server.base }) };
     delete env.CODECHISEL_BIN;
