@@ -907,7 +907,9 @@ fn deep_ast_does_not_overflow_stack_and_mcp_paths_and_concurrent_ping_work() {
 
 #[test]
 fn readme_before_and_after_example_matches_actual_clean_output() {
-    let readme = fs::read_to_string(workspace_root().join("README.md")).unwrap();
+    let readme = fs::read_to_string(workspace_root().join("README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let blocks: Vec<&str> = readme.split("```ts\n").skip(1).collect();
     assert!(blocks.len() >= 2);
     let before = blocks[0]
