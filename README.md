@@ -137,7 +137,36 @@ CodeChisel ships a built-in stdio MCP server inside the same binary—no Node ru
 | `verify_changes` | Tool | Verifies AST parse health and optionally runs a verification command (requires `--allow-exec`) |
 | `deslop-diff` | Prompt | Guided 4-step workflow for coding agents to clean a diff safely |
 
-An Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, and `deslop` skill) is included under `plugin/antigravity/`.
+A 3-layer Antigravity plugin bundle (`rules/AGENTS.md` always-on writing rules, full-lifecycle `skills/codechisel/` Agent Skill, `mcp_config.json`, and `hooks.json` automatic Stop guard) is included under `plugin/antigravity/`.
+
+---
+
+## Agent Skill, Always-On Rules & Automatic Stop Hook
+
+CodeChisel works **proactively while agents write code** as well as reactively on diffs:
+
+1. **Always-on writing rules (`plugin/antigravity/rules/AGENTS.md`):** Guides agents to reuse existing repo utilities, match local style, comment *why* not *what*, keep control flow flat, and skip empty/pass-through scaffolding before writing a single line.
+2. **Portable Agent Skill (`skills/codechisel/`):** Compatible with Antigravity, Claude Code, Cursor, Codex, and Windsurf using progressive disclosure (`SKILL.md` + `references/anti-patterns.md` + `references/cli-and-mcp.md`). Install via:
+   ```bash
+   npx skills add prathamekad/codechisel
+   ```
+   Or copy `skills/codechisel/` into your agent's skills directory (e.g., `.agents/skills/codechisel/` or `.claude/skills/codechisel/`).
+3. **Fail-open Stop hook (`codechisel hook stop`):** Checks the working-tree git diff right before the agent finishes a turn. Exits silently (`{}`) on clean diffs, non-git repos, canceled turns, or duplicate findings; nudges the agent once with exact file/line findings when actionable bloat is detected.
+   - **Antigravity:** Bundled automatically in `plugin/antigravity/hooks.json` (`codechisel hook stop --format antigravity`).
+   - **Claude Code:** Wire into your `Stop` hook config:
+     ```json
+     {
+       "hooks": {
+         "Stop": [
+           {
+             "hooks": [
+               { "type": "command", "command": "codechisel hook stop --format claude-code" }
+             ]
+           }
+         ]
+       }
+     }
+     ```
 
 ---
 

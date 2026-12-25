@@ -114,3 +114,84 @@ fn cli_mcp_subprocess_handles_real_stdio_session() {
             .contains("return token is not None")
     );
 }
+
+#[test]
+fn cli_hook_stop_detects_diff_slop_and_deduplicates() {
+    let id = std::process::id();
+    let repo = std::env::temp_dir().join(format!("codechisel-cli-hook-repo-{id}"));
+    let art = std::env::temp_dir().join(format!("codechisel-cli-hook-art-{id}"));
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&art);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&art).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+            ])
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.ts"), "export const x = 1;\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    std::fs::write(repo.join("a.ts"), "// ==========\nexport const x = 1;\n").unwrap();
+
+    let payload = json!({
+        "cwd": repo.to_str().unwrap(),
+        "artifactDirectoryPath": art.to_str().unwrap(),
+        "conversationId": "cli-hook-conv",
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true
+    })
+    .to_string();
+
+    let run_once = || {
+        let mut child = Command::new(bin_path())
+            .args(["hook", "stop"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    let first = run_once();
+    assert_eq!(first["decision"], "continue");
+    assert!(
+        first["reason"]
+            .as_str()
+            .unwrap()
+            .contains("comment/divider-banner")
+    );
+
+    let second = run_once();
+    assert_eq!(second, json!({}));
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&art);
+}

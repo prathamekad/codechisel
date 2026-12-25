@@ -1,3 +1,5 @@
+mod hook;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use codechisel_core::model::{
     CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
@@ -5,6 +7,7 @@ use codechisel_core::model::{
 use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{clean_repo_with_timeout, get_repo_conventions, scan_repo};
 use codechisel_mcp::McpConfig;
+use hook::{HookFormat, run_stop_hook};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -67,6 +70,21 @@ enum Commands {
         /// Timeout in seconds for shell verification commands when --allow-exec is enabled.
         #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
         verify_timeout: u64,
+    },
+    /// Run fail-open lifecycle hooks for AI coding agents (Antigravity, Claude Code).
+    Hook {
+        #[command(subcommand)]
+        event: HookEvent,
+    },
+}
+
+#[derive(Subcommand)]
+enum HookEvent {
+    /// Check the current git diff before the agent ends a turn; emits JSON on stdout.
+    Stop {
+        /// Output schema format matching the host agent runtime.
+        #[arg(long, value_enum, default_value_t = HookFormat::Antigravity)]
+        format: HookFormat,
     },
 }
 
@@ -208,6 +226,12 @@ fn main() -> ExitCode {
             } else {
                 ExitCode::SUCCESS
             }
+        }
+        Commands::Hook {
+            event: HookEvent::Stop { format },
+        } => {
+            let _ = run_stop_hook(std::io::stdin(), std::io::stdout(), format);
+            ExitCode::SUCCESS
         }
     }
 }

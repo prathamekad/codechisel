@@ -2,11 +2,11 @@
   "name": "codechisel",
   "displayName": "CodeChisel",
   "version": "0.1.0",
-  "description": "Fast, deterministic AST scanner and safe cleaner that removes AI-generated code bloat without altering logic or public contracts.",
+  "description": "3-layer clean-coding bundle: always-on anti-slop writing rules, full-lifecycle codechisel Agent Skill, deterministic AST MCP server, and automatic diff-scoped Stop guard.",
   "repository": "https://github.com/prathamekad/codechisel",
   "suggestedPrompts": [
-    "Scan my current git diff for AI-generated bloat with CodeChisel",
-    "Preview safe AST cleanups on my changed files without altering logic",
-    "Run a full CodeChisel cleanup pass and verify with project tests"
+    "Profile this repo's conventions and reuse existing utilities while implementing my next change",
+    "Scan my current git diff with CodeChisel and preview safe Tier 1 cleanups",
+    "Clean AI-generated bloat from my changed files without altering behavior, then verify with tests"
   ]
 }

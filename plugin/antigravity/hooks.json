@@ -1,0 +1,11 @@
+{
+  "codechisel-stop-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "codechisel hook stop",
+        "timeout": 15
+      }
+    ]
+  }
+}
