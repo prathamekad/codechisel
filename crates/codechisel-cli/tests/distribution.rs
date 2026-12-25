@@ -130,3 +130,45 @@ fn release_tests_before_packaging_and_builds_both_macs_locked() {
         assert!(workflow.contains(&format!("os: macos-latest\n            target: {arch}-apple-darwin\n            asset: codechisel-{arch}-macos.tar.gz")));
     }
 }
+
+/// `(target, asset)` pairs from the release build matrix.
+fn release_assets() -> Vec<(String, String)> {
+    let workflow = source(".github/workflows/release.yml");
+    let mut lines = workflow.lines().map(str::trim);
+    let mut assets = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some(target) = line.strip_prefix("target: ").filter(|t| !t.contains("${{")) {
+            let asset = lines.next().and_then(|l| l.strip_prefix("asset: ")).unwrap();
+            assets.push((target.to_string(), asset.to_string()));
+        }
+    }
+    assets
+}
+
+#[test]
+fn release_publishes_checksums_and_binstall_urls_for_every_archive() {
+    let assets = release_assets();
+    assert_eq!(assets.len(), 5, "{assets:?}");
+    let workflow = source(".github/workflows/release.yml");
+    let publish = workflow.split_once("\n  publish:\n").unwrap().1;
+    assert!(publish.contains("needs: build"));
+    assert!(publish.contains("sha256sum codechisel-*.tar.gz codechisel-*.zip > SHA256SUMS.txt"));
+    assert!(publish.contains(&format!("-eq {}", assets.len())));
+    assert!(publish.contains("dist/SHA256SUMS.txt"));
+    assert!(workflow.contains("permissions:\n  contents: read"));
+
+    let manifest: toml::Table = toml::from_str(&source("crates/codechisel-cli/Cargo.toml")).unwrap();
+    let overrides = manifest["package"]["metadata"]["binstall"]["overrides"]
+        .as_table()
+        .unwrap();
+    assert_eq!(overrides.len(), assets.len());
+    for (target, asset) in &assets {
+        let entry = &overrides[target.as_str()];
+        assert_eq!(
+            entry["pkg-url"].as_str().unwrap(),
+            format!("{{ repo }}/releases/download/v{{ version }}/{asset}")
+        );
+        let format = if asset.ends_with(".zip") { "zip" } else { "tgz" };
+        assert_eq!(entry["pkg-fmt"].as_str(), Some(format), "{target}");
+    }
+}
