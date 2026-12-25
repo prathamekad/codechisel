@@ -1,6 +1,7 @@
 pub mod comments;
 pub mod go_rules;
 pub mod py_rules;
+pub mod rust_rules;
 pub mod ts_rules;
 
 use crate::lang::{adapter_for, node_text};
@@ -387,6 +388,14 @@ pub(crate) fn single_use_return_temp(file: &str, decl: Node<'_>, name: &str) -> 
         format!("Variable `{name}` is assigned and immediately returned on the next line."),
         "Returning the expression directly avoids unnecessary temporary variables unless the name adds domain clarity.",
     )
+}
+
+/// `is_parroting_docstring` treats a doc without words as parroting, but in Go and Rust a
+/// symbol-only doc such as `/// %S` documents a format directive, so it never counts.
+pub(crate) fn parrots_signature(doc: &str, fn_name: &str, params: &[String]) -> bool {
+    doc.split(|c: char| !c.is_alphabetic())
+        .any(|word| word.len() > 2)
+        && is_parroting_docstring(doc, fn_name, params)
 }
 
 pub(crate) fn parroting_doc(file: &str, span: Span, fn_name: &str) -> Finding {

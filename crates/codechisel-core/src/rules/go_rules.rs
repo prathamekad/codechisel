@@ -5,8 +5,8 @@ use crate::lang::{
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
     NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
-    has_descendant_kind, is_parroting_docstring, non_comment_named_children, parroting_doc,
-    safe_fix, single_use_return_temp, single_use_wrapper, span_covering, split_identifier_words,
+    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature, safe_fix,
+    single_use_return_temp, single_use_wrapper, span_covering, split_identifier_words,
     starts_with_any_ignore_case, utility_map,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -525,7 +525,7 @@ fn check_parroting_doc(
     let mut idents: Vec<&str> = params.iter().map(String::as_str).collect();
     idents.push(&name);
     let doc_text = spell_out_identifiers(&prose.join("\n"), &idents);
-    if is_parroting_docstring(&doc_text, &name, &params) {
+    if parrots_signature(&doc_text, &name, &params) {
         findings.push(parroting_doc(file, span_covering(*first, *last), &name));
     }
 }
