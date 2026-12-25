@@ -621,9 +621,10 @@ fn attached_doc_lines(source: &str, root: Node<'_>) -> BTreeSet<usize> {
     while let Some(parent) = stack.pop() {
         for (child, docs) in doc_comments_by_child(parent) {
             if !docs.is_empty() && documents_public_api(child, source) {
-                for doc in &docs {
-                    lines.extend(doc.start_position().row + 1..=doc.end_position().row + 1);
-                }
+                lines.extend(
+                    docs.iter()
+                        .flat_map(|doc| doc.start_position().row + 1..=doc.end_position().row + 1),
+                );
             }
             // Function bodies never hold package-level declarations.
             if !matches!(child.kind(), "block" | "func_literal") && child.named_child_count() > 0 {
@@ -687,76 +688,91 @@ fn declaration_specs(decl: Node<'_>) -> Vec<Node<'_>> {
 /// contract changes.
 fn extract_go_exports(source: &str, root: Node<'_>) -> Vec<ExportSignature> {
     let mut exports = Vec::new();
-    let part = |node: Node<'_>, field: &str| {
-        node.child_by_field_name(field)
-            .map(|n| signature_text(n, source, COMMENT))
-            .unwrap_or_default()
-    };
     let mut cursor = root.walk();
     for decl in root.named_children(&mut cursor) {
         match decl.kind() {
             "function_declaration" | "method_declaration" => {
-                let Some(name) = field_text(decl, "name", source).filter(|n| is_exported(n)) else {
-                    continue;
-                };
-                let params = part(decl, "parameters");
-                let result = part(decl, "result");
-                let (kind, signature) = match decl.child_by_field_name("receiver") {
-                    Some(receiver) => (
-                        "method",
-                        format!(
-                            "func ({}) {name}{params} {result}",
-                            receiver_types(receiver, source)
-                        ),
-                    ),
-                    None => (
-                        "function",
-                        format!(
-                            "func {name}{}{params} {result}",
-                            part(decl, "type_parameters")
-                        ),
-                    ),
-                };
-                exports.push(ExportSignature {
-                    kind: kind.to_string(),
-                    name,
-                    signature: normalize_sig(&signature),
-                });
+                exports.extend(func_export(source, decl));
             }
             "type_declaration" | "const_declaration" | "var_declaration" => {
                 for spec in declaration_specs(decl) {
-                    let mut names = spec.walk();
-                    let names: Vec<&str> = spec
-                        .children_by_field_name("name", &mut names)
-                        .map(|ident| node_text(ident, source))
-                        .collect();
-                    let (kind, signature) = match spec.kind() {
-                        "var_spec" => (
-                            "var",
-                            format!("var {} {}", names.join(", "), part(spec, "type")),
-                        ),
-                        "const_spec" => (
-                            "const",
-                            format!("const {}", signature_text(spec, source, COMMENT)),
-                        ),
-                        _ => (
-                            "type",
-                            format!("type {}", signature_text(spec, source, COMMENT)),
-                        ),
-                    };
-                    for name in names.iter().filter(|n| is_exported(n)) {
-                        exports.push(ExportSignature {
-                            kind: kind.to_string(),
-                            name: (*name).to_string(),
-                            signature: normalize_sig(&signature),
-                        });
-                    }
+                    spec_exports(source, spec, &mut exports);
                 }
             }
             _ => {}
         }
     }
     exports
+}
+
+fn field_signature(node: Node<'_>, field: &str, source: &str) -> String {
+    node.child_by_field_name(field)
+        .map(|n| signature_text(n, source, COMMENT))
+        .unwrap_or_default()
+}
+
+fn func_export(source: &str, decl: Node<'_>) -> Option<ExportSignature> {
+    let name = field_text(decl, "name", source).filter(|n| is_exported(n))?;
+    let params = field_signature(decl, "parameters", source);
+    let result = field_signature(decl, "result", source);
+    let (kind, signature) = match decl.child_by_field_name("receiver") {
+        Some(receiver) => (
+            "method",
+            format!(
+                "func ({}) {name}{params} {result}",
+                receiver_types(receiver, source)
+            ),
+        ),
+        None => (
+            "function",
+            format!(
+                "func {name}{}{params} {result}",
+                field_signature(decl, "type_parameters", source)
+            ),
+        ),
+    };
+    Some(ExportSignature {
+        kind: kind.to_string(),
+        name,
+        signature: normalize_sig(&signature),
+    })
+}
+
+fn spec_exports(source: &str, spec: Node<'_>, out: &mut Vec<ExportSignature>) {
+    let mut cursor = spec.walk();
+    let names: Vec<&str> = spec
+        .children_by_field_name("name", &mut cursor)
+        .map(|ident| node_text(ident, source))
+        .collect();
+    let (kind, signature) = match spec.kind() {
+        "var_spec" => (
+            "var",
+            format!(
+                "var {} {}",
+                names.join(", "),
+                field_signature(spec, "type", source)
+            ),
+        ),
+        "const_spec" => (
+            "const",
+            format!("const {}", signature_text(spec, source, COMMENT)),
+        ),
+        _ => (
+            "type",
+            format!("type {}", signature_text(spec, source, COMMENT)),
+        ),
+    };
+    let signature = normalize_sig(&signature);
+    out.extend(
+        names
+            .iter()
+            .filter(|n| is_exported(n))
+            .map(|name| ExportSignature {
+                kind: kind.to_string(),
+                name: (*name).to_string(),
+                signature: signature.clone(),
+            }),
+    );
 }
 
 fn receiver_types(receiver: Node<'_>, source: &str) -> String {

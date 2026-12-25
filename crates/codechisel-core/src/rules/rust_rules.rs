@@ -212,7 +212,9 @@ fn child_slot<'a>(
         "block" if child.kind() == "expression_statement" => Slot::Statement {
             stmt: child,
             is_tail: siblings.last().is_some_and(|last| last.id() == child.id()),
-            has_semicolon: ends_with_semicolon(child),
+            has_semicolon: child
+                .child(child.child_count().saturating_sub(1))
+                .is_some_and(|last| last.kind() == ";"),
             unit_block: matches!(parent_slot, Slot::UnitBody),
         },
         "expression_statement" => parent_slot,
@@ -238,11 +240,6 @@ fn child_slot<'a>(
         }
         _ => Slot::Other,
     }
-}
-
-fn ends_with_semicolon(node: Node<'_>) -> bool {
-    node.child(node.child_count().saturating_sub(1))
-        .is_some_and(|last| last.kind() == ";")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -639,12 +636,6 @@ fn has_visibility(item: Node<'_>) -> bool {
 /// signature so narrowing `pub` to `pub(crate)` registers as a change. Function, impl, and
 /// trait bodies are cut off so cleanups inside them never read as contract changes.
 fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<ExportSignature>) {
-    let head = |item: Node<'_>| {
-        let end = item
-            .child_by_field_name("body")
-            .map_or(item.end_byte(), |body| body.start_byte());
-        signature_text_until(item, end, source, COMMENTS)
-    };
     let mut push = |kind: &str, name: String, signature: String| {
         out.push(ExportSignature {
             kind: kind.to_string(),
@@ -677,39 +668,13 @@ fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<
                 }
             }
             "impl_item" if item.child_by_field_name("trait").is_none() => {
-                let Some(body) = item.child_by_field_name("body") else {
-                    continue;
-                };
-                let impl_head = head(item);
-                let mut methods = body.walk();
-                for method in body.named_children(&mut methods) {
-                    if method.kind() == "function_item" && has_visibility(method) {
-                        let method_name = field_text(method, "name", source).unwrap_or_default();
-                        push(
-                            "method",
-                            method_name,
-                            format!("{impl_head}: {}", head(method)),
-                        );
-                    }
+                for (method, signature) in inherent_methods(item, source) {
+                    push("method", method, signature);
                 }
             }
             _ if !has_visibility(item) => {}
-            "function_item" => push("function", name, head(item)),
-            "trait_item" => {
-                let mut signature = head(item);
-                if let Some(body) = item.child_by_field_name("body") {
-                    for member in non_comment_named_children(body, COMMENTS) {
-                        let member_sig = if member.kind() == "function_item" {
-                            head(member)
-                        } else {
-                            signature_text(member, source, COMMENTS)
-                        };
-                        signature.push_str("; ");
-                        signature.push_str(&member_sig);
-                    }
-                }
-                push("trait", name, signature);
-            }
+            "function_item" => push("function", name, item_head(item, source)),
+            "trait_item" => push("trait", name, trait_signature(item, source)),
             "use_declaration" => {
                 let signature = signature_text(item, source, COMMENTS);
                 push("use", signature.clone(), signature);
@@ -726,6 +691,48 @@ fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<
     for (body, module_path) in nested {
         collect_exports(source, body, &module_path, out);
     }
+}
+
+fn item_head(item: Node<'_>, source: &str) -> String {
+    let end = item
+        .child_by_field_name("body")
+        .map_or(item.end_byte(), |body| body.start_byte());
+    signature_text_until(item, end, source, COMMENTS)
+}
+
+fn inherent_methods(item: Node<'_>, source: &str) -> Vec<(String, String)> {
+    let Some(body) = item.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let impl_head = item_head(item, source);
+    non_comment_named_children(body, COMMENTS)
+        .into_iter()
+        .filter(|method| method.kind() == "function_item" && has_visibility(*method))
+        .map(|method| {
+            (
+                field_text(method, "name", source).unwrap_or_default(),
+                format!("{impl_head}: {}", item_head(method, source)),
+            )
+        })
+        .collect()
+}
+
+/// Trait methods carry no visibility of their own but are part of the trait's contract.
+fn trait_signature(item: Node<'_>, source: &str) -> String {
+    let mut signature = item_head(item, source);
+    let Some(body) = item.child_by_field_name("body") else {
+        return signature;
+    };
+    for member in non_comment_named_children(body, COMMENTS) {
+        let member_signature = if member.kind() == "function_item" {
+            item_head(member, source)
+        } else {
+            signature_text(member, source, COMMENTS)
+        };
+        signature.push_str("; ");
+        signature.push_str(&member_signature);
+    }
+    signature
 }
 
 #[cfg(test)]
