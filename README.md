@@ -1,0 +1,166 @@
+# CodeChisel
+
+**Fast, deterministic CLI and MCP server that strips AI-generated code bloat without changing logic.**
+
+AI coding agents ship working code quickly—and leave behind rough edges: narration comments restating every line, decorative divider banners, emoji prefixes, redundant `if (...) return true; else return false;`, empty `else {}` blocks, no-op `try/catch` rethrows, parroting docstrings, and reinvented helpers.
+
+CodeChisel cleans those edges deterministically using **Tree-sitter AST analysis** (single static Rust binary, zero runtime dependencies, zero LLM API keys required) and pairs with your existing coding agent over **MCP** for convention-aware refactors.
+
+---
+
+## Why CodeChisel Is Safe on Real Repos
+
+- **Diff-scoped by default:** Diffs your working tree directly against `HEAD` (or the merge-base of `--base main`) with exact working-tree line numbers, respecting `--root` confinement and `.gitignore`.
+- **Two strict safety tiers:**
+  - **Tier 1 (`SAFE-FIX`):** Provably behavior-preserving AST edits only. Never alters strings/template literals, mixed line endings, `TODO`/`FIXME`, license headers/boxes, shebangs, linter directives (`eslint-disable`, `@ts-`, `noqa`), rationale comments, Python rich comparisons (`>`/`==` that may return non-`bool` like NumPy scalars), or dangling `else` structures.
+  - **Tier 2 (`DIAGNOSTIC`):** Evidence-backed findings with exact source spans (no-op `try/catch`, Python rich-comparison boolean wrappers, reinvented same-language utilities, deep nesting, single-use pass-through wrappers, parroting docstrings, single-use return temporaries). Reported for guided review—never auto-rewritten blindly.
+- **Fail-closed:** Files with syntax parse errors are skipped (and `--fail-on-findings` exits non-zero when any file is skipped).
+- **Transactional apply, export guard, and auto-rollback:** Before and after `--apply`, CodeChisel verifies AST parse health, confirms exported public signatures did not change, and optionally runs your test/typecheck suite (`--verify "npm test"` with configurable timeout). Any write error, spawn error, timeout, or non-zero exit rolls back unmodified files, deliberately skips overwriting any file modified externally while `--verify` was running, and explicitly reports any skipped or failed restore in `rollback_errors`.
+
+---
+
+## Before & After (Tier 1 Deterministic Cleanup)
+
+```ts
+// Before
+// ==========================================
+// Helper Utilities
+// ==========================================
+export function isAdult(age: number): boolean {
+  // Check if age is at least 18
+  if (age >= 18) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+// 🚀 Fetch user profile safely
+export function parseAge(raw: string): number {
+  const parsed = Number.parseInt(raw, 10);
+  // Validate parsed value
+  if (Number.isNaN(parsed)) {
+    throw new Error("Invalid age");
+  } else {
+  }
+  return parsed;
+}
+```
+
+```ts
+// After `codechisel clean --apply`
+// Helper Utilities
+export function isAdult(age: number): boolean {
+  return age >= 18;
+}
+
+// Fetch user profile safely
+export function parseAge(raw: string): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isNaN(parsed)) {
+    throw new Error("Invalid age");
+  }
+  return parsed;
+}
+```
+
+---
+
+## Supported Languages (v0.1)
+
+- TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`)
+- JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`)
+- Python (`.py`, `.pyi`)
+
+---
+
+## Install & Build
+
+Requires Rust **1.88+** (`edition = "2024"`).
+
+```bash
+git clone https://github.com/prathamekad/codechisel.git
+cd codechisel
+cargo install --path crates/codechisel-cli
+```
+
+---
+
+## CLI Usage
+
+```bash
+# 1. Read-only scan of your current uncommitted git diff
+codechisel scan
+
+# Scan branch diff against main (or scan specific files / whole repo)
+codechisel scan --base main
+codechisel scan src/api.ts
+codechisel scan --all --format json
+
+# Fail CI / pre-commit if findings exist or any file is skipped (exit code 2)
+codechisel scan --base main --fail-on-findings
+
+# 2. Preview Tier 1 safe AST edits as a unified diff (dry-run by default)
+codechisel clean
+
+# Apply edits and automatically roll back if tests fail (default timeout: 30s)
+codechisel clean --apply --verify "npm test" --verify-timeout 60
+
+# 3. Inspect repo style profile and shared utilities
+codechisel conventions
+```
+
+---
+
+## MCP Server Setup (Antigravity, Claude Code, Cursor, Windsurf)
+
+CodeChisel ships a built-in stdio MCP server inside the same binary—no Node runtime or external API key needed. Shell verification commands are **disabled by default** in MCP mode (pass `--allow-exec` only if you want agents to execute verification commands through CodeChisel). Passing `--root <DIR>` pins the MCP server so tool calls cannot target directories outside `<DIR>`; omitting `--root` uses the current working directory as a default.
+
+```json
+{
+  "mcpServers": {
+    "codechisel": {
+      "command": "codechisel",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Exposed MCP Tools & Prompt
+
+| Primitive | Kind | What it does |
+| --- | --- | --- |
+| `scan_slop` | Tool | Read-only AST scan of git diff or explicit paths inside root |
+| `clean_safe` | Tool | Tier 1 deterministic AST cleanup (`dry_run: true` default) with syntax, export, and optional test verification |
+| `repo_conventions` | Tool | Profiles comment ratio, function size, JS style, and existing shared utilities |
+| `verify_changes` | Tool | Verifies AST parse health and optionally runs a verification command (requires `--allow-exec`) |
+| `deslop-diff` | Prompt | Guided 4-step workflow for coding agents to clean a diff safely |
+
+An Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, and `deslop` skill) is included under `plugin/antigravity/`.
+
+---
+
+## Rule Catalog
+
+### Tier 1 — Safe Auto-Fixable
+- `comment/divider-banner` — Decorative ASCII divider lines (`// ======`, `# ------`), preserving license boxes, tables, and heading underlines
+- `comment/emoji-noise` — Decorative emoji prefixes on comments (preserving paired `✅`/`❌` comparisons)
+- `comment/narration` — Standalone single-line boilerplate comments restating the next line of code
+- `expr/redundant-bool` — Single-line `if (<bool>) return true; else return false;` (TS/JS guaranteed booleans; Python strictly `not`/`is`/`in`/`True`/`False`)
+- `syntax/empty-block` — Empty `else {}` (TS/JS inside braced blocks, never causing dangling `else`) and `else: pass` (Python)
+
+### Tier 2 — Evidence-Backed Diagnostics
+- `control/noop-try-catch` — `try/catch` or `try/except` blocks that solely rethrow/re-raise (excluding Python `except*`)
+- `expr/redundant-bool` — Python rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
+- `duplication/reinvented-util` — Newly defined function duplicating an exported repo utility in the same language family
+- `abstraction/single-use-wrapper` — Private thin pass-through wrapper used at most once
+- `complexity/deep-nesting` — Control-flow nesting depth >= 4
+- `docs/parroting-docstring` — JSDoc / Python docstring merely echoing function and parameter names
+- `expr/single-use-return-temp` — Untyped temporary assigned and immediately returned on the next line
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

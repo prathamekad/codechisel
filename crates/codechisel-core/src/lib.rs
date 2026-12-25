@@ -1,0 +1,803 @@
+pub mod diff;
+pub mod error;
+pub mod lang;
+pub mod model;
+pub mod profiler;
+pub mod rewrite;
+pub mod rules;
+pub mod verify;
+
+use crate::diff::discover_targets;
+use crate::error::{ChiselError, Result};
+use crate::lang::{extract_public_exports, parse_source};
+use crate::model::{
+    CleanFileResult, CleanReport, FileReport, FileStatus, Finding, RepoConventions, ScanReport,
+    ScanScope, Tier, VerifyResult,
+};
+use crate::profiler::{index_repo_utilities, profile_repository};
+use crate::rewrite::{apply_non_overlapping_edits, remap_changed_lines, unified_diff};
+use crate::rules::analyze_tree;
+use crate::verify::{
+    CommandOutcome, DEFAULT_VERIFY_TIMEOUT_SECS, build_verify_result, diff_exports,
+    run_verify_command,
+};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CLEAN_PASSES: usize = 5;
+
+/// Read-only scan of the repository or selected diff/paths. Never mutates files.
+pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
+    let (scope_label, targets) = discover_targets(root, scope)?;
+    let existing_utils = index_repo_utilities(root);
+
+    let mut files = Vec::with_capacity(targets.len());
+    let mut files_scanned = 0usize;
+    let mut files_skipped = 0usize;
+    let mut total_findings = 0usize;
+    let mut safe_fixable = 0usize;
+    let mut diagnostics = 0usize;
+
+    for target in targets {
+        let Ok(source) = fs::read_to_string(&target.abs_path) else {
+            files_skipped += 1;
+            files.push(FileReport {
+                path: target.rel_path,
+                language: target.language,
+                status: FileStatus::SkippedReadError,
+                parse_errors: 0,
+                findings: Vec::new(),
+            });
+            continue;
+        };
+
+        let parsed = parse_source(&source, target.language)?;
+        if parsed.parse_errors > 0 {
+            files_skipped += 1;
+            files.push(FileReport {
+                path: target.rel_path,
+                language: target.language,
+                status: FileStatus::SkippedParseError,
+                parse_errors: parsed.parse_errors,
+                findings: Vec::new(),
+            });
+            continue;
+        }
+
+        let mut findings = analyze_tree(
+            &target.rel_path,
+            &source,
+            &parsed.tree,
+            target.language,
+            &existing_utils,
+        );
+        if let Some(ref changed_lines) = target.changed_lines {
+            findings.retain(|f| f.span.overlaps_lines(changed_lines));
+        }
+
+        for f in &findings {
+            total_findings += 1;
+            match f.tier {
+                Tier::Safe => safe_fixable += 1,
+                Tier::Diagnostic => diagnostics += 1,
+            }
+        }
+        files_scanned += 1;
+
+        files.push(FileReport {
+            path: target.rel_path,
+            language: target.language,
+            status: FileStatus::Scanned,
+            parse_errors: 0,
+            findings,
+        });
+    }
+
+    Ok(ScanReport {
+        tool_version: TOOL_VERSION.to_string(),
+        root: root.to_string_lossy().to_string(),
+        scope: scope_label,
+        files_scanned,
+        files_skipped,
+        total_findings,
+        safe_fixable,
+        diagnostics,
+        files,
+    })
+}
+
+/// Applies Tier 1 provably behavior-preserving AST cleanups with transactional
+/// rollback on write failure, spawn failure, or failed `--verify` checks.
+pub fn clean_repo(
+    root: &Path,
+    scope: &ScanScope,
+    apply: bool,
+    verify_cmd: Option<&str>,
+) -> Result<CleanReport> {
+    clean_repo_with_timeout(
+        root,
+        scope,
+        apply,
+        verify_cmd,
+        Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+    )
+}
+
+pub fn clean_repo_with_timeout(
+    root: &Path,
+    scope: &ScanScope,
+    apply: bool,
+    verify_cmd: Option<&str>,
+    verify_timeout: Duration,
+) -> Result<CleanReport> {
+    let (_scope_label, targets) = discover_targets(root, scope)?;
+    let existing_utils = index_repo_utilities(root);
+
+    let mut file_results = Vec::new();
+    let mut pending_writes: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut total_edits = 0usize;
+
+    for target in targets {
+        let Ok(original_bytes) = fs::read(&target.abs_path) else {
+            file_results.push(CleanFileResult {
+                path: target.rel_path,
+                edits_applied: 0,
+                diff: String::new(),
+                exports_preserved: true,
+                skipped_reason: Some("unreadable file".to_string()),
+            });
+            continue;
+        };
+        let Ok(original) = String::from_utf8(original_bytes.clone()) else {
+            file_results.push(CleanFileResult {
+                path: target.rel_path,
+                edits_applied: 0,
+                diff: String::new(),
+                exports_preserved: true,
+                skipped_reason: Some("non-UTF-8 file".to_string()),
+            });
+            continue;
+        };
+
+        let baseline_parsed = parse_source(&original, target.language)?;
+        if baseline_parsed.parse_errors > 0 {
+            file_results.push(CleanFileResult {
+                path: target.rel_path,
+                edits_applied: 0,
+                diff: String::new(),
+                exports_preserved: true,
+                skipped_reason: Some(format!(
+                    "fail-closed: {} syntax parse error(s) in source",
+                    baseline_parsed.parse_errors
+                )),
+            });
+            continue;
+        }
+        let baseline_exports =
+            extract_public_exports(&original, &baseline_parsed.tree, target.language);
+
+        let mut current = original.clone();
+        let mut current_changed_lines = target.changed_lines.clone();
+        let mut file_edits = 0usize;
+
+        for _pass in 0..MAX_CLEAN_PASSES {
+            let parsed = parse_source(&current, target.language)?;
+            if parsed.parse_errors > 0 {
+                break;
+            }
+            let findings = analyze_tree(
+                &target.rel_path,
+                &current,
+                &parsed.tree,
+                target.language,
+                &existing_utils,
+            );
+            let safe_edits: Vec<_> = findings
+                .into_iter()
+                .filter(|f| f.tier == Tier::Safe)
+                .filter(|f| {
+                    current_changed_lines
+                        .as_ref()
+                        .is_none_or(|lines| f.span.overlaps_lines(lines))
+                })
+                .filter_map(|f| f.edit)
+                .collect();
+
+            if safe_edits.is_empty() {
+                break;
+            }
+
+            let (next, applied) = apply_non_overlapping_edits(&current, &safe_edits);
+            if applied == 0 || next == current {
+                break;
+            }
+
+            if let Some(ref lines) = current_changed_lines {
+                current_changed_lines = Some(remap_changed_lines(&current, &next, lines));
+            }
+            current = next;
+            file_edits += applied;
+        }
+
+        if current == original {
+            continue;
+        }
+
+        // Post-rewrite fail-closed safety gate: re-parse and verify public exports per file.
+        // Skipped files never contaminate or roll back other cleanly verified files.
+        let after_parsed = parse_source(&current, target.language)?;
+        if after_parsed.parse_errors > 0 {
+            file_results.push(CleanFileResult {
+                path: target.rel_path,
+                edits_applied: 0,
+                diff: String::new(),
+                exports_preserved: false,
+                skipped_reason: Some(
+                    "aborted rewrite: resulting AST had parse errors (original kept untouched)"
+                        .to_string(),
+                ),
+            });
+            continue;
+        }
+
+        let after_exports = extract_public_exports(&current, &after_parsed.tree, target.language);
+        let export_diffs = diff_exports(&target.rel_path, &baseline_exports, &after_exports);
+        if !export_diffs.is_empty() {
+            file_results.push(CleanFileResult {
+                path: target.rel_path,
+                edits_applied: 0,
+                diff: String::new(),
+                exports_preserved: false,
+                skipped_reason: Some(format!(
+                    "aborted rewrite: public export signature changed ({})",
+                    export_diffs.join("; ")
+                )),
+            });
+            continue;
+        }
+
+        let diff_str = unified_diff(&target.rel_path, &original, &current);
+        total_edits += file_edits;
+        file_results.push(CleanFileResult {
+            path: target.rel_path.clone(),
+            edits_applied: file_edits,
+            diff: diff_str,
+            exports_preserved: true,
+            skipped_reason: None,
+        });
+        pending_writes.push((
+            target.abs_path,
+            target.rel_path,
+            original_bytes,
+            current.into_bytes(),
+        ));
+    }
+
+    let mut rolled_back = false;
+    let mut rollback_errors = Vec::new();
+    let mut verify_result = None;
+    let mut files_modified = pending_writes.len();
+
+    if apply && !pending_writes.is_empty() {
+        let mut written_snapshots: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
+        for (abs_path, rel_path, orig_bytes, new_bytes) in &pending_writes {
+            if let Err(source) = fs::write(abs_path, new_bytes) {
+                // Transactional rollback of all previously written files before failing.
+                let restore_errs = restore_snapshots(&written_snapshots);
+                let extra = if restore_errs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (rollback errors: {})", restore_errs.join("; "))
+                };
+                return Err(ChiselError::Io {
+                    path: abs_path.clone(),
+                    source: std::io::Error::new(source.kind(), format!("{source}{extra}")),
+                });
+            }
+            written_snapshots.push((
+                abs_path.clone(),
+                rel_path.clone(),
+                orig_bytes.clone(),
+                new_bytes.clone(),
+            ));
+        }
+
+        let cmd_outcome = match verify_cmd {
+            Some(cmd) if !cmd.trim().is_empty() => {
+                match run_verify_command(root, cmd, verify_timeout) {
+                    Ok(outcome) => Some(outcome),
+                    Err(err) => Some(CommandOutcome {
+                        command: cmd.to_string(),
+                        exit_code: None,
+                        timed_out: false,
+                        stdout: String::new(),
+                        stderr: err.to_string(),
+                    }),
+                }
+            }
+            _ => None,
+        };
+
+        let vr = build_verify_result(true, Vec::new(), cmd_outcome);
+        if !vr.passed {
+            rollback_errors = restore_snapshots(&written_snapshots);
+            rolled_back = rollback_errors.is_empty();
+            files_modified = rollback_errors.len();
+            if rolled_back {
+                total_edits = 0;
+            }
+        }
+        verify_result = Some(vr);
+    }
+
+    Ok(CleanReport {
+        dry_run: !apply,
+        files_modified,
+        total_edits,
+        rolled_back,
+        rollback_errors,
+        verify: verify_result,
+        files: file_results,
+    })
+}
+
+fn restore_snapshots(snapshots: &[(PathBuf, String, Vec<u8>, Vec<u8>)]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (abs_path, rel_path, orig_bytes, written_bytes) in snapshots {
+        if let Ok(current_bytes) = fs::read(abs_path)
+            && current_bytes != *written_bytes
+        {
+            errors.push(format!(
+                "{rel_path}: skipped rollback because file was modified externally while verification was running"
+            ));
+            continue;
+        }
+        if let Err(err) = fs::write(abs_path, orig_bytes) {
+            errors.push(format!("{rel_path}: failed to restore ({err})"));
+        }
+    }
+    errors
+}
+
+/// Runs syntax parse checks across scoped files and optionally executes a verification command.
+pub fn verify_workspace(
+    root: &Path,
+    scope: &ScanScope,
+    verify_cmd: Option<&str>,
+) -> Result<VerifyResult> {
+    verify_workspace_with_timeout(
+        root,
+        scope,
+        verify_cmd,
+        Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+    )
+}
+
+pub fn verify_workspace_with_timeout(
+    root: &Path,
+    scope: &ScanScope,
+    verify_cmd: Option<&str>,
+    verify_timeout: Duration,
+) -> Result<VerifyResult> {
+    let (_label, targets) = discover_targets(root, scope)?;
+    let mut syntax_ok = true;
+    let mut errors = Vec::new();
+
+    for target in targets {
+        if let Ok(source) = fs::read_to_string(&target.abs_path) {
+            let parsed = parse_source(&source, target.language)?;
+            if parsed.parse_errors > 0 {
+                syntax_ok = false;
+                errors.push(format!(
+                    "{}: {} syntax parse error(s)",
+                    target.rel_path, parsed.parse_errors
+                ));
+            }
+        }
+    }
+
+    let cmd_outcome = match verify_cmd {
+        Some(cmd) if !cmd.trim().is_empty() => {
+            match run_verify_command(root, cmd, verify_timeout) {
+                Ok(outcome) => Some(outcome),
+                Err(err) => Some(CommandOutcome {
+                    command: cmd.to_string(),
+                    exit_code: None,
+                    timed_out: false,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                }),
+            }
+        }
+        _ => None,
+    };
+
+    Ok(build_verify_result(syntax_ok, errors, cmd_outcome))
+}
+
+pub fn get_repo_conventions(root: &Path) -> Result<RepoConventions> {
+    profile_repository(root)
+}
+
+pub fn analyze_source_snippet(
+    file: &str,
+    source: &str,
+    language: crate::model::Language,
+) -> Result<Vec<Finding>> {
+    let parsed = parse_source(source, language)?;
+    if parsed.parse_errors > 0 {
+        return Ok(Vec::new());
+    }
+    Ok(analyze_tree(file, source, &parsed.tree, language, &[]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Language;
+    use std::path::PathBuf;
+
+    fn workspace_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn scans_ts_slop_fixture_and_finds_tier1_and_tier2() {
+        let root = workspace_root();
+        let report = scan_repo(
+            &root,
+            &ScanScope::Paths(vec![PathBuf::from("fixtures/ts_slop/sample.ts")]),
+        )
+        .unwrap();
+
+        assert_eq!(report.files_scanned, 1);
+        assert_eq!(report.files_skipped, 0);
+        let rules: Vec<&str> = report.files[0]
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+
+        assert!(
+            rules.contains(&"comment/divider-banner"),
+            "rules: {rules:?}"
+        );
+        assert!(rules.contains(&"comment/narration"), "rules: {rules:?}");
+        assert!(rules.contains(&"comment/emoji-noise"), "rules: {rules:?}");
+        assert!(rules.contains(&"expr/redundant-bool"), "rules: {rules:?}");
+        assert!(
+            rules.contains(&"control/noop-try-catch"),
+            "rules: {rules:?}"
+        );
+        assert!(rules.contains(&"syntax/empty-block"), "rules: {rules:?}");
+        assert!(
+            rules.contains(&"docs/parroting-docstring"),
+            "rules: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"expr/single-use-return-temp"),
+            "rules: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn scans_py_slop_fixture_and_finds_tier1_and_tier2() {
+        let root = workspace_root();
+        let report = scan_repo(
+            &root,
+            &ScanScope::Paths(vec![PathBuf::from("fixtures/py_slop/sample.py")]),
+        )
+        .unwrap();
+
+        assert_eq!(report.files_scanned, 1);
+        let rules: Vec<&str> = report.files[0]
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+
+        assert!(
+            rules.contains(&"comment/divider-banner"),
+            "rules: {rules:?}"
+        );
+        assert!(rules.contains(&"comment/narration"), "rules: {rules:?}");
+        assert!(rules.contains(&"comment/emoji-noise"), "rules: {rules:?}");
+        assert!(rules.contains(&"expr/redundant-bool"), "rules: {rules:?}");
+        assert!(
+            rules.contains(&"control/noop-try-catch"),
+            "rules: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"docs/parroting-docstring"),
+            "rules: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"expr/single-use-return-temp"),
+            "rules: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn negative_controls_have_zero_findings() {
+        let root = workspace_root();
+        let report = scan_repo(
+            &root,
+            &ScanScope::Paths(vec![PathBuf::from("fixtures/negative_controls")]),
+        )
+        .unwrap();
+
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(
+            report.total_findings, 0,
+            "Negative controls must have 0 findings, got: {:#?}",
+            report.files
+        );
+    }
+
+    #[test]
+    fn dry_run_clean_preserves_exports_and_produces_clean_idempotent_output() {
+        let root = workspace_root();
+        let temp_dir = std::env::temp_dir().join(format!("codechisel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ts_src = fs::read_to_string(root.join("fixtures/ts_slop/sample.ts")).unwrap();
+        let py_src = fs::read_to_string(root.join("fixtures/py_slop/sample.py")).unwrap();
+        fs::write(temp_dir.join("sample.ts"), &ts_src).unwrap();
+        fs::write(temp_dir.join("sample.py"), &py_src).unwrap();
+
+        let dry = clean_repo(&temp_dir, &ScanScope::All, false, None).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.files_modified, 2);
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("sample.ts")).unwrap(),
+            ts_src
+        );
+
+        let applied = clean_repo(&temp_dir, &ScanScope::All, true, None).unwrap();
+        assert!(!applied.dry_run);
+        assert!(!applied.rolled_back);
+        assert_eq!(applied.files_modified, 2);
+
+        let cleaned_ts = fs::read_to_string(temp_dir.join("sample.ts")).unwrap();
+        let cleaned_py = fs::read_to_string(temp_dir.join("sample.py")).unwrap();
+        assert!(
+            cleaned_ts.contains("return age >= 18;"),
+            "cleaned_ts:\n{cleaned_ts}"
+        );
+        assert!(!cleaned_ts.contains("🚀"), "cleaned_ts:\n{cleaned_ts}");
+        assert!(
+            !cleaned_ts.contains("=========="),
+            "cleaned_ts:\n{cleaned_ts}"
+        );
+        // `noop-try-catch` is Tier 2 diagnostic — must NOT be auto-unwrapped.
+        assert!(
+            cleaned_ts.contains("catch (err)"),
+            "cleaned_ts:\n{cleaned_ts}"
+        );
+        // Nested narration + empty else inside try ARE cleaned safely.
+        assert!(
+            !cleaned_ts.contains("// Validate parsed value"),
+            "cleaned_ts:\n{cleaned_ts}"
+        );
+        assert!(!cleaned_ts.contains("else {"), "cleaned_ts:\n{cleaned_ts}");
+
+        assert!(!cleaned_py.contains("✅"), "cleaned_py:\n{cleaned_py}");
+        assert!(
+            !cleaned_py.contains("# Loop through items"),
+            "cleaned_py:\n{cleaned_py}"
+        );
+        assert!(
+            cleaned_py.contains("except Exception"),
+            "cleaned_py:\n{cleaned_py}"
+        );
+
+        let second = clean_repo(&temp_dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.files_modified, 0);
+        assert_eq!(second.total_edits, 0);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn failed_verify_command_triggers_automatic_rollback() {
+        let root = workspace_root();
+        let temp_dir =
+            std::env::temp_dir().join(format!("codechisel-rollback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ts_src = fs::read_to_string(root.join("fixtures/ts_slop/sample.ts")).unwrap();
+        fs::write(temp_dir.join("sample.ts"), &ts_src).unwrap();
+
+        let fail_cmd = if cfg!(target_os = "windows") {
+            "exit /b 1"
+        } else {
+            "exit 1"
+        };
+        let report = clean_repo(&temp_dir, &ScanScope::All, true, Some(fail_cmd)).unwrap();
+        assert!(report.rolled_back);
+        assert!(report.rollback_errors.is_empty());
+        assert_eq!(report.files_modified, 0);
+        assert!(!report.verify.as_ref().unwrap().passed);
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("sample.ts")).unwrap(),
+            ts_src
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn fail_closed_on_syntax_errors() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("codechisel-syntax-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let broken = "export function broken( { return ;;\n";
+        fs::write(temp_dir.join("broken.ts"), broken).unwrap();
+
+        let report = scan_repo(&temp_dir, &ScanScope::All).unwrap();
+        assert_eq!(report.files_skipped, 1);
+        assert_eq!(report.files[0].status, FileStatus::SkippedParseError);
+
+        let clean = clean_repo(&temp_dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(clean.files_modified, 0);
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("broken.ts")).unwrap(),
+            broken
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn detects_reinvented_utility_only_in_same_language_and_never_self() {
+        let temp_dir = std::env::temp_dir().join(format!("codechisel-util-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(temp_dir.join("src/utils")).unwrap();
+        fs::create_dir_all(temp_dir.join("src/features")).unwrap();
+
+        fs::write(
+            temp_dir.join("src/utils/date.ts"),
+            "export function formatDate(d: Date): string { return d.toISOString(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.join("src/features/report.ts"),
+            "function formatDate(d: Date): string { return d.toISOString(); }\nexport const x = formatDate(new Date());\n",
+        )
+        .unwrap();
+        // Python function with same normalized name + class method must NOT cross-match TS util.
+        fs::write(
+            temp_dir.join("src/features/report.py"),
+            "def format_date(d):\n    return d.isoformat()\n\nclass Csv:\n    def format_date(self, d):\n        return str(d)\n",
+        )
+        .unwrap();
+
+        // TS -> TS match works
+        let ts_rep = scan_repo(
+            &temp_dir,
+            &ScanScope::Paths(vec![PathBuf::from("src/features/report.ts")]),
+        )
+        .unwrap();
+        let ts_rules: Vec<&str> = ts_rep.files[0]
+            .findings
+            .iter()
+            .map(|f| f.rule_id.as_str())
+            .collect();
+        assert!(ts_rules.contains(&"duplication/reinvented-util"));
+
+        // Py must NOT match TS util
+        let py_rep = scan_repo(
+            &temp_dir,
+            &ScanScope::Paths(vec![PathBuf::from("src/features/report.py")]),
+        )
+        .unwrap();
+        assert!(py_rep.files[0].findings.is_empty());
+
+        // Self via `./src/utils/date.ts` must NOT duplicate itself
+        let self_rep = scan_repo(
+            &temp_dir,
+            &ScanScope::Paths(vec![PathBuf::from("./src/utils/date.ts")]),
+        )
+        .unwrap();
+        assert!(self_rep.files[0].findings.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn detects_deep_nesting_and_single_use_wrapper() {
+        let src = r#"
+function tinyWrap(x: number) {
+  return Math.abs(x);
+}
+
+export function deepCheck(a: number, b: number, c: number, d: number) {
+  if (a > 0) {
+    if (b > 0) {
+      if (c > 0) {
+        if (d > 0) {
+          return tinyWrap(a);
+        }
+      }
+    }
+  }
+  return 0;
+}
+"#;
+        let findings = analyze_source_snippet("app.ts", src, Language::TypeScript).unwrap();
+        let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+        assert!(
+            rules.contains(&"complexity/deep-nesting"),
+            "rules: {rules:?}"
+        );
+        assert!(
+            rules.contains(&"abstraction/single-use-wrapper"),
+            "rules: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn git_diff_scope_only_cleans_newly_changed_lines() {
+        use std::process::Command;
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("codechisel-gitdiff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&temp_dir)
+                .status()
+                .expect("git must be installed");
+            assert!(status.success(), "git {:?} failed", args);
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "core.autocrlf", "false"]);
+
+        let legacy = "\
+export function legacyCheck(n: number): boolean {
+  // Check if n is positive
+  if (n > 0) {
+    return true;
+  } else {
+    return false;
+  }
+}
+";
+        fs::write(temp_dir.join("app.ts"), legacy).unwrap();
+        git(&["add", "app.ts"]);
+        git(&["commit", "-m", "initial legacy"]);
+
+        let updated = format!(
+            "{legacy}\nexport function newAiCheck(x: number): boolean {{\n  // Check if x is at least 10\n  if (x >= 10) {{\n    return true;\n  }} else {{\n    return false;\n  }}\n}}\n"
+        );
+        fs::write(temp_dir.join("app.ts"), &updated).unwrap();
+
+        let report = clean_repo(&temp_dir, &ScanScope::GitDiff { base: None }, true, None).unwrap();
+        assert_eq!(report.files_modified, 1);
+
+        let final_src = fs::read_to_string(temp_dir.join("app.ts")).unwrap();
+        assert!(final_src.contains("// Check if n is positive"));
+        assert!(final_src.contains("if (n > 0)"));
+        assert!(final_src.contains("return x >= 10;"));
+        assert!(!final_src.contains("// Check if x is at least 10"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

@@ -1,0 +1,662 @@
+use crate::lang::node_text;
+use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
+use crate::rules::{is_parroting_docstring, normalize_symbol_name};
+use std::collections::HashMap;
+use tree_sitter::Node;
+
+const MAX_NESTING_DEPTH: usize = 4;
+
+pub fn check_ts(
+    file: &str,
+    source: &str,
+    root: Node<'_>,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+    findings: &mut Vec<Finding>,
+) {
+    let ident_counts = count_identifiers(root, source);
+    let util_map: HashMap<&str, &UtilitySymbol> = existing_utils
+        .iter()
+        .filter(|u| u.file != file && u.language.is_js_like() == language.is_js_like())
+        .map(|u| (u.normalized_name.as_str(), u))
+        .collect();
+
+    // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "try_statement" => check_noop_try_catch(file, source, node, findings),
+            "if_statement" => {
+                check_redundant_bool_if(file, source, node, findings);
+                check_empty_else_block(file, source, node, findings);
+            }
+            "statement_block" => check_single_use_return_temp(file, source, node, findings),
+            "function_declaration"
+            | "arrow_function"
+            | "method_definition"
+            | "function_expression" => {
+                check_deep_nesting(file, source, node, findings);
+                if node.kind() == "function_declaration" {
+                    check_parroting_jsdoc(file, source, node, findings);
+                    check_single_use_wrapper(file, source, node, &ident_counts, findings);
+                    check_reinvented_util(file, source, node, &util_map, findings);
+                }
+            }
+            _ => {}
+        }
+
+        let child_count = node.child_count();
+        for idx in (0..child_count).rev() {
+            if let Some(child) = node.child(idx) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: Report no-op `try { ... } catch (e) { throw e; }` blocks.
+/// Kept in Tier 2 (never auto-unwrapped blindly) because unwrapping can alter
+/// JS block scoping (`const` collisions/shadowing), braceless `if`, ASI, or template literals.
+fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if node.child_by_field_name("finalizer").is_some() {
+        return;
+    }
+    let Some(handler) = node.child_by_field_name("handler") else {
+        return;
+    };
+    let Some(param) = handler.child_by_field_name("parameter") else {
+        return;
+    };
+    let Some(catch_body) = handler.child_by_field_name("body") else {
+        return;
+    };
+    if has_any_comment(catch_body) {
+        return;
+    }
+
+    let catch_stmts = named_statements(catch_body);
+    if catch_stmts.len() != 1 || catch_stmts[0].kind() != "throw_statement" {
+        return;
+    }
+    let Some(thrown_expr) = catch_stmts[0].named_child(0) else {
+        return;
+    };
+    if thrown_expr.kind() != "identifier" {
+        return;
+    }
+
+    let param_name = node_text(param, source).trim();
+    let thrown_name = node_text(thrown_expr, source).trim();
+    if param_name != thrown_name {
+        return;
+    }
+
+    findings.push(Finding {
+        rule_id: "control/noop-try-catch".to_string(),
+        tier: Tier::Diagnostic,
+        severity: Severity::Medium,
+        file: file.to_string(),
+        span: Span::from_node(node),
+        message: "No-op try/catch only rethrows the caught error unchanged.".to_string(),
+        rationale: "Catching an error solely to rethrow it adds nesting; unwrap manually after confirming block scoping and surrounding control flow.".to_string(),
+        edit: None,
+    });
+}
+
+/// Tier 1 Safe: Simplify `if (bool_expr) { return true; } else { return false; }`
+/// ONLY when:
+/// - Not part of an `else if` chain
+/// - Zero comments anywhere inside the entire `if_statement`
+/// - Condition is single-line and statically guaranteed boolean (no JS ASI or truthiness drift)
+fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if node.parent().is_some_and(|p| p.kind() == "else_clause") {
+        return;
+    }
+    // Never drop comments anywhere inside the if/else construct (including between `}` and `else`).
+    if has_any_comment(node) {
+        return;
+    }
+
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    let Some(cons) = node.child_by_field_name("consequence") else {
+        return;
+    };
+    // Require the `if` body to be a `{}` block or explicitly terminated by `;`.
+    // Removing `else {}` after a braceless, semicolon-free statement (e.g. `if (a) run(1)`)
+    // would let ASI join it with a following `(...)` or `[...]` line and change behavior.
+    let cons_terminated = cons.kind() == "statement_block"
+        || cons.kind() == "empty_statement"
+        || ends_with_semicolon_token(cons);
+    if !cons_terminated {
+        return;
+    }
+    let Some(alt_clause) = node.child_by_field_name("alternative") else {
+        return;
+    };
+    if alt_clause.kind() != "else_clause" {
+        return;
+    }
+    let Some(alt_body) = alt_clause.named_child(0) else {
+        return;
+    };
+    if alt_body.kind() == "if_statement" {
+        return;
+    }
+
+    let Some(then_bool) = single_return_bool_literal(cons, source) else {
+        return;
+    };
+    let Some(else_bool) = single_return_bool_literal(alt_body, source) else {
+        return;
+    };
+    if then_bool == else_bool {
+        return;
+    }
+
+    let inner_cond = unwrap_parens(cond);
+    if !is_guaranteed_bool_expr(inner_cond, source) {
+        return;
+    }
+
+    let cond_text = node_text(inner_cond, source).trim();
+    if cond_text.contains('\n') || cond_text.contains('\r') {
+        return;
+    }
+
+    let replacement = if then_bool {
+        format!("return {cond_text};")
+    } else {
+        format!("return !({cond_text});")
+    };
+
+    findings.push(Finding {
+        rule_id: "expr/redundant-bool".to_string(),
+        tier: Tier::Safe,
+        severity: Severity::Low,
+        file: file.to_string(),
+        span: Span::from_node(node),
+        message: format!("Simplify redundant boolean if/else to `{replacement}`."),
+        rationale: "The condition is already a guaranteed boolean expression; branching solely to return true/false is boilerplate.".to_string(),
+        edit: Some(TextEdit {
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            replacement,
+            rule_id: "expr/redundant-bool".to_string(),
+        }),
+    });
+}
+
+/// Tier 1 Safe: Remove empty `else {}` blocks with zero statements and zero comments,
+/// ONLY when the enclosing `if` is inside a braced block/program (never creating a dangling `else`).
+fn check_empty_else_block(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    // Prevent dangling-else re-attachment (e.g. `if (a) if (b) x(); else {} else y();`).
+    let safe_parent = node.parent().is_some_and(|p| {
+        matches!(
+            p.kind(),
+            "statement_block" | "program" | "switch_case" | "switch_default"
+        )
+    });
+    if !safe_parent {
+        return;
+    }
+
+    let Some(cons) = node.child_by_field_name("consequence") else {
+        return;
+    };
+    // Require the `if` body to be a `{}` block or explicitly terminated by `;`.
+    // Removing `else {}` after a braceless, semicolon-free statement (e.g. `if (a) run(1)`)
+    // would let ASI join it with a following `(...)` or `[...]` line and change behavior.
+    let cons_terminated = cons.kind() == "statement_block"
+        || cons.kind() == "empty_statement"
+        || ends_with_semicolon_token(cons);
+    if !cons_terminated {
+        return;
+    }
+    let Some(alt_clause) = node.child_by_field_name("alternative") else {
+        return;
+    };
+    if alt_clause.kind() != "else_clause" {
+        return;
+    }
+    let Some(alt_body) = alt_clause.named_child(0) else {
+        return;
+    };
+    if alt_body.kind() != "statement_block" {
+        return;
+    }
+    if alt_body.named_child_count() > 0 || has_any_comment(alt_clause) {
+        return;
+    }
+
+    // Do not erase comments located between `}` of the `if` body and `else`.
+    if let Some(gap) = source.get(cons.end_byte()..alt_clause.start_byte())
+        && (gap.contains("//") || gap.contains("/*"))
+    {
+        return;
+    }
+
+    findings.push(Finding {
+        rule_id: "syntax/empty-block".to_string(),
+        tier: Tier::Safe,
+        severity: Severity::Low,
+        file: file.to_string(),
+        span: Span::from_node(alt_clause),
+        message: "Remove empty `else {}` block.".to_string(),
+        rationale: "An empty else branch has no runtime effect.".to_string(),
+        edit: Some(TextEdit {
+            start_byte: cons.end_byte(),
+            end_byte: alt_clause.end_byte(),
+            replacement: String::new(),
+            rule_id: "syntax/empty-block".to_string(),
+        }),
+    });
+}
+
+/// Tier 2 Diagnostic: Flag consecutive `const res = expr; return res;` (untyped).
+fn check_single_use_return_temp(
+    file: &str,
+    source: &str,
+    block: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let stmts = named_statements(block);
+    if stmts.len() < 2 {
+        return;
+    }
+    for pair in stmts.windows(2) {
+        let decl = pair[0];
+        let ret = pair[1];
+        if decl.kind() != "lexical_declaration" || ret.kind() != "return_statement" {
+            continue;
+        }
+        let mut dc = decl.walk();
+        let declarators: Vec<Node<'_>> = decl
+            .named_children(&mut dc)
+            .filter(|n| n.kind() == "variable_declarator")
+            .collect();
+        if declarators.len() != 1 {
+            continue;
+        }
+        let d = declarators[0];
+        if d.child_by_field_name("type").is_some() {
+            continue;
+        }
+        let Some(name_node) = d.child_by_field_name("name") else {
+            continue;
+        };
+        if name_node.kind() != "identifier" {
+            continue;
+        }
+        let Some(ret_expr) = ret.named_child(0) else {
+            continue;
+        };
+        if ret_expr.kind() != "identifier" {
+            continue;
+        }
+
+        let var_name = node_text(name_node, source);
+        let ret_name = node_text(ret_expr, source);
+        if var_name == ret_name {
+            findings.push(Finding {
+                rule_id: "expr/single-use-return-temp".to_string(),
+                tier: Tier::Diagnostic,
+                severity: Severity::Low,
+                file: file.to_string(),
+                span: Span::from_node(decl),
+                message: format!(
+                    "Variable `{var_name}` is assigned and immediately returned on the next line."
+                ),
+                rationale: "Returning the expression directly avoids unnecessary temporary variables unless the name adds domain clarity.".to_string(),
+                edit: None,
+            });
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: Flag deep control-flow nesting (>= 4) using an iterative stack.
+fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mut Vec<Finding>) {
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let max_depth = measure_ts_nesting_iter(body);
+    if max_depth >= MAX_NESTING_DEPTH {
+        let name = fn_node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, source))
+            .unwrap_or("<anonymous>");
+        findings.push(Finding {
+            rule_id: "complexity/deep-nesting".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Medium,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Function `{name}` reaches control-flow nesting depth {max_depth} (threshold: {MAX_NESTING_DEPTH})."
+            ),
+            rationale: "Deeply nested branches can usually be flattened with early returns / guard clauses.".to_string(),
+            edit: None,
+        });
+    }
+}
+
+fn measure_ts_nesting_iter(root: Node<'_>) -> usize {
+    let mut max_d = 0usize;
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, 0)];
+
+    while let Some((node, depth)) = stack.pop() {
+        let next_depth = match node.kind() {
+            "if_statement" | "for_statement" | "for_in_statement" | "while_statement"
+            | "do_statement" | "switch_statement" | "try_statement" => {
+                if node.kind() == "if_statement"
+                    && node.parent().is_some_and(|p| p.kind() == "else_clause")
+                {
+                    depth
+                } else {
+                    depth + 1
+                }
+            }
+            "function_declaration"
+            | "arrow_function"
+            | "function_expression"
+            | "method_definition" => continue,
+            _ => depth,
+        };
+
+        if next_depth > max_d {
+            max_d = next_depth;
+        }
+
+        let child_count = node.child_count();
+        for idx in (0..child_count).rev() {
+            if let Some(child) = node.child(idx) {
+                stack.push((child, next_depth));
+            }
+        }
+    }
+    max_d
+}
+
+/// Tier 2 Diagnostic: Flag verbose JSDoc that merely restates function + parameter names.
+fn check_parroting_jsdoc(file: &str, source: &str, fn_node: Node<'_>, findings: &mut Vec<Finding>) {
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let fn_name = node_text(name_node, source);
+
+    let anchor = if fn_node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        fn_node.parent().unwrap()
+    } else {
+        fn_node
+    };
+    let Some(prev) = anchor.prev_sibling() else {
+        return;
+    };
+    if prev.kind() != "comment" {
+        return;
+    }
+    let comment_text = node_text(prev, source);
+    if !comment_text.starts_with("/**") {
+        return;
+    }
+
+    let params = extract_ts_param_names(fn_node, source);
+    if is_parroting_docstring(comment_text, fn_name, &params) {
+        findings.push(Finding {
+            rule_id: "docs/parroting-docstring".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(prev),
+            message: format!(
+                "JSDoc for `{fn_name}` merely repeats its signature and parameter names."
+            ),
+            rationale:
+                "Boilerplate docblocks that restate names/types add clutter and go stale quickly."
+                    .to_string(),
+            edit: None,
+        });
+    }
+}
+
+/// Tier 2 Diagnostic: Non-exported single-call wrapper function used at most once.
+fn check_single_use_wrapper(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    ident_counts: &HashMap<String, usize>,
+    findings: &mut Vec<Finding>,
+) {
+    if fn_node
+        .parent()
+        .is_some_and(|p| p.kind() == "export_statement")
+    {
+        return;
+    }
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, source);
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let stmts = named_statements(body);
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return;
+    }
+    let Some(ret_expr) = stmts[0].named_child(0) else {
+        return;
+    };
+    if ret_expr.kind() != "call_expression" {
+        return;
+    }
+
+    let uses = ident_counts.get(name).copied().unwrap_or(0);
+    if uses <= 2 {
+        findings.push(Finding {
+            rule_id: "abstraction/single-use-wrapper".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Private helper `{name}` only forwards to a single call and is used at most once."
+            ),
+            rationale:
+                "Single-use pass-through wrappers add indirection without isolating complexity."
+                    .to_string(),
+            edit: None,
+        });
+    }
+}
+
+/// Tier 2 Diagnostic: Newly written function duplicates an exported utility in the same language family.
+fn check_reinvented_util(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    util_map: &HashMap<&str, &UtilitySymbol>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, source);
+    let norm = normalize_symbol_name(name);
+    if norm.len() < 4 {
+        return;
+    }
+    if let Some(existing) = util_map.get(norm.as_str()) {
+        findings.push(Finding {
+            rule_id: "duplication/reinvented-util".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Medium,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Function `{name}` may duplicate existing utility `{}` in `{}:{}`.",
+                existing.name, existing.file, existing.line
+            ),
+            rationale: "Reusing the repository's existing utility prevents drift and duplicate maintenance.".to_string(),
+            edit: None,
+        });
+    }
+}
+
+fn extract_ts_param_names(fn_node: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return names;
+    };
+    let mut stack = vec![params];
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "required_parameter" | "optional_parameter") {
+            if let Some(pat) = n.child_by_field_name("pattern")
+                && pat.kind() == "identifier"
+            {
+                names.push(node_text(pat, source).to_string());
+            }
+        } else if n.kind() == "identifier" && n.parent() == Some(params) {
+            names.push(node_text(n, source).to_string());
+        } else {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+    names
+}
+
+fn count_identifiers(root: Node<'_>, source: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" {
+            *counts.entry(node_text(n, source).to_string()).or_insert(0) += 1;
+        } else {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+    counts
+}
+
+fn named_statements<'a>(block: Node<'a>) -> Vec<Node<'a>> {
+    let mut cursor = block.walk();
+    block
+        .named_children(&mut cursor)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+fn has_any_comment(node: Node<'_>) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "comment" {
+            return true;
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn single_return_bool_literal(node: Node<'_>, source: &str) -> Option<bool> {
+    let stmt = if node.kind() == "statement_block" {
+        let stmts = named_statements(node);
+        if stmts.len() != 1 {
+            return None;
+        }
+        stmts[0]
+    } else {
+        node
+    };
+    if stmt.kind() != "return_statement" {
+        return None;
+    }
+    let expr = stmt.named_child(0)?;
+    match expr.kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => match node_text(expr, source).trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+    }
+}
+
+fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+fn ends_with_semicolon_token(node: Node<'_>) -> bool {
+    let mut idx = node.child_count();
+    while idx > 0 {
+        idx -= 1;
+        if let Some(ch) = node.child(idx) {
+            if ch.kind() == "comment" {
+                continue;
+            }
+            return ch.kind() == ";";
+        }
+    }
+    false
+}
+
+fn is_guaranteed_bool_expr(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        match node.kind() {
+            "true" | "false" => {}
+            "unary_expression" => {
+                let is_not = node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| node_text(op, source) == "!");
+                if !is_not {
+                    return false;
+                }
+            }
+            "binary_expression" => {
+                let op = node
+                    .child_by_field_name("operator")
+                    .map(|o| node_text(o, source))
+                    .unwrap_or("");
+                match op {
+                    "===" | "!==" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "instanceof" | "in" => {
+                    }
+                    "&&" | "||" => {
+                        let (Some(l), Some(r)) = (
+                            node.child_by_field_name("left"),
+                            node.child_by_field_name("right"),
+                        ) else {
+                            return false;
+                        };
+                        stack.push(r);
+                        stack.push(l);
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}

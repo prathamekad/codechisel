@@ -1,0 +1,12 @@
+{
+  "name": "codechisel",
+  "displayName": "CodeChisel",
+  "version": "0.1.0",
+  "description": "Fast, deterministic AST scanner and safe cleaner that removes AI-generated code bloat without altering logic or public contracts.",
+  "repository": "https://github.com/prathamekad/codechisel",
+  "suggestedPrompts": [
+    "Scan my current git diff for AI-generated bloat with CodeChisel",
+    "Preview safe AST cleanups on my changed files without altering logic",
+    "Run a full CodeChisel cleanup pass and verify with project tests"
+  ]
+}

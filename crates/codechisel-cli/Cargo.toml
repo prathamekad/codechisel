@@ -1,0 +1,18 @@
+[package]
+name = "codechisel-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI and MCP entrypoint for CodeChisel."
+
+[[bin]]
+name = "codechisel"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+codechisel-core = { path = "../codechisel-core" }
+codechisel-mcp = { path = "../codechisel-mcp" }
+serde_json.workspace = true

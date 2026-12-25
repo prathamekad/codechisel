@@ -1,0 +1,13 @@
+[package]
+name = "codechisel-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Lightweight stdio Model Context Protocol (MCP) server for CodeChisel."
+
+[dependencies]
+codechisel-core = { path = "../codechisel-core" }
+serde.workspace = true
+serde_json.workspace = true

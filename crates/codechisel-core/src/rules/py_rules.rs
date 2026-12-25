@@ -1,0 +1,644 @@
+use crate::lang::node_text;
+use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
+use crate::rules::{is_parroting_docstring, normalize_symbol_name, standalone_line_span};
+use std::collections::HashMap;
+use tree_sitter::Node;
+
+const MAX_NESTING_DEPTH: usize = 4;
+
+pub fn check_py(
+    file: &str,
+    source: &str,
+    root: Node<'_>,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+    findings: &mut Vec<Finding>,
+) {
+    let ident_counts = count_identifiers(root, source);
+    let util_map: HashMap<&str, &UtilitySymbol> = existing_utils
+        .iter()
+        .filter(|u| u.file != file && u.language.is_js_like() == language.is_js_like())
+        .map(|u| (u.normalized_name.as_str(), u))
+        .collect();
+
+    // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "try_statement" => check_noop_try_except(file, source, node, findings),
+            "if_statement" => {
+                check_redundant_bool_if(file, source, node, findings);
+                check_empty_else_pass(file, source, node, findings);
+            }
+            "block" => check_single_use_return_temp(file, source, node, findings),
+            "function_definition" => {
+                check_deep_nesting(file, source, node, findings);
+                check_parroting_py_docstring(file, source, node, findings);
+                if !is_inside_class(node) {
+                    check_single_use_wrapper(file, source, node, &ident_counts, findings);
+                    check_reinvented_util(file, source, node, &util_map, findings);
+                }
+            }
+            _ => {}
+        }
+
+        let child_count = node.child_count();
+        for idx in (0..child_count).rev() {
+            if let Some(child) = node.child(idx) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: Report no-op `try: ... except ...: raise`.
+/// Kept in Tier 2 because unwrapping can corrupt multi-line triple-quoted string
+/// indentation, drop traceback frames on `raise e`, or drop comments on `try:`.
+fn check_noop_try_except(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut cursor = node.walk();
+    let children: Vec<Node<'_>> = node.named_children(&mut cursor).collect();
+
+    let mut except_clauses = Vec::new();
+    for ch in children {
+        match ch.kind() {
+            "except_clause" => except_clauses.push(ch),
+            "else_clause" | "finally_clause" | "except_group_clause" => return,
+            _ => {}
+        }
+    }
+    if except_clauses.len() != 1 {
+        return;
+    }
+    let except = except_clauses[0];
+    // Never flag Python 3.11+ `except*` (ExceptionGroup has different semantics).
+    if node_text(except, source)
+        .trim_start()
+        .starts_with("except*")
+    {
+        return;
+    }
+    if has_any_comment(except) {
+        return;
+    }
+
+    let mut ec = except.walk();
+    let Some(except_body) = except.named_children(&mut ec).find(|n| n.kind() == "block") else {
+        return;
+    };
+
+    let except_stmts = named_statements(except_body);
+    if except_stmts.len() != 1 || except_stmts[0].kind() != "raise_statement" {
+        return;
+    }
+
+    let raise_stmt = except_stmts[0];
+    let is_bare_raise = raise_stmt.named_child_count() == 0;
+    let is_matching_reraise = if raise_stmt.named_child_count() == 1 {
+        let raised = node_text(raise_stmt.named_child(0).unwrap(), source).trim();
+        extract_except_alias(except, source).as_deref() == Some(raised)
+    } else {
+        false
+    };
+
+    if !is_bare_raise && !is_matching_reraise {
+        return;
+    }
+
+    findings.push(Finding {
+        rule_id: "control/noop-try-catch".to_string(),
+        tier: Tier::Diagnostic,
+        severity: Severity::Medium,
+        file: file.to_string(),
+        span: Span::from_node(node),
+        message: "No-op try/except only re-raises the exception unchanged.".to_string(),
+        rationale: "Catching an exception solely to re-raise adds nesting; unwrap carefully while preserving multiline strings and traceback expectations.".to_string(),
+        edit: None,
+    });
+}
+
+fn extract_except_alias(except_clause: Node<'_>, source: &str) -> Option<String> {
+    let mut c = except_clause.walk();
+    for ch in except_clause.named_children(&mut c) {
+        if ch.kind() == "as_pattern" {
+            let mut ac = ch.walk();
+            for sub in ch.named_children(&mut ac) {
+                if sub.kind() == "as_pattern_target" {
+                    return Some(node_text(sub, source).trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Tier 1 Safe (when strictly `bool` and single-line) / Tier 2 Diagnostic (for rich comparisons):
+/// In Python, `<, <=, >, >=, ==, !=` can return non-bool types (e.g. NumPy `np.bool_`,
+/// pandas Series, SQLAlchemy expressions). Only `True`/`False`, `not`, `is`/`is not`,
+/// and `in`/`not in` (and `and`/`or` over them) on a single line are provably `bool`.
+fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    // Never delete comments anywhere inside the if/else statement.
+    if has_any_comment(node) {
+        return;
+    }
+
+    let mut c = node.walk();
+    let mut else_clause = None;
+    for ch in node.named_children(&mut c) {
+        if ch.kind() == "elif_clause" {
+            return;
+        }
+        if ch.kind() == "else_clause" {
+            else_clause = Some(ch);
+        }
+    }
+    let Some(else_node) = else_clause else {
+        return;
+    };
+    let Some(cond) = node.child_by_field_name("condition") else {
+        return;
+    };
+    let Some(cons) = node.child_by_field_name("consequence") else {
+        return;
+    };
+    let Some(alt_body) = else_node.child_by_field_name("body") else {
+        return;
+    };
+
+    let Some(then_bool) = single_return_bool_literal(cons) else {
+        return;
+    };
+    let Some(else_bool) = single_return_bool_literal(alt_body) else {
+        return;
+    };
+    if then_bool == else_bool {
+        return;
+    }
+
+    let inner_cond = unwrap_parens(cond);
+    let cond_text = node_text(inner_cond, source).trim();
+    let is_single_line = !cond_text.contains('\n') && !cond_text.contains('\r');
+
+    if is_single_line && is_provably_py_bool(inner_cond, source) {
+        let replacement = if then_bool {
+            format!("return {cond_text}")
+        } else {
+            format!("return not ({cond_text})")
+        };
+
+        findings.push(Finding {
+            rule_id: "expr/redundant-bool".to_string(),
+            tier: Tier::Safe,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(node),
+            message: format!("Simplify redundant boolean if/else to `{replacement}`."),
+            rationale:
+                "The condition is guaranteed by Python semantics to evaluate to a strict `bool`."
+                    .to_string(),
+            edit: Some(TextEdit {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+                replacement,
+                rule_id: "expr/redundant-bool".to_string(),
+            }),
+        });
+    } else if is_comparison_expr(inner_cond) {
+        findings.push(Finding {
+            rule_id: "expr/redundant-bool".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(node),
+            message: "Redundant boolean if/else; simplify to `return bool(...)` or direct return if operands always produce `bool`.".to_string(),
+            rationale: "Python rich comparisons (`<`, `>`, `==`, etc.) can return custom non-bool objects (such as NumPy scalars), so this is reported as a diagnostic instead of auto-rewritten.".to_string(),
+            edit: None,
+        });
+    }
+}
+
+/// Tier 1 Safe: Remove `else:\n    pass` when the else clause contains only `pass`
+/// and no comments precede or sit inside the `else:` block.
+fn check_empty_else_pass(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut c = node.walk();
+    let Some(else_node) = node
+        .named_children(&mut c)
+        .find(|n| n.kind() == "else_clause")
+    else {
+        return;
+    };
+    if has_any_comment(else_node) {
+        return;
+    }
+    let Some(body) = else_node.child_by_field_name("body") else {
+        return;
+    };
+    let stmts = named_statements(body);
+    if stmts.len() != 1 || stmts[0].kind() != "pass_statement" {
+        return;
+    }
+
+    // Ensure the `else:` header line itself has no trailing comment (e.g. `else: # pragma: no cover`).
+    if let Some(else_text) = source.get(else_node.start_byte()..else_node.end_byte())
+        && else_text.contains('#')
+    {
+        return;
+    }
+
+    let Some((ls, le)) = standalone_line_span(source, else_node.start_byte(), else_node.end_byte())
+    else {
+        return;
+    };
+
+    findings.push(Finding {
+        rule_id: "syntax/empty-block".to_string(),
+        tier: Tier::Safe,
+        severity: Severity::Low,
+        file: file.to_string(),
+        span: Span::from_node(else_node),
+        message: "Remove no-op `else: pass` branch.".to_string(),
+        rationale: "An else branch containing only `pass` has no runtime effect.".to_string(),
+        edit: Some(TextEdit {
+            start_byte: ls,
+            end_byte: le,
+            replacement: String::new(),
+            rule_id: "syntax/empty-block".to_string(),
+        }),
+    });
+}
+
+/// Tier 2 Diagnostic: Flag consecutive `x = expr` immediately followed by `return x`.
+fn check_single_use_return_temp(
+    file: &str,
+    source: &str,
+    block: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let stmts = named_statements(block);
+    if stmts.len() < 2 {
+        return;
+    }
+    for pair in stmts.windows(2) {
+        let first = pair[0];
+        let second = pair[1];
+        if first.kind() != "expression_statement" || second.kind() != "return_statement" {
+            continue;
+        }
+        let Some(assign) = first.named_child(0) else {
+            continue;
+        };
+        if assign.kind() != "assignment" {
+            continue;
+        }
+        if assign.child_by_field_name("type").is_some() {
+            continue;
+        }
+        let Some(left) = assign.child_by_field_name("left") else {
+            continue;
+        };
+        if left.kind() != "identifier" {
+            continue;
+        }
+        let Some(ret_expr) = second.named_child(0) else {
+            continue;
+        };
+        if ret_expr.kind() != "identifier" {
+            continue;
+        }
+
+        let var_name = node_text(left, source);
+        let ret_name = node_text(ret_expr, source);
+        if var_name == ret_name {
+            findings.push(Finding {
+                rule_id: "expr/single-use-return-temp".to_string(),
+                tier: Tier::Diagnostic,
+                severity: Severity::Low,
+                file: file.to_string(),
+                span: Span::from_node(first),
+                message: format!(
+                    "Variable `{var_name}` is assigned and immediately returned on the next line."
+                ),
+                rationale: "Returning the expression directly avoids unnecessary temporary variables unless the name clarifies intent.".to_string(),
+                edit: None,
+            });
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: Flag deep control-flow nesting (>= 4) using an iterative stack.
+fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mut Vec<Finding>) {
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let max_depth = measure_py_nesting_iter(body);
+    if max_depth >= MAX_NESTING_DEPTH {
+        let name = fn_node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, source))
+            .unwrap_or("<anonymous>");
+        findings.push(Finding {
+            rule_id: "complexity/deep-nesting".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Medium,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Function `{name}` reaches control-flow nesting depth {max_depth} (threshold: {MAX_NESTING_DEPTH})."
+            ),
+            rationale: "Deeply nested Python blocks are easier to read when flattened with guard clauses.".to_string(),
+            edit: None,
+        });
+    }
+}
+
+fn measure_py_nesting_iter(root: Node<'_>) -> usize {
+    let mut max_d = 0usize;
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(root, 0)];
+
+    while let Some((node, depth)) = stack.pop() {
+        let next_depth = match node.kind() {
+            "if_statement" | "for_statement" | "while_statement" | "try_statement"
+            | "with_statement" | "match_statement" => depth + 1,
+            "function_definition" | "class_definition" => continue,
+            _ => depth,
+        };
+        if next_depth > max_d {
+            max_d = next_depth;
+        }
+        let child_count = node.child_count();
+        for idx in (0..child_count).rev() {
+            if let Some(child) = node.child(idx) {
+                stack.push((child, next_depth));
+            }
+        }
+    }
+    max_d
+}
+
+/// Tier 2 Diagnostic: Flag docstrings that merely echo function and parameter names.
+fn check_parroting_py_docstring(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let fn_name = node_text(name_node, source);
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let stmts = named_statements(body);
+    let Some(first) = stmts.first() else { return };
+    if first.kind() != "expression_statement" {
+        return;
+    }
+    let Some(str_node) = first.named_child(0) else {
+        return;
+    };
+    if str_node.kind() != "string" {
+        return;
+    }
+
+    let doc_text = node_text(str_node, source);
+    let params = extract_py_param_names(fn_node, source);
+    if is_parroting_docstring(doc_text, fn_name, &params) {
+        findings.push(Finding {
+            rule_id: "docs/parroting-docstring".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(str_node),
+            message: format!(
+                "Docstring for `{fn_name}` merely repeats its name and parameter names."
+            ),
+            rationale: "Placeholder docstrings that restate the signature add noise without documenting behavior or contracts.".to_string(),
+            edit: None,
+        });
+    }
+}
+
+/// Tier 2 Diagnostic: Private single-call module helper used at most once (skips class methods).
+fn check_single_use_wrapper(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    ident_counts: &HashMap<String, usize>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, source);
+    if !name.starts_with('_') || name.starts_with("__") {
+        return;
+    }
+    let Some(body) = fn_node.child_by_field_name("body") else {
+        return;
+    };
+    let stmts = named_statements(body);
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return;
+    }
+    let Some(ret_expr) = stmts[0].named_child(0) else {
+        return;
+    };
+    if ret_expr.kind() != "call" {
+        return;
+    }
+
+    let uses = ident_counts.get(name).copied().unwrap_or(0);
+    if uses <= 2 {
+        findings.push(Finding {
+            rule_id: "abstraction/single-use-wrapper".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Low,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Private helper `{name}` only forwards to a single call and is used at most once."
+            ),
+            rationale: "Single-use pass-through wrappers add indirection without isolating logic."
+                .to_string(),
+            edit: None,
+        });
+    }
+}
+
+/// Tier 2 Diagnostic: Top-level function duplicates an existing Python utility in the repo.
+fn check_reinvented_util(
+    file: &str,
+    source: &str,
+    fn_node: Node<'_>,
+    util_map: &HashMap<&str, &UtilitySymbol>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(name_node) = fn_node.child_by_field_name("name") else {
+        return;
+    };
+    let name = node_text(name_node, source);
+    let norm = normalize_symbol_name(name);
+    if norm.len() < 4 {
+        return;
+    }
+    if let Some(existing) = util_map.get(norm.as_str()) {
+        findings.push(Finding {
+            rule_id: "duplication/reinvented-util".to_string(),
+            tier: Tier::Diagnostic,
+            severity: Severity::Medium,
+            file: file.to_string(),
+            span: Span::from_node(fn_node),
+            message: format!(
+                "Function `{name}` may duplicate existing utility `{}` in `{}:{}`.",
+                existing.name, existing.file, existing.line
+            ),
+            rationale:
+                "Reusing the repository's existing utility avoids duplicate implementations."
+                    .to_string(),
+            edit: None,
+        });
+    }
+}
+
+fn is_inside_class(mut node: Node<'_>) -> bool {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == "class_definition" {
+            return true;
+        }
+        if parent.kind() == "function_definition" {
+            return false;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn extract_py_param_names(fn_node: Node<'_>, source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(params) = fn_node.child_by_field_name("parameters") else {
+        return names;
+    };
+    let mut c = params.walk();
+    for ch in params.named_children(&mut c) {
+        match ch.kind() {
+            "identifier" => names.push(node_text(ch, source).to_string()),
+            "typed_parameter" | "default_parameter" | "typed_default_parameter" => {
+                if let Some(id) = ch.named_child(0)
+                    && id.kind() == "identifier"
+                {
+                    names.push(node_text(id, source).to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+fn count_identifiers(root: Node<'_>, source: &str) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "identifier" {
+            *counts.entry(node_text(n, source).to_string()).or_insert(0) += 1;
+        } else {
+            let mut c = n.walk();
+            for ch in n.children(&mut c) {
+                stack.push(ch);
+            }
+        }
+    }
+    counts
+}
+
+fn named_statements<'a>(block: Node<'a>) -> Vec<Node<'a>> {
+    let mut c = block.walk();
+    block
+        .named_children(&mut c)
+        .filter(|n| n.kind() != "comment")
+        .collect()
+}
+
+fn has_any_comment(node: Node<'_>) -> bool {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "comment" {
+            return true;
+        }
+        let mut c = n.walk();
+        for ch in n.children(&mut c) {
+            stack.push(ch);
+        }
+    }
+    false
+}
+
+fn single_return_bool_literal(block: Node<'_>) -> Option<bool> {
+    let stmts = named_statements(block);
+    if stmts.len() != 1 || stmts[0].kind() != "return_statement" {
+        return None;
+    }
+    let expr = stmts[0].named_child(0)?;
+    match expr.kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        if let Some(inner) = node.named_child(0) {
+            node = inner;
+        } else {
+            break;
+        }
+    }
+    node
+}
+
+/// Only expressions guaranteed by Python's data model to always produce `bool`:
+/// literals, `not`, `is`/`is not`, `in`/`not in` (non-chained), and `and`/`or` over them.
+/// Iterative so deeply chained `or`/`and` conditions never overflow the call stack.
+fn is_provably_py_bool(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        match node.kind() {
+            "true" | "false" | "not_operator" => {}
+            "comparison_operator" => {
+                // Collect unnamed operator tokens; reject chained comparisons (e.g. `a is b == c`).
+                let mut ops = Vec::new();
+                let mut c = node.walk();
+                for ch in node.children(&mut c) {
+                    if !ch.is_named() {
+                        ops.push(node_text(ch, source).trim());
+                    }
+                }
+                if !matches!(
+                    ops.as_slice(),
+                    ["is"] | ["is not"] | ["is", "not"] | ["in"] | ["not in"] | ["not", "in"]
+                ) {
+                    return false;
+                }
+            }
+            "boolean_operator" => {
+                let (Some(l), Some(r)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return false;
+                };
+                stack.push(r);
+                stack.push(l);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_comparison_expr(node: Node<'_>) -> bool {
+    let node = unwrap_parens(node);
+    matches!(node.kind(), "comparison_operator" | "boolean_operator")
+}

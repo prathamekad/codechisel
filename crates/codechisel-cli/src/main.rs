@@ -1,0 +1,322 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use codechisel_core::model::{
+    CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
+};
+use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
+use codechisel_core::{clean_repo_with_timeout, get_repo_conventions, scan_repo};
+use codechisel_mcp::McpConfig;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(
+    name = "codechisel",
+    version,
+    about = "Fast, deterministic CLI and MCP server that removes AI-generated code bloat without changing logic."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Read-only AST scan for AI-generated bloat (git-diff scoped by default).
+    Scan {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+        /// Exit with code 2 if any findings exist or any target file was skipped (parse/read errors).
+        #[arg(long)]
+        fail_on_findings: bool,
+    },
+    /// Apply provably behavior-preserving Tier 1 AST cleanups (dry-run by default).
+    Clean {
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Write cleaned files to disk (without this flag, prints unified diff preview only).
+        #[arg(long)]
+        apply: bool,
+        /// Optional test/typecheck command to run after --apply; auto-rolls back on failure.
+        #[arg(long)]
+        verify: Option<String>,
+        /// Timeout in seconds for --verify commands.
+        #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
+        verify_timeout: u64,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Profile repository coding conventions and existing shared utilities.
+    Conventions {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Start the local stdio Model Context Protocol (MCP) server.
+    Mcp {
+        /// Pin the server to this repository root (defaults to current directory when omitted;
+        /// when explicitly specified, tool calls cannot target directories outside this root).
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Allow MCP tool calls to execute shell verification commands (`verify_command` / `command`).
+        #[arg(long)]
+        allow_exec: bool,
+        /// Timeout in seconds for shell verification commands when --allow-exec is enabled.
+        #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
+        verify_timeout: u64,
+    },
+}
+
+#[derive(Args)]
+struct ScopeArgs {
+    /// Repository root directory.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Scan the entire repository (respecting .gitignore) instead of only the git diff.
+    #[arg(long)]
+    all: bool,
+    /// Git base ref for diff scoping (e.g. `main`, `HEAD~1`). Defaults to uncommitted changes.
+    #[arg(long)]
+    base: Option<String>,
+    /// Explicit files or directories inside --root to scan instead of git diff.
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
+fn resolve_scope(args: &ScopeArgs) -> ScanScope {
+    if args.all {
+        ScanScope::All
+    } else if !args.paths.is_empty() {
+        ScanScope::Paths(args.paths.clone())
+    } else {
+        ScanScope::GitDiff {
+            base: args.base.clone(),
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Scan {
+            scope,
+            format,
+            fail_on_findings,
+        } => {
+            let scan_scope = resolve_scope(&scope);
+            match scan_repo(&scope.root, &scan_scope) {
+                Ok(report) => {
+                    match format {
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        }
+                        OutputFormat::Text => print_scan_report(&report),
+                    }
+                    if fail_on_findings && (report.total_findings > 0 || report.files_skipped > 0) {
+                        ExitCode::from(2)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Clean {
+            scope,
+            apply,
+            verify,
+            verify_timeout,
+            format,
+        } => {
+            if !apply && verify.is_some() {
+                eprintln!(
+                    "note: --verify only runs with --apply; dry-run preview does not execute shell commands"
+                );
+            }
+            let scan_scope = resolve_scope(&scope);
+            match clean_repo_with_timeout(
+                &scope.root,
+                &scan_scope,
+                apply,
+                verify.as_deref(),
+                Duration::from_secs(verify_timeout),
+            ) {
+                Ok(report) => {
+                    match format {
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                        }
+                        OutputFormat::Text => print_clean_report(&report),
+                    }
+                    let verify_failed = report.verify.as_ref().is_some_and(|v| !v.passed);
+                    if report.rolled_back || !report.rollback_errors.is_empty() || verify_failed {
+                        ExitCode::from(3)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Conventions { root, format } => match get_repo_conventions(&root) {
+            Ok(conv) => {
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&conv).unwrap());
+                    }
+                    OutputFormat::Text => print_conventions(&conv),
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Mcp {
+            root,
+            allow_exec,
+            verify_timeout,
+        } => {
+            let pin_root = root.is_some();
+            let default_root = root
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let config = McpConfig {
+                default_root,
+                pin_root,
+                allow_exec,
+                verify_timeout: Duration::from_secs(verify_timeout),
+            };
+            if let Err(err) = codechisel_mcp::run_stdio_server(config) {
+                eprintln!("mcp server error: {err}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+    }
+}
+
+fn print_scan_report(report: &ScanReport) {
+    println!(
+        "codechisel v{} | scope: {} | scanned: {} | skipped: {}",
+        report.tool_version, report.scope, report.files_scanned, report.files_skipped
+    );
+
+    if report.total_findings == 0 && report.files_skipped == 0 {
+        println!("No findings.");
+        return;
+    }
+
+    for file in &report.files {
+        if file.status != FileStatus::Scanned {
+            println!(
+                "\n{} [SKIPPED: {:?}, parse_errors={}]",
+                file.path, file.status, file.parse_errors
+            );
+            continue;
+        }
+        if file.findings.is_empty() {
+            continue;
+        }
+        println!("\n{}", file.path);
+        for f in &file.findings {
+            let tier_tag = match f.tier {
+                Tier::Safe => "SAFE-FIX",
+                Tier::Diagnostic => "DIAGNOSTIC",
+            };
+            println!(
+                "  {}:{} [{}] ({}) {}",
+                f.span.start_line, f.span.start_col, tier_tag, f.rule_id, f.message
+            );
+        }
+    }
+
+    println!(
+        "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic).",
+        report.total_findings, report.safe_fixable, report.diagnostics
+    );
+    if report.safe_fixable > 0 {
+        println!(
+            "Run `codechisel clean` to preview safe AST edits, or `codechisel clean --apply` to write them."
+        );
+    }
+}
+
+fn print_clean_report(report: &CleanReport) {
+    let mode = if report.dry_run { "DRY-RUN" } else { "APPLIED" };
+    println!(
+        "codechisel clean [{}] | files: {} | edits: {} | rolled_back: {}",
+        mode, report.files_modified, report.total_edits, report.rolled_back
+    );
+
+    for f in &report.files {
+        if let Some(ref reason) = f.skipped_reason {
+            println!("\n{} [SKIPPED: {}]", f.path, reason);
+            continue;
+        }
+        if !f.diff.is_empty() {
+            println!("\n{}", f.diff.trim_end());
+        }
+    }
+
+    if let Some(ref vr) = report.verify {
+        println!(
+            "\nVerification: passed={} | syntax_ok={} | exports_preserved={}",
+            vr.passed, vr.syntax_ok, vr.exports_preserved
+        );
+        if let Some(ref cmd) = vr.command {
+            println!("  command `{cmd}` exited with {:?}", vr.command_exit_code);
+        }
+        if let Some(ref err) = vr.stderr_snippet {
+            println!("  stderr: {err}");
+        }
+        if report.rolled_back {
+            println!("All modified files were automatically rolled back to their original state.");
+        } else if !report.rollback_errors.is_empty() {
+            println!("WARNING: Rollback was INCOMPLETE; some files could not be restored:");
+            for err in &report.rollback_errors {
+                println!("  - {err}");
+            }
+        }
+    } else if report.dry_run && report.total_edits > 0 {
+        println!("\nDry run complete. Re-run with `--apply` to write these edits.");
+    }
+}
+
+fn print_conventions(conv: &RepoConventions) {
+    println!(
+        "codechisel conventions | files sampled: {} | avg comment ratio: {:.2} | avg fn lines: {:.1}",
+        conv.files_sampled, conv.avg_comment_ratio, conv.avg_function_lines
+    );
+    if let Some(semi) = conv.js_semicolon_rate {
+        println!("  JS/TS semicolon rate: {:.0}%", semi * 100.0);
+    }
+    if let Some(ref q) = conv.js_quote_style {
+        println!("  JS/TS dominant quotes: {q}");
+    }
+    if !conv.existing_utils.is_empty() {
+        println!(
+            "  Existing shared utilities ({}):",
+            conv.existing_utils.len()
+        );
+        for u in conv.existing_utils.iter().take(25) {
+            println!("    - {} ({}:{})", u.name, u.file, u.line);
+        }
+    }
+}
