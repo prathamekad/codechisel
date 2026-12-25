@@ -1,0 +1,71 @@
+/* Fonts are system stacks only: this page must work offline. */
+:root {
+  color-scheme: dark;
+  --bg: #151719;
+  --line: #2d3134;
+  --ink: #e9e6df;
+  --dim: #a0a29f;
+  --bar: #d7a24a;
+  --ok: #86c28b;
+  --warn: #e5b567;
+  --bad: #ee8a7d;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 68rem;
+  padding: 2.5rem 1.5rem 4rem;
+  background: var(--bg);
+  color: var(--ink);
+  font: 0.9375rem/1.5 "Segoe UI Variable Text", "Segoe UI", -apple-system, "Noto Sans", sans-serif;
+}
+h1 { margin: 0; font-size: 1.5rem; font-weight: 600; }
+h2 { margin: 0 0 0.75rem; font-size: 1.0625rem; font-weight: 600; }
+header p { margin: 0.25rem 0 0; color: var(--dim); overflow-wrap: anywhere; }
+section { margin-top: 2.75rem; }
+section > p { margin: -0.5rem 0 0.75rem; }
+code, .path, .time { font-family: var(--mono); font-size: 0.8125rem; }
+.dim, .path { color: var(--dim); }
+
+.kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 1px;
+  margin: 2rem 0 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.kpis > div { padding: 1rem 1.125rem; box-shadow: 0 0 0 1px var(--line); }
+.kpis dt { color: var(--dim); }
+.kpis dd { margin: 0; }
+.kpis strong { font-size: 1.75rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.kpis .dim { font-size: 0.8125rem; }
+
+.scroll { overflow-x: auto; }
+.scroll td:first-child { min-width: 11rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 0.5rem 1rem 0.5rem 0; text-align: left; vertical-align: baseline; }
+th { color: var(--dim); font-size: 0.8125rem; font-weight: 400; white-space: nowrap; }
+tr { border-bottom: 1px solid var(--line); }
+td { overflow-wrap: anywhere; }
+.n { padding-right: 0; padding-left: 1rem; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.n + :not(.n) { padding-left: 1.5rem; }
+.path { display: block; }
+.time { white-space: nowrap; }
+.rules .bar { width: 50%; vertical-align: middle; }
+.rules i { display: block; min-width: 2px; height: 0.625rem; border-radius: 2px; background: var(--bar); }
+
+.badge { white-space: nowrap; color: var(--dim); }
+.ok { color: var(--ok); }
+.warn { color: var(--warn); }
+.bad { color: var(--bad); }
+.empty { padding: 2rem; border: 1px solid var(--line); border-radius: 6px; }
+.empty p { margin: 0; color: var(--dim); }
+.empty code { color: var(--ink); }
+
+@media (max-width: 40rem) {
+  body { padding: 1.5rem 1rem 3rem; }
+  .rules .bar { width: 25%; }
+}

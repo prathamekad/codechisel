@@ -1,5 +1,6 @@
 pub mod diff;
 pub mod error;
+pub mod history;
 pub mod lang;
 pub mod model;
 pub mod profiler;
@@ -21,6 +22,7 @@ use crate::verify::{
     CommandOutcome, DEFAULT_VERIFY_TIMEOUT_SECS, build_verify_result, diff_exports,
     run_verify_command,
 };
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -134,42 +136,35 @@ pub fn clean_repo_with_timeout(
 
     let mut file_results = Vec::new();
     let mut pending_writes: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut total_edits = 0usize;
 
     for target in targets {
         let Ok(original_bytes) = fs::read(&target.abs_path) else {
-            file_results.push(CleanFileResult {
-                path: target.rel_path,
-                edits_applied: 0,
-                diff: String::new(),
-                exports_preserved: true,
-                skipped_reason: Some("unreadable file".to_string()),
-            });
+            file_results.push(CleanFileResult::skipped(
+                target.rel_path,
+                true,
+                "unreadable file".to_string(),
+            ));
             continue;
         };
         let Ok(original) = String::from_utf8(original_bytes.clone()) else {
-            file_results.push(CleanFileResult {
-                path: target.rel_path,
-                edits_applied: 0,
-                diff: String::new(),
-                exports_preserved: true,
-                skipped_reason: Some("non-UTF-8 file".to_string()),
-            });
+            file_results.push(CleanFileResult::skipped(
+                target.rel_path,
+                true,
+                "non-UTF-8 file".to_string(),
+            ));
             continue;
         };
 
         let baseline_parsed = parse_source(&original, target.language)?;
         if baseline_parsed.parse_errors > 0 {
-            file_results.push(CleanFileResult {
-                path: target.rel_path,
-                edits_applied: 0,
-                diff: String::new(),
-                exports_preserved: true,
-                skipped_reason: Some(format!(
+            file_results.push(CleanFileResult::skipped(
+                target.rel_path,
+                true,
+                format!(
                     "fail-closed: {} syntax parse error(s) in source",
                     baseline_parsed.parse_errors
-                )),
-            });
+                ),
+            ));
             continue;
         }
         let baseline_exports =
@@ -177,7 +172,7 @@ pub fn clean_repo_with_timeout(
 
         let mut current = original.clone();
         let mut current_changed_lines = target.changed_lines.clone();
-        let mut file_edits = 0usize;
+        let mut rule_counts = BTreeMap::<String, usize>::new();
 
         for _pass in 0..MAX_CLEAN_PASSES {
             let parsed = parse_source(&current, target.language)?;
@@ -207,7 +202,7 @@ pub fn clean_repo_with_timeout(
             }
 
             let (next, applied) = apply_non_overlapping_edits(&current, &safe_edits);
-            if applied == 0 || next == current {
+            if applied.is_empty() || next == current {
                 break;
             }
 
@@ -215,7 +210,9 @@ pub fn clean_repo_with_timeout(
                 current_changed_lines = Some(remap_changed_lines(&current, &next, lines));
             }
             current = next;
-            file_edits += applied;
+            for edit in applied {
+                *rule_counts.entry(edit.rule_id.clone()).or_default() += 1;
+            }
         }
 
         if current == original {
@@ -226,43 +223,42 @@ pub fn clean_repo_with_timeout(
         // Skipped files never contaminate or roll back other cleanly verified files.
         let after_parsed = parse_source(&current, target.language)?;
         if after_parsed.parse_errors > 0 {
-            file_results.push(CleanFileResult {
-                path: target.rel_path,
-                edits_applied: 0,
-                diff: String::new(),
-                exports_preserved: false,
-                skipped_reason: Some(
-                    "aborted rewrite: resulting AST had parse errors (original kept untouched)"
-                        .to_string(),
-                ),
-            });
+            file_results.push(CleanFileResult::skipped(
+                target.rel_path,
+                false,
+                "aborted rewrite: resulting AST had parse errors (original kept untouched)"
+                    .to_string(),
+            ));
             continue;
         }
 
         let after_exports = extract_public_exports(&current, &after_parsed.tree, target.language);
         let export_diffs = diff_exports(&target.rel_path, &baseline_exports, &after_exports);
         if !export_diffs.is_empty() {
-            file_results.push(CleanFileResult {
-                path: target.rel_path,
-                edits_applied: 0,
-                diff: String::new(),
-                exports_preserved: false,
-                skipped_reason: Some(format!(
+            file_results.push(CleanFileResult::skipped(
+                target.rel_path,
+                false,
+                format!(
                     "aborted rewrite: public export signature changed ({})",
                     export_diffs.join("; ")
-                )),
-            });
+                ),
+            ));
             continue;
         }
 
-        let diff_str = unified_diff(&target.rel_path, &original, &current);
-        total_edits += file_edits;
+        let (diff, lines_removed, lines_added) =
+            unified_diff(&target.rel_path, &original, &current);
         file_results.push(CleanFileResult {
             path: target.rel_path.clone(),
-            edits_applied: file_edits,
-            diff: diff_str,
+            edits_applied: rule_counts.values().sum(),
+            diff,
             exports_preserved: true,
             skipped_reason: None,
+            rule_counts,
+            lines_removed,
+            lines_added,
+            net_lines_saved: lines_removed as i64 - lines_added as i64,
+            bytes_saved: original_bytes.len() as i64 - current.len() as i64,
         });
         pending_writes.push((
             target.abs_path,
@@ -322,20 +318,37 @@ pub fn clean_repo_with_timeout(
             rollback_errors = restore_snapshots(&written_snapshots);
             rolled_back = rollback_errors.is_empty();
             files_modified = rollback_errors.len();
-            if rolled_back {
-                total_edits = 0;
+            // Claim impact only for files that still hold our output: a restored file has
+            // none, and one edited externally during verification cannot be measured.
+            for file in &mut file_results {
+                let still_ours = written_snapshots.iter().any(|(abs, rel, _, written)| {
+                    *rel == file.path && fs::read(abs).is_ok_and(|now| now == *written)
+                });
+                if !still_ours {
+                    file.clear_impact();
+                }
             }
         }
         verify_result = Some(vr);
     }
 
+    let mut rule_counts = BTreeMap::<String, usize>::new();
+    for (rule, count) in file_results.iter().flat_map(|f| &f.rule_counts) {
+        *rule_counts.entry(rule.clone()).or_default() += count;
+    }
+
     Ok(CleanReport {
         dry_run: !apply,
         files_modified,
-        total_edits,
+        total_edits: rule_counts.values().sum(),
         rolled_back,
         rollback_errors,
         verify: verify_result,
+        rule_counts,
+        lines_removed: file_results.iter().map(|f| f.lines_removed).sum(),
+        lines_added: file_results.iter().map(|f| f.lines_added).sum(),
+        net_lines_saved: file_results.iter().map(|f| f.net_lines_saved).sum(),
+        bytes_saved: file_results.iter().map(|f| f.bytes_saved).sum(),
         files: file_results,
     })
 }

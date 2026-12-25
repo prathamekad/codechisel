@@ -31,7 +31,14 @@ codechisel scan --base main --fail-on-findings   # exit 2 on findings or parse-e
 codechisel clean
 codechisel clean --apply --verify "npm test" --verify-timeout 60
 codechisel clean --base main --apply
+
+# Measured impact of past applied cleanups (local history, read-only)
+codechisel stats
+codechisel stats --days 7 --repo . --format json
+codechisel stats --html                          # writes an offline dashboard and prints its path
 ```
+
+`codechisel stats` reads `history.jsonl` in the per-user cache directory. Applied `clean --apply` and `clean_safe` runs that change files or roll back are recorded there; dry runs are not. Report its numbers as they are, and do not turn them into a quality score. Run `codechisel stats --reset`, which deletes all history, only when the user asks for it.
 
 ## Fail-Open Baseline and Stop Hooks
 

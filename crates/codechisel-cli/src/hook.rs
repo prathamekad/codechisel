@@ -1,11 +1,11 @@
 use crate::HookEvent;
 use clap::ValueEnum;
 use codechisel_core::diff::git_worktree_root;
+use codechisel_core::history::cache_dir;
 use codechisel_core::model::{FileStatus, Finding, ScanReport, ScanScope, Tier};
 use codechisel_core::scan_repo;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
-use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -138,26 +138,10 @@ fn workspace_path(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
-fn cache_dir() -> PathBuf {
-    let dir = |key| {
-        env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    #[cfg(windows)]
-    let cache = dir("LOCALAPPDATA");
-    #[cfg(not(windows))]
-    let cache = dir("XDG_CACHE_HOME").or_else(|| dir("HOME").map(|p| p.join(".cache")));
-    cache
-        .unwrap_or_else(env::temp_dir)
-        .join("codechisel")
-        .join("hooks")
-}
-
 fn state_path(payload: &Value, id: &str, repo_root: &str) -> PathBuf {
     let dir = non_empty_str(payload, "artifactDirectoryPath")
         .map(|p| Path::new(p).join("scratch"))
-        .unwrap_or_else(cache_dir);
+        .unwrap_or_else(|| cache_dir().join("hooks"));
     // FNV-1a keeps arbitrary host IDs and repo paths out of filenames.
     let hash = id
         .bytes()

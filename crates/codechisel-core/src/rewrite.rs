@@ -1,12 +1,15 @@
 use crate::model::TextEdit;
-use similar::{DiffOp, TextDiff};
+use similar::{DiffOp, DiffTag, TextDiff};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 /// Applies non-overlapping byte-exact edits from bottom to top so earlier byte
 /// offsets never shift. Never mutates untouched bytes, strings, or line endings
-/// outside the explicit edit ranges.
-pub fn apply_non_overlapping_edits(source: &str, edits: &[TextEdit]) -> (String, usize) {
+/// outside the explicit edit ranges. Returns the edits that were actually applied.
+pub fn apply_non_overlapping_edits<'a>(
+    source: &str,
+    edits: &'a [TextEdit],
+) -> (String, Vec<&'a TextEdit>) {
     let mut valid: Vec<&TextEdit> = edits
         .iter()
         .filter(|e| {
@@ -16,10 +19,6 @@ pub fn apply_non_overlapping_edits(source: &str, edits: &[TextEdit]) -> (String,
                 && source.is_char_boundary(e.end_byte)
         })
         .collect();
-
-    if valid.is_empty() {
-        return (source.to_string(), 0);
-    }
 
     // Sort by start ascending, then wider outer edit first.
     valid.sort_by_key(|e| (e.start_byte, Reverse(e.end_byte)));
@@ -33,17 +32,13 @@ pub fn apply_non_overlapping_edits(source: &str, edits: &[TextEdit]) -> (String,
         }
     }
 
-    if chosen.is_empty() {
-        return (source.to_string(), 0);
-    }
-
     let mut out = source.to_string();
     // Apply from end to start so byte ranges remain exact.
     for edit in chosen.iter().rev() {
         out.replace_range(edit.start_byte..edit.end_byte, &edit.replacement);
     }
 
-    (out, chosen.len())
+    (out, chosen)
 }
 
 /// Remaps 1-indexed changed line numbers from `before` onto `after` so multi-pass
@@ -85,14 +80,22 @@ pub fn remap_changed_lines(
     remapped
 }
 
-/// Generates a standard unified diff between `before` and `after`.
-pub fn unified_diff(path: &str, before: &str, after: &str) -> String {
+/// Generates a standard unified diff between `before` and `after`, plus the
+/// number of lines it removes and adds.
+pub fn unified_diff(path: &str, before: &str, after: &str) -> (String, usize, usize) {
     if before == after {
-        return String::new();
+        return (String::new(), 0, 0);
     }
-    TextDiff::from_lines(before, after)
+    let diff = TextDiff::from_lines(before, after);
+    let (mut removed, mut added) = (0, 0);
+    for op in diff.ops().iter().filter(|op| op.tag() != DiffTag::Equal) {
+        removed += op.old_range().len();
+        added += op.new_range().len();
+    }
+    let text = diff
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{path}"), &format!("b/{path}"))
-        .to_string()
+        .to_string();
+    (text, removed, added)
 }

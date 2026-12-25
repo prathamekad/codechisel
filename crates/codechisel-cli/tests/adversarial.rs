@@ -8,8 +8,14 @@ use std::time::Instant;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn bin_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_codechisel"))
+/// These tests apply real cleanups, which must not reach the developer's own history.
+fn codechisel() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_codechisel"));
+    cmd.env(
+        "CODECHISEL_HISTORY_PATH",
+        concat!(env!("CARGO_TARGET_TMPDIR"), "/adversarial-history.jsonl"),
+    );
+    cmd
 }
 
 fn workspace_root() -> PathBuf {
@@ -89,7 +95,7 @@ fn assert_behavior_preserved(label: &str, filename: &str, src: &[u8]) -> Vec<u8>
     fs::write(&path, src).unwrap();
 
     let before = run_runtime(&path);
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -292,7 +298,7 @@ fn protects_comments_licenses_tables_and_human_rationale_with_zero_false_edits()
         let p = dir.join(fname);
         fs::write(&p, src).unwrap();
 
-        let out = Command::new(bin_path())
+        let out = codechisel()
             .args([
                 "clean",
                 "--root",
@@ -334,7 +340,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
         leg.replace("positive", "really positive"),
     )
     .unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -361,7 +367,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
         run_git(&d, &["commit", "-qm", "init"]);
         fs::write(d.join("café.js"), format!("let q = 1;\n{slop}")).unwrap();
 
-        let out = Command::new(bin_path())
+        let out = codechisel()
             .args(["scan", "--root", d.to_str().unwrap(), "--fail-on-findings"])
             .output()
             .unwrap();
@@ -384,7 +390,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
     run_git(&d, &["commit", "-qm", "init"]);
     let edited_src = format!("let top = 10;\n{leg}\nlet mid = 2;\nlet bot = 30;\n");
     fs::write(d.join("a.js"), &edited_src).unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["clean", "--root", d.to_str().unwrap(), "--apply"])
         .output()
         .unwrap();
@@ -410,7 +416,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
         format!("let p1;\nlet p2;\nlet p3;\nlet p4;\nlet p5;\n{staged}"),
     )
     .unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["clean", "--root", d.to_str().unwrap(), "--apply"])
         .output()
         .unwrap();
@@ -433,7 +439,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
     fs::write(d.join("a.js"), format!("let q = 1;\n{slop}")).unwrap();
     run_git(&d, &["add", "."]);
     fs::write(d.join("new.js"), slop).unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "scan",
             "--root",
@@ -457,7 +463,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
     run_git(&d, &["add", "."]);
     run_git(&d, &["commit", "-qm", "init"]);
     fs::write(d.join("victim...HEAD"), "precious").unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "scan",
             "--root",
@@ -477,7 +483,7 @@ fn git_diff_subdir_configs_unicode_drift_and_injection_security() {
     let d = fresh_dir("trav");
     fs::create_dir_all(d.join("root")).unwrap();
     fs::write(d.join("outside.js"), "// ==========\nlet a = 1;\n").unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -507,7 +513,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
         "export default {\n  ok(n) {\n    if (n > 1) {\n      return true;\n    } else {\n      return false;\n    }\n  },\n};\n",
     )
     .unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["clean", "--root", d.to_str().unwrap(), "--all", "--apply"])
         .output()
         .unwrap();
@@ -528,7 +534,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     perms.set_readonly(true);
     fs::set_permissions(d.join("b.js"), perms).unwrap();
 
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["clean", "--root", d.to_str().unwrap(), "--all", "--apply"])
         .output()
         .unwrap();
@@ -553,7 +559,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     ] {
         let d = fresh_dir("quote");
         fs::write(d.join("a.js"), banner).unwrap();
-        let out = Command::new(bin_path())
+        let out = codechisel()
             .args([
                 "clean",
                 "--root",
@@ -585,7 +591,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     // 4. --fail-on-findings exits non-zero on skipped parse-error files
     let d = fresh_dir("pe");
     fs::write(d.join("bad.js"), "function ( {{{\n").unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "scan",
             "--root",
@@ -602,7 +608,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     let d = fresh_dir("timeout_forever");
     fs::write(d.join("a.js"), banner).unwrap();
     let t0 = Instant::now();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -635,7 +641,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     fs::write(d.join("a.js"), banner).unwrap();
     let bg_cmd = r#"node -e "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 10000)'], {stdio:'inherit'}); console.log('ok'); process.exit(0)""#;
     let t0 = Instant::now();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -667,7 +673,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     // 5c. Concurrent edit made during verify is NOT silently clobbered on rollback
     let d = fresh_dir("concurrent_edit");
     fs::write(d.join("a.js"), banner).unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args([
             "clean",
             "--root",
@@ -702,7 +708,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
     {
         let d = fresh_dir("rbfail");
         fs::write(d.join("a.js"), banner).unwrap();
-        let out = Command::new(bin_path())
+        let out = codechisel()
             .args([
                 "clean",
                 "--root",
@@ -747,7 +753,7 @@ fn transactional_apply_windows_quoting_export_default_and_fail_closed() {
             }
         }
     });
-    let mut child = Command::new(bin_path())
+    let mut child = codechisel()
         .args(["mcp", "--root", d.to_str().unwrap(), "--allow-exec"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -799,7 +805,7 @@ fn deep_ast_does_not_overflow_stack_and_mcp_paths_and_concurrent_ping_work() {
     fs::write(d.join("elifs.js"), elifs).unwrap();
     fs::write(d.join("or_chain.js"), js_or_chain).unwrap();
     fs::write(d.join("or_chain.py"), py_or_chain).unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["scan", "--root", d.to_str().unwrap(), "--all"])
         .output()
         .unwrap();
@@ -818,7 +824,7 @@ fn deep_ast_does_not_overflow_stack_and_mcp_paths_and_concurrent_ping_work() {
     fs::write(d.join("a.js"), banner).unwrap();
     fs::write(d.join("b.js"), banner).unwrap();
 
-    let mut child = Command::new(bin_path())
+    let mut child = codechisel()
         .args([
             "mcp",
             "--root",
@@ -927,7 +933,7 @@ fn readme_before_and_after_example_matches_actual_clean_output() {
 
     let d = fresh_dir("readme");
     fs::write(d.join("a.ts"), before).unwrap();
-    let out = Command::new(bin_path())
+    let out = codechisel()
         .args(["clean", "--root", d.to_str().unwrap(), "--apply", "a.ts"])
         .output()
         .unwrap();
@@ -973,7 +979,7 @@ fn git_scans_ignore_drivers_and_leave_the_index_untouched() {
     let index = dir.join(".git/index");
     let original = fs::read(&index).unwrap();
     for args in [vec!["scan"], vec!["scan", "--base", "HEAD"]] {
-        let out = Command::new(bin_path())
+        let out = codechisel()
             .current_dir(&dir)
             .args(args)
             .args(["--format", "json"])

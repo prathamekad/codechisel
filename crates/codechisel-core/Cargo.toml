@@ -10,6 +10,7 @@ description = "Deterministic AST analysis, safe rewriting, repo convention profi
 [dependencies]
 ignore.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true

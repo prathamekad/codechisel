@@ -1,6 +1,9 @@
+mod dashboard;
 mod hook;
+mod stats;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{
     CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
 };
@@ -8,6 +11,7 @@ use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{clean_repo_with_timeout, get_repo_conventions, scan_repo};
 use codechisel_mcp::McpConfig;
 use hook::{HookFormat, run_hook};
+use stats::{StatsArgs, run_stats};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -58,6 +62,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
+    /// Show what past cleanups changed, from local history only.
+    Stats(StatsArgs),
     /// Start the local stdio Model Context Protocol (MCP) server.
     Mcp {
         /// Pin the server to this repository root (defaults to current directory when omitted;
@@ -190,6 +196,8 @@ fn main() -> ExitCode {
                 Duration::from_secs(verify_timeout),
             ) {
                 Ok(report) => {
+                    // History is best effort: the cleanup has already succeeded.
+                    let _ = record_clean(&scope.root, RunSource::Cli, &report);
                     match format {
                         OutputFormat::Json => {
                             println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -219,6 +227,13 @@ fn main() -> ExitCode {
                 }
                 ExitCode::SUCCESS
             }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Commands::Stats(args) => match run_stats(&args) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE

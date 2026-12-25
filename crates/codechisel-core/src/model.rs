@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -171,7 +171,7 @@ pub struct ExportSignature {
     pub signature: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CleanFileResult {
     pub path: String,
     pub edits_applied: usize,
@@ -179,6 +179,37 @@ pub struct CleanFileResult {
     pub exports_preserved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<String>,
+    /// Impact fields describe edits that are (or, in a dry run, would be) on disk.
+    /// A rolled-back file keeps its `diff` and `edits_applied` but has zero impact.
+    #[serde(default)]
+    pub rule_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub lines_removed: usize,
+    #[serde(default)]
+    pub lines_added: usize,
+    #[serde(default)]
+    pub net_lines_saved: i64,
+    #[serde(default)]
+    pub bytes_saved: i64,
+}
+
+impl CleanFileResult {
+    pub fn skipped(path: String, exports_preserved: bool, reason: String) -> Self {
+        Self {
+            path,
+            exports_preserved,
+            skipped_reason: Some(reason),
+            ..Self::default()
+        }
+    }
+
+    pub fn clear_impact(&mut self) {
+        self.rule_counts.clear();
+        self.lines_removed = 0;
+        self.lines_added = 0;
+        self.net_lines_saved = 0;
+        self.bytes_saved = 0;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +240,16 @@ pub struct CleanReport {
     pub rollback_errors: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verify: Option<VerifyResult>,
+    #[serde(default)]
+    pub rule_counts: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub lines_removed: usize,
+    #[serde(default)]
+    pub lines_added: usize,
+    #[serde(default)]
+    pub net_lines_saved: i64,
+    #[serde(default)]
+    pub bytes_saved: i64,
     pub files: Vec<CleanFileResult>,
 }
 

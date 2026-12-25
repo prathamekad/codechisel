@@ -1,3 +1,4 @@
+use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::ScanScope;
 use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{
@@ -449,7 +450,11 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
                     verify_cmd.as_deref(),
                     config.verify_timeout,
                 ) {
-                    Ok(report) => tool_json(&report),
+                    Ok(report) => {
+                        // History is best effort: the cleanup has already succeeded.
+                        let _ = record_clean(&root, RunSource::Mcp, &report);
+                        tool_json(&report)
+                    }
                     Err(err) => tool_error(&err.to_string()),
                 },
             )
