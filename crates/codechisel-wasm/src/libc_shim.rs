@@ -145,6 +145,21 @@ extern "C" fn fputs(_s: *const c_char, _stream: *mut c_void) -> c_int {
     0
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn fwrite(
+    _ptr: *const c_void,
+    _size: usize,
+    nmemb: usize,
+    _stream: *mut c_void,
+) -> usize {
+    nmemb
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn fflush(_stream: *mut c_void) -> c_int {
+    0
+}
+
 // On wasm32 a C variadic call passes a pointer to its argument area as one trailing
 // parameter, so these fixed signatures match what clang emits for the `...` prototypes.
 
