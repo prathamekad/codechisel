@@ -77,7 +77,7 @@ impl LanguageAdapter for RustAdapter {
 
     fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
         let mut exports = Vec::new();
-        collect_exports(source, root, "", &mut exports);
+        collect_exports(source, root, &mut exports);
         exports
     }
 
@@ -122,8 +122,11 @@ enum Slot<'a> {
     ElseBranch {
         head_allows_empty_else: bool,
     },
-    /// Positions that accept any expression without parentheses: `let` initializers,
-    /// `return` operands, closure bodies, and call arguments.
+    /// `let` initializer: the condition's temporaries are dropped at the end of the `let`,
+    /// right after the `if` would have dropped them.
+    LetValue,
+    /// Other positions that accept any expression without parentheses: `return` operands,
+    /// closure bodies, and call arguments.
     Operand,
     /// Block whose value is always `()`: unit function bodies and loop bodies.
     UnitBody,
@@ -162,7 +165,7 @@ fn check_rust(
         ident_counts: count_identifiers(root, source),
         util_map: utility_map(existing_utils, file),
     };
-    ctx.check_items(root, ItemScope::Module, false, findings);
+    ctx.check_items(root, findings);
 
     let mut stack = vec![(root, Slot::Other)];
     while let Some((node, slot)) = stack.pop() {
@@ -225,7 +228,7 @@ fn child_slot<'a>(
         "let_declaration"
             if is_field("value") && parent.child_by_field_name("alternative").is_none() =>
         {
-            Slot::Operand
+            Slot::LetValue
         }
         "return_expression" | "arguments" => Slot::Operand,
         "closure_expression" if is_field("body") => Slot::Operand,
@@ -300,6 +303,11 @@ fn check_redundant_bool(
             (stmt.start_byte(), stmt.end_byte()),
             format!("return {expr};"),
         ),
+        (BranchForm::Tail, Slot::LetValue) => ((node.start_byte(), node.end_byte()), expr),
+        // An `if` drops its condition's temporaries before running a branch. A block tail
+        // keeps them past the block's locals before edition 2024, and a call argument keeps
+        // them for the whole call, so a `RefCell` borrow or `MutexGuard` would outlive the
+        // `if`. Conditions that can create temporaries are left alone there.
         (
             BranchForm::Tail,
             Slot::Statement {
@@ -307,10 +315,14 @@ fn check_redundant_bool(
                 has_semicolon: false,
                 ..
             },
-        ) if !then_value || !starts_with_block_like(inner) => {
+        ) if !may_create_temporaries(inner, source)
+            && (!then_value || !starts_with_block_like(inner)) =>
+        {
             ((node.start_byte(), node.end_byte()), expr)
         }
-        (BranchForm::Tail, Slot::Operand) => ((node.start_byte(), node.end_byte()), expr),
+        (BranchForm::Tail, Slot::Operand) if !may_create_temporaries(inner, source) => {
+            ((node.start_byte(), node.end_byte()), expr)
+        }
         _ => return,
     };
 
@@ -368,6 +380,59 @@ fn is_provable_bool(node: Node<'_>, source: &str) -> bool {
         "unary_expression" => node.child(0).is_some_and(|op| node_text(op, source) == "!"),
         _ => false,
     }
+}
+
+/// Expressions whose value becomes a temporary when used in a place context. A temporary
+/// can be a `Ref`, `MutexGuard`, or `Cow` borrowing a local.
+const VALUE_PRODUCING: &[&str] = &[
+    "call_expression",
+    "await_expression",
+    "try_expression",
+    "struct_expression",
+    "array_expression",
+    "tuple_expression",
+];
+
+/// Whether evaluating `condition` outside an `if` condition could create a temporary that
+/// then lives past where the `if` would have dropped it. Values consumed directly
+/// (`a.is_empty() && f(x)`) create none; a value used as a method receiver, field or index
+/// base, `*`/`&` operand, or comparison operand (comparisons borrow both sides) does.
+/// Macros, closures, and blocks are refused outright: `m!{..}` at the start of a statement
+/// is parsed as a whole statement, and blocks hold their own statements.
+fn may_create_temporaries(condition: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![(condition, false)];
+    while let Some((node, place)) = stack.pop() {
+        let kind = node.kind();
+        if kind == "macro_invocation" || kind == "closure_expression" || BLOCK_LIKE.contains(&kind)
+        {
+            return true;
+        }
+        if place && VALUE_PRODUCING.contains(&kind) {
+            return true;
+        }
+        let operator = node
+            .child_by_field_name("operator")
+            .map(|op| node_text(op, source));
+        let place_child = |child: Node<'_>| match kind {
+            "parenthesized_expression" => place,
+            "field_expression" | "reference_expression" => node
+                .child_by_field_name("value")
+                .is_some_and(|value| value.id() == child.id()),
+            "index_expression" => node
+                .named_child(0)
+                .is_some_and(|base| base.id() == child.id()),
+            "unary_expression" => node.child(0).is_some_and(|op| node_text(op, source) == "*"),
+            "binary_expression" => {
+                matches!(operator, Some("==" | "!=" | "<" | "<=" | ">" | ">="))
+            }
+            _ => false,
+        };
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, place_child(child)));
+        }
+    }
+    false
 }
 
 fn starts_with_block_like(node: Node<'_>) -> bool {
@@ -473,44 +538,45 @@ struct ItemContext<'a> {
 }
 
 impl ItemContext<'_> {
-    fn check_items(
-        &self,
-        container: Node<'_>,
-        scope: ItemScope,
-        in_test: bool,
-        findings: &mut Vec<Finding>,
-    ) {
-        let mut docs = Vec::new();
-        let mut attrs = Vec::new();
-        let mut cursor = container.walk();
-        for item in container.named_children(&mut cursor) {
-            match item.kind() {
-                "line_comment" | "block_comment" => {
-                    if is_outer_doc(node_text(item, self.source)) {
-                        docs.push(item);
+    /// Nested `mod`, `impl`, and `trait` bodies are queued rather than recursed into, so
+    /// deeply nested modules cannot overflow the stack.
+    fn check_items(&self, root: Node<'_>, findings: &mut Vec<Finding>) {
+        let mut pending = vec![(root, ItemScope::Module, false)];
+        while let Some((container, scope, in_test)) = pending.pop() {
+            let mut docs = Vec::new();
+            let mut attrs = Vec::new();
+            let mut cursor = container.walk();
+            for item in container.named_children(&mut cursor) {
+                match item.kind() {
+                    "line_comment" | "block_comment" => {
+                        if is_outer_doc(node_text(item, self.source)) {
+                            docs.push(item);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                "attribute_item" => {
-                    attrs.push(item);
-                    continue;
-                }
-                "function_item" => self.check_fn(item, scope, in_test, &docs, &attrs, findings),
-                "mod_item" => {
-                    if let Some(body) = item.child_by_field_name("body") {
-                        let test_mod = attrs.iter().any(|a| is_cfg_test(*a, self.source));
-                        self.check_items(body, ItemScope::Module, in_test || test_mod, findings);
+                    "attribute_item" => {
+                        attrs.push(item);
+                        continue;
                     }
-                }
-                "impl_item" | "trait_item" => {
-                    if let Some(body) = item.child_by_field_name("body") {
-                        self.check_items(body, ItemScope::Associated, in_test, findings);
+                    "function_item" => {
+                        self.check_fn(item, scope, in_test, &docs, &attrs, findings);
                     }
+                    "mod_item" => {
+                        if let Some(body) = item.child_by_field_name("body") {
+                            let test_mod = attrs.iter().any(|a| is_cfg_test(*a, self.source));
+                            pending.push((body, ItemScope::Module, in_test || test_mod));
+                        }
+                    }
+                    "impl_item" | "trait_item" => {
+                        if let Some(body) = item.child_by_field_name("body") {
+                            pending.push((body, ItemScope::Associated, in_test));
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                docs.clear();
+                attrs.clear();
             }
-            docs.clear();
-            attrs.clear();
         }
     }
 
@@ -634,8 +700,22 @@ fn has_visibility(item: Node<'_>) -> bool {
 
 /// Items carrying any visibility modifier, with module paths. The modifier stays in each
 /// signature so narrowing `pub` to `pub(crate)` registers as a change. Function, impl, and
-/// trait bodies are cut off so cleanups inside them never read as contract changes.
-fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<ExportSignature>) {
+/// trait bodies are cut off so cleanups inside them never read as contract changes. Nested
+/// modules are queued rather than recursed into so deep nesting cannot overflow the stack.
+fn collect_exports(source: &str, root: Node<'_>, out: &mut Vec<ExportSignature>) {
+    let mut pending = vec![(root, String::new())];
+    while let Some((container, path)) = pending.pop() {
+        collect_module_exports(source, container, &path, &mut pending, out);
+    }
+}
+
+fn collect_module_exports<'a>(
+    source: &str,
+    container: Node<'a>,
+    path: &str,
+    nested: &mut Vec<(Node<'a>, String)>,
+    out: &mut Vec<ExportSignature>,
+) {
     let mut push = |kind: &str, name: String, signature: String| {
         out.push(ExportSignature {
             kind: kind.to_string(),
@@ -645,7 +725,6 @@ fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<
     };
 
     let mut cfg_test = false;
-    let mut nested = Vec::new();
     let mut cursor = container.walk();
     for item in container.named_children(&mut cursor) {
         match item.kind() {
@@ -687,9 +766,6 @@ fn collect_exports(source: &str, container: Node<'_>, path: &str, out: &mut Vec<
             ),
             _ => {}
         }
-    }
-    for (body, module_path) in nested {
-        collect_exports(source, body, &module_path, out);
     }
 }
 
@@ -771,6 +847,81 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn keeps_condition_temporaries_scoped_to_the_if() {
+        // Tail and argument positions would keep `c.borrow()` alive past the `if`
+        // (E0597 before edition 2024, or a second borrow panicking inside `set`).
+        let src = r#"use std::cell::RefCell;
+
+fn tail(c: &RefCell<i32>) -> bool {
+    if *c.borrow() > 0 { true } else { false }
+}
+
+fn arg(c: &RefCell<i32>) {
+    set(c, if *c.borrow() > 0 { true } else { false });
+}
+
+fn returned(c: &RefCell<i32>) -> bool {
+    return if *c.borrow() > 0 { true } else { false }
+}
+
+fn braced_macro(x: i32) -> bool {
+    if id!{x} == 1 { true } else { false }
+}
+
+fn compared_call(c: &RefCell<String>) -> bool {
+    if label(c) == "a" { true } else { false }
+}
+"#;
+        assert!(
+            !rules(src).contains(&"expr/redundant-bool".to_string()),
+            "{:?}",
+            findings(src)
+        );
+
+        let src = r#"fn local(c: &std::cell::RefCell<i32>, n: i32) -> bool {
+    let ok = if *c.borrow() > 0 { true } else { false };
+    if *c.borrow() > n {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+fn plain(n: i32) -> bool {
+    if n > 0 { true } else { false }
+}
+
+fn consumed(v: &[i32], flags: &std::collections::HashMap<String, bool>, k: &str) -> bool {
+    if v[0] > 1 && flags.contains_key(k) { true } else { false }
+}
+"#;
+        let out = cleaned(src);
+        assert!(out.contains("let ok = *c.borrow() > 0;"), "{out}");
+        assert!(out.contains("return *c.borrow() > n;"), "{out}");
+        assert!(out.contains("    n > 0\n}"), "{out}");
+        assert!(
+            out.contains("    v[0] > 1 && flags.contains_key(k)\n}"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_modules_do_not_overflow_the_stack() {
+        let depth = 5_000;
+        let src = format!(
+            "{}pub fn inner() -> bool {{ if 1 > 0 {{ true }} else {{ false }} }}\n{}",
+            "pub mod m {\n".repeat(depth),
+            "}\n".repeat(depth)
+        );
+        let parsed = parse_source(&src, Language::Rust).unwrap();
+        assert_eq!(parsed.parse_errors, 0);
+        let exports = extract_public_exports(&src, &parsed.tree, Language::Rust);
+        assert_eq!(exports.len(), 1);
+        assert!(exports[0].signature.starts_with(&"m::".repeat(depth)));
+        assert!(rules(&src).contains(&"expr/redundant-bool".to_string()));
     }
 
     #[test]
