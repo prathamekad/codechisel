@@ -12,7 +12,7 @@ CodeChisel cleans those edges deterministically using **Tree-sitter AST analysis
 
 - **Diff-scoped by default:** Diffs your working tree directly against `HEAD` (or the merge-base of `--base main`) with exact working-tree line numbers, respecting `--root` confinement and `.gitignore`.
 - **Two strict safety tiers:**
-  - **Tier 1 (`SAFE-FIX`):** Provably behavior-preserving AST edits only. Never alters strings/template literals, mixed line endings, `TODO`/`FIXME`, license headers/boxes, shebangs, linter directives (`eslint-disable`, `@ts-`, `noqa`), rationale comments, Python rich comparisons (`>`/`==` that may return non-`bool` like NumPy scalars), or dangling `else` structures.
+  - **Tier 1 (`SAFE-FIX`):** Provably behavior-preserving AST edits only. Never alters strings/template literals, mixed line endings, `TODO`/`FIXME`, license headers/boxes, shebangs, doc comments (JSDoc, GoDoc on exported declarations, Rust `///`, Javadoc, KDoc), tool directives (`eslint-disable`, `@ts-`, `noqa`, `//go:generate`, `//nolint`, Go example `// Output:` blocks, Rust `// SAFETY:`, `//noinspection`, `@formatter:off`), rationale comments, Python rich comparisons (`>`/`==` that may return non-`bool` like NumPy scalars), or dangling `else` structures.
   - **Tier 2 (`DIAGNOSTIC`):** Evidence-backed findings with exact source spans (no-op `try/catch`, Python rich-comparison boolean wrappers, reinvented same-language utilities, deep nesting, single-use pass-through wrappers, parroting docstrings, single-use return temporaries). Reported for guided review, never auto-rewritten blindly.
 - **Fail-closed:** Files with syntax parse errors are skipped (and `--fail-on-findings` exits non-zero when any file is skipped).
 - **Transactional apply, export guard, and auto-rollback:** Before and after `--apply`, CodeChisel verifies AST parse health, confirms exported public signatures did not change, and optionally runs your test/typecheck suite (`--verify "npm test"` with configurable timeout). Any write error, spawn error, timeout, or non-zero exit rolls back unmodified files, deliberately skips overwriting any file modified externally while `--verify` was running, and explicitly reports any skipped or failed restore in `rollback_errors`.
@@ -124,7 +124,7 @@ codechisel stats --html --open
 
 ## Configuration (`.codechisel.toml`)
 
-`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). Without the file, nothing changes. Every key is optional:
+`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). The MCP tools and `codechisel hook` read it from the root they scan. Without the file, nothing changes. Every key is optional:
 
 ```toml
 # Globs relative to --root, excluded in addition to .gitignore. A matching directory
@@ -147,7 +147,7 @@ timeout_secs = 120    # an explicit --verify-timeout wins
 utility_dirs = ["utils", "helpers", "common", "shared"]
 ```
 
-An invalid file (bad TOML, unknown key or rule ID, out-of-range value, or a diagnostic promoted to `"safe"`) stops the command with exit code 1 and names the file and key. `codechisel hook` is the exception: it still prints `{}` so agents are never blocked.
+An invalid file (bad TOML, unknown key or rule ID, out-of-range value, or a diagnostic promoted to `"safe"`) stops the command with exit code 1 and names the file and key, and MCP tool calls return the same error. `codechisel hook` is the exception: it still prints `{}` so agents are never blocked.
 
 ---
 
@@ -189,7 +189,7 @@ Set `CODECHISEL_HISTORY_PATH` to use a different file.
 
 ## MCP Server Setup (Antigravity, Claude Code, Cursor, Windsurf)
 
-CodeChisel ships a built-in stdio MCP server inside the same binary, so no Node runtime or external API key is needed. Shell verification commands are **disabled by default** in MCP mode (pass `--allow-exec` only if you want agents to execute verification commands through CodeChisel). Passing `--root <DIR>` pins the MCP server so tool calls cannot target directories outside `<DIR>`; omitting `--root` uses the current working directory as a default.
+CodeChisel ships a built-in stdio MCP server inside the same binary, so no Node runtime or external API key is needed. Shell verification commands are **disabled by default** in MCP mode (pass `--allow-exec` only if you want agents to execute verification commands through CodeChisel; `--verify-timeout <SECS>` overrides the `[verify] timeout_secs` default). Passing `--root <DIR>` pins the MCP server so tool calls cannot target directories outside `<DIR>`; omitting `--root` uses the current working directory as a default.
 
 ```json
 {
@@ -253,17 +253,17 @@ CodeChisel works **proactively while agents write code** as well as reactively o
 - `comment/divider-banner`: Decorative ASCII divider lines (`// ======`, `# ------`), preserving license boxes, tables, and heading underlines
 - `comment/emoji-noise`: Decorative emoji prefixes on comments (preserving paired `✅`/`❌` comparisons)
 - `comment/narration`: Standalone single-line boilerplate comments restating the next line of code
-- `expr/redundant-bool`: Single-line `if (<bool>) return true; else return false;` (TS/JS guaranteed booleans; Python strictly `not`/`is`/`in`/`True`/`False`)
-- `syntax/empty-block`: Empty `else {}` (TS/JS inside braced blocks, never causing dangling `else`) and `else: pass` (Python)
+- `expr/redundant-bool`: Single-line `if (<bool>) return true; else return false;` where the condition is provably boolean: TS/JS guaranteed booleans; Python strictly `not`/`is`/`in`/`True`/`False`; Go, Java, and Kotlin comparisons and logical operators; Rust comparison, logical, and literal conditions. Go, Java, and Kotlin also rewrite `if (<bool>) return true;` followed by `return false;`, and Rust rewrites `if c { true } else { false }` where its value is used.
+- `syntax/empty-block`: Empty `else {}` (TS/JS, Go, Rust, Java, Kotlin; only where removal can never re-attach a dangling `else`, and never when a comment sits inside or before it) and `else: pass` (Python)
 
 ### Tier 2: Evidence-Backed Diagnostics
-- `control/noop-try-catch`: `try/catch` or `try/except` blocks that solely rethrow/re-raise (excluding Python `except*`)
-- `expr/redundant-bool`: Python rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
-- `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family
-- `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once
+- `control/noop-try-catch`: `try/catch` or `try/except` blocks that solely rethrow/re-raise (TS/JS, Java, Kotlin, and Python excluding `except*`)
+- `expr/redundant-bool`: Python only: rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
+- `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family (Java and Kotlin share one)
+- `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once (TS/JS, Python, Go, Rust)
 - `complexity/deep-nesting`: Control-flow nesting depth >= 4 (`[thresholds] deep_nesting`)
-- `docs/parroting-docstring`: JSDoc / Python docstring merely echoing function and parameter names
-- `expr/single-use-return-temp`: Untyped temporary assigned and immediately returned on the next line
+- `docs/parroting-docstring`: JSDoc, Python docstring, GoDoc, Rust `///`, Javadoc, or KDoc merely echoing function and parameter names
+- `expr/single-use-return-temp`: Temporary assigned and immediately returned on the next line (TS/JS, Python, and Rust skip type-annotated ones)
 
 ---
 

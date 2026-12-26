@@ -12,7 +12,13 @@
 **MCP startup flags:**
 - `codechisel mcp` — default (shell execution disabled; uses CWD as default root).
 - `codechisel mcp --root <DIR>` — pins server so tool calls cannot escape `<DIR>`.
-- `codechisel mcp --allow-exec` — opts in to running `verify_command` / `command`.
+- `codechisel mcp --allow-exec` — opts in to running `verify_command` / `command`. Their timeout is `--verify-timeout <SECS>` when given, else `[verify] timeout_secs` from the tool call root's `.codechisel.toml`, else 30 seconds.
+
+The MCP tools and the hooks read `.codechisel.toml` from the root they scan, so ignore globs, rule modes, and thresholds apply to agent runs as well as the CLI.
+
+## Supported Files
+
+TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Go (`.go`), Rust (`.rs`), Java (`.java`), and Kotlin (`.kt`, `.kts`). Other files are ignored.
 
 ## CLI Fallback
 
@@ -26,6 +32,7 @@ codechisel scan --base main
 codechisel scan src/api.ts
 codechisel scan --all --format json
 codechisel scan --base main --fail-on-findings   # exit 2 on findings or parse-error skips
+codechisel scan --base main --format sarif > codechisel.sarif   # SARIF 2.1.0 for GitHub Code Scanning
 
 # Preview (dry-run default) and apply Tier 1 safe edits
 codechisel clean
@@ -39,6 +46,30 @@ codechisel stats --html                          # writes an offline dashboard a
 ```
 
 `codechisel stats` reads `history.jsonl` in the per-user cache directory. Applied `clean --apply` and `clean_safe` runs that change files or roll back are recorded there; dry runs are not. Report its numbers as they are, and do not turn them into a quality score. Run `codechisel stats --reset`, which deletes all history, only when the user asks for it.
+
+## Project Configuration (`.codechisel.toml`)
+
+`scan`, `clean`, `conventions`, the MCP tools, and the hooks read `.codechisel.toml` from the root (CLI: `--config <PATH>` picks another file). Every key is optional:
+
+```toml
+ignore = ["generated/**", "**/*.pb.ts"]   # excluded in addition to .gitignore
+
+[rules]
+"comment/narration" = "off"               # never report
+"expr/redundant-bool" = "diagnostic"      # report, never auto-fix
+
+[thresholds]
+deep_nesting = 4        # 2..=12
+max_clean_passes = 5    # 1..=20
+
+[verify]
+timeout_secs = 120      # an explicit --verify-timeout wins
+
+[profile]
+utility_dirs = ["utils", "helpers", "common", "shared"]
+```
+
+A Tier 2 diagnostic can never be promoted to `"safe"`. An invalid file stops `scan`, `clean`, and `conventions` with exit code 1 and an error naming the file and key, and makes MCP tool calls return an error. Do not edit the user's `.codechisel.toml` to silence findings unless they ask.
 
 ## Fail-Open Baseline and Stop Hooks
 

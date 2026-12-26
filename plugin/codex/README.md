@@ -10,4 +10,4 @@ cat plugin/codex/config.toml >> ~/.codex/config.toml
 cat plugin/codex/AGENTS.md >> AGENTS.md
 ```
 
-Codex has no stop hook, so the rules ask the agent to run `codechisel scan` and `codechisel clean --apply` (or the `scan_slop` and `clean_safe` MCP tools) itself. The MCP server needs `codechisel` on `PATH`.
+Codex has no stop hook, so the rules ask the agent to run `codechisel scan` and `codechisel clean --apply` (or the `scan_slop` and `clean_safe` MCP tools) itself. The MCP server needs `codechisel` on `PATH`. Both the CLI and the MCP tools apply the repository's `.codechisel.toml` (ignore globs, rule modes, thresholds).

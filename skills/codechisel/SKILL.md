@@ -1,10 +1,11 @@
 ---
 name: codechisel
 description: >-
-  Write clean, idiomatic TypeScript, JavaScript, and Python code free of AI-generated bloat,
-  and deterministically scan, clean, and verify diffs using CodeChisel. Use when implementing
-  new features or refactors to match repository conventions and reuse existing utilities, or
-  when cleaning AI slop from a git diff or target files before opening a PR.
+  Write clean, idiomatic TypeScript, JavaScript, Python, Go, Rust, Java, and Kotlin code free
+  of AI-generated bloat, and deterministically scan, clean, and verify diffs using CodeChisel.
+  Use when implementing new features or refactors to match repository conventions and reuse
+  existing utilities, or when cleaning AI slop from a git diff or target files before opening
+  a PR.
 ---
 
 # CodeChisel — Clean Code & Safe Diff Cleanup
@@ -22,12 +23,12 @@ If the MCP server started outside the target repository, pass the workspace dire
 
 ## Phase 2 — While Writing Code (Prevent Slop at the Source)
 
-- **Comment *why*, never *what*:** Skip narration comments restating the next line, ASCII divider banners (`// ======`, `# ------`), decorative comment emojis, and docstrings that just echo function/parameter names. Preserve `TODO`/`FIXME`, license boxes, linter directives (`eslint-disable`, `@ts-`, `noqa`, `type: ignore`), rationale, and protocol steps.
+- **Comment *why*, never *what*:** Skip narration comments restating the next line, ASCII divider banners (`// ======`, `# ------`), decorative comment emojis, and doc comments that just echo function/parameter names. Preserve `TODO`/`FIXME`, license boxes, tool directives (`eslint-disable`, `@ts-`, `noqa`, `type: ignore`, `//go:generate`, `//nolint`, `// SAFETY:`, `//noinspection`, `@formatter:off`), rationale, and protocol steps.
 - **Keep control flow flat:** Prefer early returns / guard clauses over nesting >= 4 levels.
 - **Return provable booleans directly:** Write `return age >= 18;` instead of `if (age >= 18) return true; else return false;`. In Python, watch for rich comparisons (`>`, `==`) that may return non-`bool` types (e.g., NumPy scalars) — keep `if`/`bool(...)` unless the expression is provably `bool` (`is`, `in`, `not`).
-- **Skip empty scaffolding:** Omit empty `else {}` / `else: pass` blocks, no-op `try/catch` blocks that only rethrow unchanged, single-use pass-through wrappers, and untyped `const result = expr; return result;` temporaries.
+- **Skip empty scaffolding:** Omit empty `else {}` / `else: pass` blocks, no-op `try/catch` blocks that only rethrow unchanged, single-use pass-through wrappers, and temporaries assigned and immediately returned (`const result = expr; return result;`).
 
-For concise TypeScript/JavaScript and Python before/after examples and safety edge cases, read [anti-patterns.md](./references/anti-patterns.md).
+For concise before/after examples and per-language safety edge cases, read [anti-patterns.md](./references/anti-patterns.md).
 
 ## Phase 3 — Before Finishing (Deterministic Verify & Clean)
 
@@ -44,4 +45,4 @@ For concise TypeScript/JavaScript and Python before/after examples and safety ed
 4. **Verify before reporting done:**
    Call `verify_changes` (omitting `command` unless `--allow-exec` is enabled) to verify AST parse health, and run the repository's test/typecheck suite. Never claim tests passed if no test command ran.
 
-For exact MCP tool schemas, CLI flags, and Stop hook setup, see [cli-and-mcp.md](./references/cli-and-mcp.md).
+For exact MCP tool schemas, CLI flags, `.codechisel.toml` settings, SARIF output, and Stop hook setup, see [cli-and-mcp.md](./references/cli-and-mcp.md).

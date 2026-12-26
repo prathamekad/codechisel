@@ -1,12 +1,13 @@
-# Anti-Slop Reference (TypeScript/JavaScript & Python)
+# Anti-Slop Reference
 
-Concise before/after patterns to prevent common AI-generated bloat while preserving runtime behavior and public contracts.
+Concise before/after patterns to prevent common AI-generated bloat in TypeScript, JavaScript, Python, Go, Rust, Java, and Kotlin while preserving runtime behavior and public contracts.
 
 ## Comments & Docstrings
 
 - **Narration vs rationale:** Delete comments that restate the next line (`// Increment counter`, `# Initialize total to zero`). Keep comments explaining constraints, invariants, quirks, or external API limits (`// Timeout at 29s; API Gateway cuts off at 30s`).
 - **Dividers & emojis:** Omit decorative `// ======` / `# ------` banners and leading comment emojis (`🚀`, `✅`). Keep license boxes, ASCII tables, heading underlines, Sphinx-Gallery `####` separators, and paired `✅ Good` / `❌ Bad` comparisons.
-- **Docstrings:** Omit JSDoc/Python docstrings that only repeat the function name and parameter names. Write a docstring when explaining contracts, units, raised exceptions, or non-obvious side effects.
+- **Doc comments:** Omit JSDoc, Python docstrings, GoDoc, Rust `///`, Javadoc, and KDoc that only repeat the function and parameter names (`Gets the user. @param userId the user id`). Write one when explaining contracts, units, raised exceptions, or non-obvious side effects.
+- **Tool directives are code:** Keep `//go:generate`, `//go:build`, `//nolint`, cgo preambles, Go example `// Output:` blocks, Rust `// SAFETY:` comments, `//noinspection`, `@formatter:off`, `// NOSONAR`, `//region`, and ktlint/detekt suppressions. CodeChisel never edits them.
 
 ## Control Flow
 
@@ -29,10 +30,11 @@ if (!user || !user.active || !hasAccess(user) || !isVisible(user)) return;
 return render(user);
 ```
 
-- **No-op `try/catch`:** Omit `try { ... } catch (err) { throw err; }` and `try: ... except Exception: raise` unless catching adds context, cleans up resources, or handles the error.
+- **No-op `try/catch`:** Omit `try { ... } catch (err) { throw err; }`, `try: ... except Exception: raise`, Java `catch (E e) { throw e; }`, and Kotlin `catch (e: E) { throw e }` unless catching adds context, cleans up resources, or handles the error.
   - **Python edge case:** Do NOT unwrap `except*` (changes `ExceptionGroup` semantics) or `except E as e: raise e` when traceback frame identity matters.
   - **JS/TS edge case:** Unwrapping `try` into surrounding scope can trigger `const` redeclaration, shadowing, braceless `if`, or ASI `[...]` / `(...)` hazards — always re-check carefully.
-- **Empty `else`:** Never emit empty `else {}` or `else: pass`. (CodeChisel's auto-fixer intentionally skips removing `else {}` after braceless, semicolon-free `if` bodies to prevent JS ASI re-attachment and dangling-`else` bugs.)
+  - **Go and Rust:** Plain error propagation (`if err != nil { return err }`, `?`) is idiomatic, and CodeChisel never flags it.
+- **Empty `else`:** Never emit empty `else {}` or `else: pass`. (CodeChisel's auto-fixer intentionally skips removing `else {}` after braceless, semicolon-free `if` bodies to prevent JS ASI re-attachment and dangling-`else` bugs, and keeps any empty branch that holds or follows a comment.)
 
 ## Expressions & Abstractions
 
@@ -40,5 +42,9 @@ return render(user);
   - TS/JS guaranteed booleans: `return age >= 18;` instead of `if (age >= 18) return true; else return false;`.
   - Python provably-`bool` expressions (`is`, `is not`, `in`, `not in`, `not`): `return token is not None`.
   - Python rich comparisons (`>`, `==`, etc.): may return non-`bool` types (e.g., NumPy scalars or ORM query expressions). Keep explicit `if` or `bool(...)` unless you know the operands return `bool`.
+  - Go: `return qty >= 100`. CodeChisel rewrites only conditions built from comparisons, `&&`, `||`, and `!`, because a value of a named bool type (`type Flag bool`) does not convert to `bool`, and it skips files that rebind `true` or `false`.
+  - Rust: `count < 5` instead of `if count < 5 { true } else { false }`. `if let` is never rewritten.
+  - Java: a boxed `Boolean` may be `null`. `if (flag)` throws on `null`, while `return flag;` hands `null` to a `Boolean` caller, so only primitive comparisons and logical operators are rewritten.
+  - Kotlin: the same holds for platform types (`Boolean!`) from Java. Only comparisons and logical operators are rewritten, and labeled returns (`return@forEach`) are skipped.
 - **Single-use return temp:** Write `return buildQuery(id);` instead of `const result = buildQuery(id); return result;` unless the variable name adds domain clarity or holds an explicit type annotation.
 - **Single-use pass-through wrappers & reinvented helpers:** Don't create one-line private wrappers called once or reimplement an exported utility already listed in `repo_conventions`.

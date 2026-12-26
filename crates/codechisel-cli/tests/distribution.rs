@@ -559,6 +559,91 @@ fn agent_plugin_configs_match_each_host_schema() {
 }
 
 #[test]
+fn docs_and_agent_rules_list_every_supported_extension() {
+    let mut expected: Vec<&str> = codechisel_core::lang::supported_extensions().collect();
+    expected.sort_unstable();
+    let sorted = |mut exts: Vec<String>| {
+        exts.sort_unstable();
+        exts
+    };
+    let code_spans = |text: &str| -> Vec<String> {
+        text.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(|span| span.trim_start_matches('.').to_string())
+            .collect()
+    };
+
+    let readme = source("README.md");
+    let section = readme
+        .split_once("## Supported Languages\n")
+        .unwrap()
+        .1
+        .split_once("\n---")
+        .unwrap()
+        .0;
+    assert_eq!(sorted(code_spans(section)), expected, "README.md");
+
+    let reference = source("skills/codechisel/references/cli-and-mcp.md");
+    let files = reference
+        .split_once("## Supported Files\n\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap();
+    assert_eq!(sorted(code_spans(files)), expected, "cli-and-mcp.md");
+
+    let (steering, _) = split_front_matter(&source("plugin/kiro/steering/codechisel.md"));
+    let patterns = steering["fileMatchPattern"].as_vec().unwrap();
+    let kiro = patterns
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .unwrap()
+                .strip_prefix("**/*.")
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(sorted(kiro), expected, "Kiro steering");
+
+    let (cursor, _) = split_front_matter(&source("plugin/cursor/.cursor/rules/codechisel.mdc"));
+    let globs = cursor["globs"].as_str().unwrap();
+    let cursor_exts = globs
+        .strip_prefix("**/*.{")
+        .and_then(|g| g.strip_suffix('}'))
+        .unwrap()
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    assert_eq!(sorted(cursor_exts), expected, "Cursor rule globs");
+
+    let languages = [
+        "TypeScript",
+        "JavaScript",
+        "Python",
+        "Go",
+        "Rust",
+        "Java",
+        "Kotlin",
+    ];
+    let (skill, _) = split_front_matter(&source("skills/codechisel/SKILL.md"));
+    let rules = source("plugin/antigravity/rules/AGENTS.md");
+    for name in languages {
+        assert!(rules.contains(name), "AGENTS.md omits {name}");
+        assert!(
+            skill["description"].as_str().unwrap().contains(name),
+            "SKILL.md description omits {name}"
+        );
+        assert!(
+            cursor["description"].as_str().unwrap().contains(name),
+            "Cursor rule description omits {name}"
+        );
+    }
+}
+
+#[test]
 fn playground_setup_snippets_reference_real_cli_commands() {
     let setup = source("playground/src/setup.js");
     let subcommands = ["scan", "clean", "mcp", "hook", "stats", "conventions"];

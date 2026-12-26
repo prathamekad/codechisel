@@ -116,6 +116,13 @@ pub fn language_for_extension(ext: &str) -> Option<Language> {
         .map(|entry| entry.adapter.language())
 }
 
+/// Every extension the engine parses (lowercase, without the dot), in registry order.
+pub fn supported_extensions() -> impl Iterator<Item = &'static str> {
+    REGISTRY
+        .iter()
+        .flat_map(|entry| entry.extensions.iter().copied())
+}
+
 const JS_COMMENTS: CommentSyntax = CommentSyntax {
     node_kinds: &["comment"],
     line_prefixes: &["//"],

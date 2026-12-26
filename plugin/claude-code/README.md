@@ -14,3 +14,5 @@ claude mcp add codechisel -- codechisel mcp
 For the full Agent Skill, copy `skills/codechisel/` from this repository into `.claude/skills/codechisel/`.
 
 The hooks need `codechisel` on `PATH`. They fail open and print `{}` when there is nothing to report.
+
+The hooks and MCP tools apply the repository's `.codechisel.toml` (ignore globs, rule modes, thresholds), so Claude sees the same findings as `codechisel scan`.
