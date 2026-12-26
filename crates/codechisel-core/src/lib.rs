@@ -781,7 +781,7 @@ def get_user():
         )
         .unwrap();
 
-        assert_eq!(report.files_scanned, 4);
+        assert_eq!(report.files_scanned, 6);
         assert_eq!(
             report.total_findings, 0,
             "Negative controls must have 0 findings, got: {:#?}",
