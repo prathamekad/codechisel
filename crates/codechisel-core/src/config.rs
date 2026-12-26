@@ -172,7 +172,8 @@ impl Default for ProfileConfig {
 impl ChiselConfig {
     /// Parses and validates TOML text. `path` is only used in error messages.
     pub fn from_toml_str(text: &str, path: &Path) -> Result<Self> {
-        let config: Self = toml::from_str(text).map_err(|err| invalid(path, err.to_string()))?;
+        let config: Self =
+            toml::from_str(text).map_err(|err| invalid(path, toml_error(text, &err)))?;
         config
             .validate()
             .map_err(|message| invalid(path, message))?;
@@ -262,12 +263,30 @@ impl ChiselConfig {
 }
 
 /// Loads `explicit` when given (it must exist), else `<root>/.codechisel.toml` when present,
-/// else the defaults.
+/// else the defaults. The implicit file comes from the repository being scanned, so it must
+/// resolve inside `root`: a committed symlink cannot make CodeChisel read another file.
 pub fn load_config(root: &Path, explicit: Option<&Path>) -> Result<ChiselConfig> {
     let path = match explicit {
         Some(path) => path.to_path_buf(),
         None => root.join(CONFIG_FILE_NAME),
     };
+    if explicit.is_none() {
+        let real = match fs::canonicalize(&path) {
+            Ok(real) => real,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(ChiselConfig::default());
+            }
+            Err(err) => return Err(invalid(&path, format!("cannot read file: {err}"))),
+        };
+        let real_root = fs::canonicalize(root)
+            .map_err(|err| invalid(&path, format!("cannot resolve the root: {err}")))?;
+        if !real.starts_with(&real_root) {
+            return Err(invalid(
+                &path,
+                "resolves outside the root; pass the file with --config to use it".to_string(),
+            ));
+        }
+    }
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound && explicit.is_none() => {
@@ -277,6 +296,43 @@ pub fn load_config(root: &Path, explicit: Option<&Path>) -> Result<ChiselConfig>
     };
     ChiselConfig::from_toml_str(&text, &path)
 }
+
+/// `line L, column C: message` without the source excerpt `toml` normally appends, so an
+/// error never echoes file contents (a hard-linked file could hold secrets). The key on
+/// that line is named only when it is one of ours.
+fn toml_error(text: &str, err: &toml::de::Error) -> String {
+    let message = err.message().trim_end();
+    let Some(start) = err.span().map(|span| span.start.min(text.len())) else {
+        return message.to_string();
+    };
+    let before = text.get(..start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let column = before[line_start..].chars().count() + 1;
+    let key = text[line_start..]
+        .lines()
+        .next()
+        .and_then(|current| current.split_once('='))
+        .map(|(key, _)| key.trim().trim_matches('"'))
+        .filter(|key| CONFIG_KEYS.contains(key) || known_rule(key).is_some());
+    match key {
+        Some(key) => format!("line {line}, column {column} (`{key}`): {message}"),
+        None => format!("line {line}, column {column}: {message}"),
+    }
+}
+
+/// Every key `.codechisel.toml` accepts besides rule IDs.
+const CONFIG_KEYS: &[&str] = &[
+    "ignore",
+    "rules",
+    "thresholds",
+    "deep_nesting",
+    "max_clean_passes",
+    "verify",
+    "timeout_secs",
+    "profile",
+    "utility_dirs",
+];
 
 fn invalid(path: &Path, message: String) -> ChiselError {
     ChiselError::InvalidConfig {

@@ -288,6 +288,53 @@ fn malformed_toml_reports_the_location() {
 }
 
 #[test]
+fn config_errors_never_echo_file_contents() {
+    // A hard-linked or symlinked config could be any file, such as a credentials store.
+    let repo = TempRepo::new("no-echo");
+    repo.config("[default]\naws_access_key_id = AKIAEXAMPLESECRET123\n");
+    let message = config_error(&repo);
+    assert!(message.contains("line 2, column"), "{message}");
+    assert!(!message.contains("AKIAEXAMPLESECRET123"), "{message}");
+}
+
+#[test]
+fn a_root_config_that_links_outside_the_root_is_refused() {
+    let outside = TempRepo::new("outside");
+    outside.write("secrets.toml", "[rules]\n\"comment/narration\" = \"off\"\n");
+    let repo = TempRepo::new("linked");
+    let link = repo.path().join(CONFIG_FILE_NAME);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(outside.path().join("secrets.toml"), &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(outside.path().join("secrets.toml"), &link);
+    if linked.is_err() {
+        // Windows only allows symlinks with Developer Mode or elevation.
+        eprintln!("skipping: cannot create a symlink here");
+        return;
+    }
+    let message = config_error(&repo);
+    assert!(message.contains("outside the root"), "{message}");
+
+    // An explicit --config path is the caller's choice and may live anywhere.
+    let explicit = outside.path().join("secrets.toml");
+    let config = load_config(repo.path(), Some(&explicit)).unwrap();
+    assert_eq!(config.rule_mode("comment/narration"), Some(RuleMode::Off));
+
+    // A link to another file inside the root is fine.
+    repo.write(
+        "ci/codechisel.toml",
+        "[rules]\n\"comment/emoji-noise\" = \"off\"\n",
+    );
+    fs::remove_file(&link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(repo.path().join("ci/codechisel.toml"), &link).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(repo.path().join("ci/codechisel.toml"), &link).unwrap();
+    let config = load_config(repo.path(), None).unwrap();
+    assert_eq!(config.rule_mode("comment/emoji-noise"), Some(RuleMode::Off));
+}
+
+#[test]
 fn out_of_range_values_are_rejected() {
     let cases = [
         (
