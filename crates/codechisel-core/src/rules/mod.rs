@@ -7,10 +7,52 @@ pub mod ts_rules;
 use crate::lang::{adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};
 
-pub(crate) const MAX_NESTING_DEPTH: usize = 4;
+/// Default `complexity/deep-nesting` threshold.
+pub const MAX_NESTING_DEPTH: usize = 4;
+
+/// Tunable rule settings for one analysis run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalysisOptions {
+    /// Report functions whose control-flow nesting depth reaches this value.
+    pub deep_nesting: usize,
+}
+
+impl Default for AnalysisOptions {
+    fn default() -> Self {
+        Self {
+            deep_nesting: MAX_NESTING_DEPTH,
+        }
+    }
+}
+
+thread_local! {
+    // Scoped by `analyze_tree_with_options` so every adapter honors the configured threshold
+    // without widening the `LanguageAdapter::check_rules` signature for one number.
+    static NESTING_THRESHOLD: Cell<usize> = const { Cell::new(MAX_NESTING_DEPTH) };
+}
+
+/// Restores the previous threshold even if a rule panics mid-analysis.
+struct ThresholdScope(usize);
+
+impl ThresholdScope {
+    fn enter(threshold: usize) -> Self {
+        Self(NESTING_THRESHOLD.replace(threshold))
+    }
+}
+
+impl Drop for ThresholdScope {
+    fn drop(&mut self) {
+        NESTING_THRESHOLD.set(self.0);
+    }
+}
+
+pub(crate) fn nesting_threshold() -> usize {
+    NESTING_THRESHOLD.get()
+}
 
 pub fn analyze_tree(
     file: &str,
@@ -19,6 +61,25 @@ pub fn analyze_tree(
     language: Language,
     existing_utils: &[UtilitySymbol],
 ) -> Vec<Finding> {
+    analyze_tree_with_options(
+        file,
+        source,
+        tree,
+        language,
+        existing_utils,
+        &AnalysisOptions::default(),
+    )
+}
+
+pub fn analyze_tree_with_options(
+    file: &str,
+    source: &str,
+    tree: &Tree,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+    options: &AnalysisOptions,
+) -> Vec<Finding> {
+    let _threshold = ThresholdScope::enter(options.deep_nesting);
     let mut findings = Vec::new();
     let root = tree.root_node();
 
@@ -326,19 +387,30 @@ pub(crate) fn check_deep_nesting(
     findings: &mut Vec<Finding>,
 ) {
     let depth = measure_nesting(body, kinds);
-    if depth < MAX_NESTING_DEPTH {
+    let threshold = nesting_threshold();
+    if depth < threshold {
         return;
     }
-    findings.push(diagnostic(
+    findings.push(deep_nesting(file, fn_node, name, depth, threshold));
+}
+
+pub(crate) fn deep_nesting(
+    file: &str,
+    fn_node: Node<'_>,
+    name: &str,
+    depth: usize,
+    threshold: usize,
+) -> Finding {
+    diagnostic(
         "complexity/deep-nesting",
         Severity::Medium,
         file,
         Span::from_node(fn_node),
         format!(
-            "Function `{name}` reaches control-flow nesting depth {depth} (threshold: {MAX_NESTING_DEPTH})."
+            "Function `{name}` reaches control-flow nesting depth {depth} (threshold: {threshold})."
         ),
         "Deeply nested branches can usually be flattened with early returns / guard clauses.",
-    ));
+    )
 }
 
 pub(crate) fn check_reinvented_util(

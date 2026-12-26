@@ -30,6 +30,9 @@ pub enum ChiselError {
 
     #[error("verification command failed to spawn: {0}")]
     VerifySpawn(String),
+
+    #[error("invalid config {}: {message}", path.display())]
+    InvalidConfig { path: PathBuf, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, ChiselError>;

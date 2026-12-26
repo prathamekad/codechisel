@@ -425,3 +425,29 @@ fn separate_worktree_has_isolated_state_for_same_session() {
     assert_eq!(res["decision"], "block");
     assert!(res["reason"].as_str().unwrap().contains("a.ts"));
 }
+
+#[test]
+fn broken_config_fails_open_and_valid_config_is_honored() {
+    let w = Workspace::new("config");
+    let config = w.repo().join(".codechisel.toml");
+    fs::write(&config, "[rules\n\"comment/divider-banner\" = ").unwrap();
+    for format in ["antigravity", "claude-code"] {
+        let payload = w.antigravity(&format!("broken-{format}"));
+        assert_eq!(
+            w.run(&["baseline", "--format", format], &payload),
+            json!({})
+        );
+        assert_eq!(w.run(&["stop", "--format", format], &payload), json!({}));
+    }
+
+    fs::write(&config, "[rules]\n\"comment/divider-banner\" = \"off\"\n").unwrap();
+    assert_eq!(w.stop(&w.antigravity("rule-off")), json!({}));
+
+    // The same session reports the banner once the config no longer hides it, so the empty
+    // responses above came from the config rather than from a clean diff.
+    fs::write(&config, "").unwrap();
+    assert_eq!(
+        w.stop(&w.antigravity("broken-antigravity"))["decision"],
+        "continue"
+    );
+}

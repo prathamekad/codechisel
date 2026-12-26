@@ -1,3 +1,4 @@
+use crate::config::IgnoreMatcher;
 use crate::error::{ChiselError, Result};
 use crate::model::{Language, ScanScope, TargetFile};
 use ignore::WalkBuilder;
@@ -22,6 +23,15 @@ const IGNORED_DIRS: &[&str] = &[
 ];
 
 pub fn discover_targets(root: &Path, scope: &ScanScope) -> Result<(String, Vec<TargetFile>)> {
+    discover_targets_with_ignore(root, scope, &IgnoreMatcher::default())
+}
+
+/// Same as [`discover_targets`], minus every path `ignore` matches, in every scope.
+pub fn discover_targets_with_ignore(
+    root: &Path,
+    scope: &ScanScope,
+    ignore: &IgnoreMatcher,
+) -> Result<(String, Vec<TargetFile>)> {
     let canonical_root =
         fs::canonicalize(root).map_err(|_| ChiselError::PathNotFound(root.to_path_buf()))?;
 
@@ -31,15 +41,15 @@ pub fn discover_targets(root: &Path, scope: &ScanScope) -> Result<(String, Vec<T
                 Some(b) => format!("git-diff:{b}"),
                 None => "git-diff:working-tree".to_string(),
             };
-            let targets = discover_git_diff_targets(&canonical_root, base.as_deref())?;
+            let targets = discover_git_diff_targets(&canonical_root, base.as_deref(), ignore)?;
             Ok((label, targets))
         }
         ScanScope::Paths(paths) => {
-            let targets = discover_explicit_paths(&canonical_root, paths)?;
+            let targets = discover_explicit_paths(&canonical_root, paths, ignore)?;
             Ok(("paths".to_string(), targets))
         }
         ScanScope::All => {
-            let targets = walk_directory(&canonical_root, &canonical_root)?;
+            let targets = walk_directory_with_ignore(&canonical_root, &canonical_root, ignore)?;
             Ok(("all".to_string(), targets))
         }
     }
@@ -76,7 +86,11 @@ pub fn git_worktree_root(dir: &Path) -> Option<PathBuf> {
     fs::canonicalize(&path).ok().or(Some(path))
 }
 
-fn discover_git_diff_targets(root: &Path, base: Option<&str>) -> Result<Vec<TargetFile>> {
+fn discover_git_diff_targets(
+    root: &Path,
+    base: Option<&str>,
+    ignore: &IgnoreMatcher,
+) -> Result<Vec<TargetFile>> {
     let check = read_only_git(root)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
@@ -125,6 +139,9 @@ fn discover_git_diff_targets(root: &Path, base: Option<&str>) -> Result<Vec<Targ
 
     let mut targets = Vec::new();
     for (rel, changed_lines) in line_map {
+        if ignore.is_ignored(&rel) {
+            continue;
+        }
         let candidate = root.join(&rel);
         if !candidate.is_file() {
             continue;
@@ -297,7 +314,11 @@ fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
     Some((start, count))
 }
 
-fn discover_explicit_paths(canonical_root: &Path, paths: &[PathBuf]) -> Result<Vec<TargetFile>> {
+fn discover_explicit_paths(
+    canonical_root: &Path,
+    paths: &[PathBuf],
+    ignore: &IgnoreMatcher,
+) -> Result<Vec<TargetFile>> {
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
 
@@ -325,7 +346,7 @@ fn discover_explicit_paths(canonical_root: &Path, paths: &[PathBuf]) -> Result<V
         if canonical_target.is_file() {
             if let Some(language) = Language::from_path(&canonical_target) {
                 let rel = make_rel_path(canonical_root, &canonical_target);
-                if seen.insert(rel.clone()) {
+                if !ignore.is_ignored(&rel) && seen.insert(rel.clone()) {
                     targets.push(TargetFile {
                         abs_path: canonical_target,
                         rel_path: rel,
@@ -335,7 +356,7 @@ fn discover_explicit_paths(canonical_root: &Path, paths: &[PathBuf]) -> Result<V
                 }
             }
         } else if canonical_target.is_dir() {
-            for target in walk_directory(canonical_root, &canonical_target)? {
+            for target in walk_directory_with_ignore(canonical_root, &canonical_target, ignore)? {
                 if seen.insert(target.rel_path.clone()) {
                     targets.push(target);
                 }
@@ -348,19 +369,35 @@ fn discover_explicit_paths(canonical_root: &Path, paths: &[PathBuf]) -> Result<V
 }
 
 pub fn walk_directory(canonical_root: &Path, start: &Path) -> Result<Vec<TargetFile>> {
+    walk_directory_with_ignore(canonical_root, start, &IgnoreMatcher::default())
+}
+
+pub fn walk_directory_with_ignore(
+    canonical_root: &Path,
+    start: &Path,
+    ignore: &IgnoreMatcher,
+) -> Result<Vec<TargetFile>> {
+    let prune_root = canonical_root.to_path_buf();
+    let prune = ignore.clone();
     let mut builder = WalkBuilder::new(start);
     builder
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
-        .filter_entry(|entry| {
-            if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && let Some(name) = entry.file_name().to_str()
-            {
-                return !IGNORED_DIRS.contains(&name);
+        .filter_entry(move |entry| {
+            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                return true;
             }
-            true
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| IGNORED_DIRS.contains(&name))
+            {
+                return false;
+            }
+            // Pruning ignored directories skips their contents without walking them.
+            prune.is_empty() || !prune.is_ignored(&make_rel_path(&prune_root, entry.path()))
         });
 
     let mut targets = Vec::new();
@@ -376,6 +413,9 @@ pub fn walk_directory(canonical_root: &Path, start: &Path) -> Result<Vec<TargetF
         }
         if let Some(language) = Language::from_path(&abs) {
             let rel = make_rel_path(canonical_root, &abs);
+            if ignore.is_ignored(&rel) {
+                continue;
+            }
             targets.push(TargetFile {
                 abs_path: abs,
                 rel_path: rel,

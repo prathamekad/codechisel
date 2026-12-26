@@ -1,4 +1,5 @@
-use crate::diff::walk_directory;
+use crate::config::{IgnoreMatcher, ProfileConfig};
+use crate::diff::walk_directory_with_ignore;
 use crate::error::{ChiselError, Result};
 use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_source};
 use crate::model::{RepoConventions, TargetFile, UtilitySymbol};
@@ -9,12 +10,25 @@ use tree_sitter::Node;
 
 const MAX_PROFILE_FILES: usize = 400;
 
+/// Path words that mark a module as a shared utility when `[profile] utility_dirs` is unset.
+pub const DEFAULT_UTILITY_DIRS: &[&str] =
+    &["util", "utils", "helper", "helpers", "common", "shared"];
+
 /// Profiles repository coding conventions and indexes existing exported utility
 /// functions so AI agents can match the repo's real human style and avoid reinventing helpers.
 pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
+    let utility_dirs = ProfileConfig::default().utility_dirs;
+    profile_repository_with(root, &IgnoreMatcher::default(), &utility_dirs)
+}
+
+pub fn profile_repository_with(
+    root: &Path,
+    ignore: &IgnoreMatcher,
+    utility_dirs: &[String],
+) -> Result<RepoConventions> {
     let canonical_root =
         fs::canonicalize(root).map_err(|_| ChiselError::PathNotFound(root.to_path_buf()))?;
-    let files = walk_directory(&canonical_root, &canonical_root)?;
+    let files = walk_directory_with_ignore(&canonical_root, &canonical_root, ignore)?;
     let mut files_sampled = 0usize;
     let mut total_comment_lines = 0usize;
     let mut total_code_lines = 0usize;
@@ -95,7 +109,7 @@ pub fn profile_repository(root: &Path) -> Result<RepoConventions> {
         None
     };
 
-    let mut existing_utils = extract_utility_symbols(&files);
+    let mut existing_utils = extract_utility_symbols(&files, utility_dirs);
     existing_utils.sort_by(|a, b| a.file.cmp(&b.file).then(a.name.cmp(&b.name)));
 
     Ok(RepoConventions {
@@ -115,22 +129,31 @@ thread_local! {
 }
 
 pub fn index_repo_utilities(root: &Path) -> Vec<UtilitySymbol> {
+    let utility_dirs = ProfileConfig::default().utility_dirs;
+    index_repo_utilities_with(root, &IgnoreMatcher::default(), &utility_dirs)
+}
+
+pub fn index_repo_utilities_with(
+    root: &Path,
+    ignore: &IgnoreMatcher,
+    utility_dirs: &[String],
+) -> Vec<UtilitySymbol> {
     #[cfg(test)]
     INDEX_CALLS.with(|calls| calls.set(calls.get() + 1));
     let Ok(canonical_root) = fs::canonicalize(root) else {
         return Vec::new();
     };
-    let Ok(files) = walk_directory(&canonical_root, &canonical_root) else {
+    let Ok(files) = walk_directory_with_ignore(&canonical_root, &canonical_root, ignore) else {
         return Vec::new();
     };
-    extract_utility_symbols(&files)
+    extract_utility_symbols(&files, utility_dirs)
 }
 
-fn extract_utility_symbols(files: &[TargetFile]) -> Vec<UtilitySymbol> {
+fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec<UtilitySymbol> {
     let mut utils = Vec::new();
     for target in files
         .iter()
-        .filter(|target| is_utility_module_path(&target.rel_path))
+        .filter(|target| is_utility_module_path(&target.rel_path, utility_dirs))
         .take(MAX_PROFILE_FILES)
     {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
@@ -180,7 +203,7 @@ fn extract_utility_symbols(files: &[TargetFile]) -> Vec<UtilitySymbol> {
     utils
 }
 
-fn is_utility_module_path(rel_path: &str) -> bool {
+fn is_utility_module_path(rel_path: &str, utility_dirs: &[String]) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     let file = lower.rsplit('/').next().unwrap_or_default();
     if lower.split('/').any(|segment| {
@@ -205,10 +228,9 @@ fn is_utility_module_path(rel_path: &str) -> bool {
     crate::rules::split_identifier_words(rel_path)
         .iter()
         .any(|word| {
-            matches!(
-                word.as_str(),
-                "util" | "utils" | "helper" | "helpers" | "common" | "shared"
-            )
+            utility_dirs
+                .iter()
+                .any(|dir| dir.eq_ignore_ascii_case(word))
         })
 }
 

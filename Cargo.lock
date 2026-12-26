@@ -146,6 +146,7 @@ dependencies = [
  "clap",
  "codechisel-core",
  "codechisel-mcp",
+ "serde",
  "serde_json",
  "toml",
  "yaml-rust2",
@@ -155,11 +156,13 @@ dependencies = [
 name = "codechisel-core"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "ignore",
  "serde",
  "serde_json",
  "similar",
  "thiserror",
+ "toml",
  "tree-sitter",
  "tree-sitter-go",
  "tree-sitter-javascript",

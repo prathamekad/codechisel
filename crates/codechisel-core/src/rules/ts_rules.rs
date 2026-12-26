@@ -1,10 +1,8 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
-use crate::rules::{is_parroting_docstring, normalize_symbol_name};
+use crate::rules::{is_parroting_docstring, nesting_threshold, normalize_symbol_name};
 use std::collections::HashMap;
 use tree_sitter::Node;
-
-const MAX_NESTING_DEPTH: usize = 4;
 
 pub fn check_ts(
     file: &str,
@@ -339,7 +337,8 @@ fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mu
         return;
     };
     let max_depth = measure_ts_nesting_iter(body);
-    if max_depth >= MAX_NESTING_DEPTH {
+    let threshold = nesting_threshold();
+    if max_depth >= threshold {
         let name = fn_node
             .child_by_field_name("name")
             .map(|n| node_text(n, source))
@@ -351,7 +350,7 @@ fn check_deep_nesting(file: &str, source: &str, fn_node: Node<'_>, findings: &mu
             file: file.to_string(),
             span: Span::from_node(fn_node),
             message: format!(
-                "Function `{name}` reaches control-flow nesting depth {max_depth} (threshold: {MAX_NESTING_DEPTH})."
+                "Function `{name}` reaches control-flow nesting depth {max_depth} (threshold: {threshold})."
             ),
             rationale: "Deeply nested branches can usually be flattened with early returns / guard clauses.".to_string(),
             edit: None,

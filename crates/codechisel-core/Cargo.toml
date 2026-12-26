@@ -11,14 +11,16 @@ description = "Deterministic AST analysis, safe rewriting, repo convention profi
 default = ["native"]
 # Filesystem, git, and process APIs (`scan_repo`, `clean_repo`, `verify`, `history`, ...).
 # Disable for `wasm32-unknown-unknown` to keep only the pure in-memory AST engine.
-native = ["dep:ignore", "dep:serde_json"]
+native = ["dep:globset", "dep:ignore", "dep:serde_json", "dep:toml"]
 
 [dependencies]
+globset = { workspace = true, optional = true }
 ignore = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 similar.workspace = true
 thiserror.workspace = true
+toml = { workspace = true, optional = true }
 tree-sitter.workspace = true
 tree-sitter-go.workspace = true
 tree-sitter-javascript.workspace = true
@@ -36,4 +38,8 @@ required-features = ["native"]
 
 [[test]]
 name = "snippet"
+required-features = ["native"]
+
+[[test]]
+name = "config"
 required-features = ["native"]

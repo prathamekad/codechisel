@@ -1,4 +1,6 @@
 #[cfg(feature = "native")]
+pub mod config;
+#[cfg(feature = "native")]
 pub mod diff;
 pub mod error;
 #[cfg(feature = "native")]
@@ -13,7 +15,9 @@ pub mod rules;
 pub mod verify;
 
 #[cfg(feature = "native")]
-use crate::diff::discover_targets;
+use crate::config::{ChiselConfig, load_config};
+#[cfg(feature = "native")]
+use crate::diff::discover_targets_with_ignore;
 #[cfg(feature = "native")]
 use crate::error::ChiselError;
 use crate::error::Result;
@@ -24,17 +28,16 @@ use crate::model::{
     CleanReport, FileReport, FileStatus, RepoConventions, ScanReport, ScanScope, VerifyResult,
 };
 #[cfg(feature = "native")]
-use crate::profiler::{index_repo_utilities, profile_repository};
+use crate::profiler::{index_repo_utilities_with, profile_repository_with};
 use crate::rewrite::apply_non_overlapping_edits;
 #[cfg(feature = "native")]
 use crate::rewrite::remap_changed_lines;
 use crate::rewrite::unified_diff;
 use crate::rules::analyze_tree;
 #[cfg(feature = "native")]
-use crate::verify::{
-    CommandOutcome, DEFAULT_VERIFY_TIMEOUT_SECS, build_verify_result, diff_exports,
-    run_verify_command,
-};
+use crate::rules::analyze_tree_with_options;
+#[cfg(feature = "native")]
+use crate::verify::{CommandOutcome, build_verify_result, diff_exports, run_verify_command};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(feature = "native")]
@@ -45,12 +48,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
-const MAX_CLEAN_PASSES: usize = 5;
+/// Default `[thresholds] max_clean_passes`.
+pub(crate) const MAX_CLEAN_PASSES: usize = 5;
 
 /// Read-only scan of the repository or selected diff/paths. Never mutates files.
+/// Applies `<root>/.codechisel.toml` when present and fails closed when it is invalid.
 #[cfg(feature = "native")]
 pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
-    let (scope_label, targets) = discover_targets(root, scope)?;
+    scan_repo_with_config(root, scope, &load_config(root, None)?)
+}
+
+#[cfg(feature = "native")]
+pub fn scan_repo_with_config(
+    root: &Path,
+    scope: &ScanScope,
+    config: &ChiselConfig,
+) -> Result<ScanReport> {
+    let ignore = config.ignore_matcher()?;
+    let options = config.analysis_options();
+    let (scope_label, targets) = discover_targets_with_ignore(root, scope, &ignore)?;
     let mut report = ScanReport {
         tool_version: TOOL_VERSION.to_string(),
         root: root.to_string_lossy().to_string(),
@@ -65,7 +81,7 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
     if targets.is_empty() {
         return Ok(report);
     }
-    let existing_utils = index_repo_utilities(root);
+    let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
 
     for target in targets {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
@@ -93,13 +109,15 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
             continue;
         }
 
-        let mut findings = analyze_tree(
+        let mut findings = analyze_tree_with_options(
             &target.rel_path,
             &source,
             &parsed.tree,
             target.language,
             &existing_utils,
+            &options,
         );
+        config.apply_rule_modes(&mut findings);
         if let Some(ref changed_lines) = target.changed_lines {
             findings.retain(|f| f.span.overlaps_lines(changed_lines));
         }
@@ -127,6 +145,7 @@ pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
 
 /// Applies Tier 1 provably behavior-preserving AST cleanups with transactional
 /// rollback on write failure, spawn failure, or failed `--verify` checks.
+/// Applies `<root>/.codechisel.toml` (including `[verify] timeout_secs`) when present.
 #[cfg(feature = "native")]
 pub fn clean_repo(
     root: &Path,
@@ -134,15 +153,12 @@ pub fn clean_repo(
     apply: bool,
     verify_cmd: Option<&str>,
 ) -> Result<CleanReport> {
-    clean_repo_with_timeout(
-        root,
-        scope,
-        apply,
-        verify_cmd,
-        Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
-    )
+    let config = load_config(root, None)?;
+    let timeout = config.verify_timeout();
+    clean_repo_with_config(root, scope, apply, verify_cmd, timeout, &config)
 }
 
+/// Like [`clean_repo`], with an explicit timeout that overrides `[verify] timeout_secs`.
 #[cfg(feature = "native")]
 pub fn clean_repo_with_timeout(
     root: &Path,
@@ -151,8 +167,23 @@ pub fn clean_repo_with_timeout(
     verify_cmd: Option<&str>,
     verify_timeout: Duration,
 ) -> Result<CleanReport> {
-    let (_scope_label, targets) = discover_targets(root, scope)?;
-    let existing_utils = index_repo_utilities(root);
+    let config = load_config(root, None)?;
+    clean_repo_with_config(root, scope, apply, verify_cmd, verify_timeout, &config)
+}
+
+#[cfg(feature = "native")]
+pub fn clean_repo_with_config(
+    root: &Path,
+    scope: &ScanScope,
+    apply: bool,
+    verify_cmd: Option<&str>,
+    verify_timeout: Duration,
+    config: &ChiselConfig,
+) -> Result<CleanReport> {
+    let ignore = config.ignore_matcher()?;
+    let options = config.analysis_options();
+    let (_scope_label, targets) = discover_targets_with_ignore(root, scope, &ignore)?;
+    let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
 
     let mut file_results = Vec::new();
     let mut pending_writes: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
@@ -194,18 +225,20 @@ pub fn clean_repo_with_timeout(
         let mut current_changed_lines = target.changed_lines.clone();
         let mut rule_counts = BTreeMap::<String, usize>::new();
 
-        for _pass in 0..MAX_CLEAN_PASSES {
+        for _pass in 0..config.thresholds.max_clean_passes {
             let parsed = parse_source(&current, target.language)?;
             if parsed.parse_errors > 0 {
                 break;
             }
-            let findings = analyze_tree(
+            let mut findings = analyze_tree_with_options(
                 &target.rel_path,
                 &current,
                 &parsed.tree,
                 target.language,
                 &existing_utils,
+                &options,
             );
+            config.apply_rule_modes(&mut findings);
             let safe_edits: Vec<_> = findings
                 .into_iter()
                 .filter(|f| f.tier == Tier::Safe)
@@ -393,18 +426,15 @@ fn restore_snapshots(snapshots: &[(PathBuf, String, Vec<u8>, Vec<u8>)]) -> Vec<S
 }
 
 /// Runs syntax parse checks across scoped files and optionally executes a verification command.
+/// Honors `ignore` and `[verify] timeout_secs` from `<root>/.codechisel.toml`.
 #[cfg(feature = "native")]
 pub fn verify_workspace(
     root: &Path,
     scope: &ScanScope,
     verify_cmd: Option<&str>,
 ) -> Result<VerifyResult> {
-    verify_workspace_with_timeout(
-        root,
-        scope,
-        verify_cmd,
-        Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
-    )
+    let timeout = load_config(root, None)?.verify_timeout();
+    verify_workspace_with_timeout(root, scope, verify_cmd, timeout)
 }
 
 #[cfg(feature = "native")]
@@ -414,7 +444,8 @@ pub fn verify_workspace_with_timeout(
     verify_cmd: Option<&str>,
     verify_timeout: Duration,
 ) -> Result<VerifyResult> {
-    let (_label, targets) = discover_targets(root, scope)?;
+    let ignore = load_config(root, None)?.ignore_matcher()?;
+    let (_label, targets) = discover_targets_with_ignore(root, scope, &ignore)?;
     let mut syntax_ok = true;
     let mut errors = Vec::new();
 
@@ -452,7 +483,19 @@ pub fn verify_workspace_with_timeout(
 
 #[cfg(feature = "native")]
 pub fn get_repo_conventions(root: &Path) -> Result<RepoConventions> {
-    profile_repository(root)
+    get_repo_conventions_with_config(root, &load_config(root, None)?)
+}
+
+#[cfg(feature = "native")]
+pub fn get_repo_conventions_with_config(
+    root: &Path,
+    config: &ChiselConfig,
+) -> Result<RepoConventions> {
+    profile_repository_with(
+        root,
+        &config.ignore_matcher()?,
+        &config.profile.utility_dirs,
+    )
 }
 
 pub fn analyze_source_snippet(
