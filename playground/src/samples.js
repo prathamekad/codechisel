@@ -117,6 +117,170 @@ def parse_amount(raw):
 `,
   },
   {
+    id: 'go-invoice',
+    label: 'Go invoice helpers',
+    file: 'billing/invoice.go',
+    source: `package billing
+
+import (
+	"errors"
+	"strings"
+)
+
+// ==========================================
+// Invoice helpers
+// ==========================================
+
+// FormatInvoiceID formats the invoice id.
+func FormatInvoiceID(prefix string, number string) string {
+	// 🚀 Build the id from its parts
+	id := strings.ToUpper(prefix) + "-" + number
+	return id
+}
+
+// IsOverdue reports whether an invoice is past its 30-day grace period.
+func IsOverdue(daysLate int) bool {
+	// Check if the invoice is overdue
+	if daysLate > 30 {
+		return true
+	} else {
+		return false
+	}
+}
+
+// ValidateAmount rejects zero and negative invoice totals.
+func ValidateAmount(cents int64) error {
+	if cents <= 0 {
+		return errors.New("amount must be positive")
+	} else {
+	}
+	return nil
+}
+`,
+  },
+  {
+    id: 'rust-stock',
+    label: 'Rust stock helpers',
+    file: 'inventory/stock.rs',
+    source: `// ==========================================
+// Stock helpers
+// ==========================================
+
+/// Formats the sku label.
+pub fn format_sku_label(name: &str, sku: &str) -> String {
+    // ✨ Trim whitespace from the inputs
+    let label = format!("{} ({})", name.trim(), sku.trim());
+    return label;
+}
+
+pub fn is_low_stock(count: u32) -> bool {
+    // Check if the count is below 5
+    if count < 5 {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+pub fn record_restock(log: &mut Vec<String>, sku: &str, qty: u32) {
+    if qty > 0 {
+        log.push(format!("{sku}:{qty}"));
+    } else {
+    }
+}
+`,
+  },
+  {
+    id: 'java-discounts',
+    label: 'Java discount rules',
+    file: 'src/main/java/shop/Discounts.java',
+    source: `package shop;
+
+import java.util.List;
+
+// ==========================================
+// Discount helpers
+// ==========================================
+
+public class Discounts {
+    /**
+     * Is eligible.
+     *
+     * @param total the total
+     * @return the is eligible result
+     */
+    public static boolean isEligible(double total) {
+        // ✨ Large carts always qualify
+        if (total >= 100.0) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+
+    public static double parseRate(String raw) {
+        try {
+            return Double.parseDouble(raw.trim());
+        } catch (NumberFormatException e) {
+            throw e;
+        }
+    }
+
+    public static int countActive(List<Boolean> flags) {
+        int active = 0;
+        // Loop through the flags
+        for (boolean flag : flags) {
+            if (flag) {
+                active++;
+            } else {
+            }
+        }
+        return active;
+    }
+}
+`,
+  },
+  {
+    id: 'kotlin-session',
+    label: 'Kotlin session helpers',
+    file: 'auth/Session.kt',
+    source: `package auth
+
+// ==========================================
+// Session helpers
+// ==========================================
+
+/**
+ * Is expired.
+ *
+ * @param ageSeconds the age seconds
+ * @return the is expired result
+ */
+fun isExpired(ageSeconds: Long): Boolean {
+    // 🔒 Sessions last one hour
+    if (ageSeconds > 3600) {
+        return true
+    } else {
+        return false
+    }
+}
+
+fun displayName(first: String, last: String): String {
+    // Initialize the name
+    val name = first.trim() + " " + last.trim()
+    return name
+}
+
+fun parseTimeout(raw: String): Int {
+    try {
+        return raw.trim().toInt()
+    } catch (e: NumberFormatException) {
+        throw e
+    }
+}
+`,
+  },
+  {
     id: 'human-control',
     label: 'Clean human code (negative control)',
     file: 'billing.ts',

@@ -1,6 +1,6 @@
 # CodeChisel Playground
 
-A static page that runs CodeChisel's Rust AST engine in the browser through WebAssembly. Paste TypeScript, JavaScript, or Python, and it shows Tier 1 / Tier 2 findings, the cleaned source, a unified diff, and lines and bytes saved. Nothing leaves the tab: the Content-Security-Policy allows only same-origin requests, there is no analytics, and a service worker caches the site for offline use.
+A static page that runs CodeChisel's Rust AST engine in the browser through WebAssembly. Paste TypeScript, JavaScript, Python, Go, Rust, Java, or Kotlin, and it shows Tier 1 / Tier 2 findings, the cleaned source, a unified diff, and lines and bytes saved. Nothing leaves the tab: the Content-Security-Policy allows only same-origin requests, there is no analytics, and a service worker caches the site for offline use.
 
 No npm dependencies and no bundler: `src/` is plain ES modules and CSS.
 

@@ -14,6 +14,16 @@ const playground = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '.
 const srcDir = path.join(playground, 'src');
 const pkgDir = path.join(playground, 'pkg');
 const hasWasm = existsSync(path.join(pkgDir, 'codechisel_wasm_bg.wasm'));
+// One slop sample per supported language, keyed by extension, with the engine's language name.
+const SAMPLE_LANGUAGES = {
+  '.ts': 'typescript',
+  '.js': 'javascript',
+  '.py': 'python',
+  '.go': 'go',
+  '.rs': 'rust',
+  '.java': 'java',
+  '.kt': 'kotlin',
+};
 
 function finding(tier, start, end = start, extra = {}) {
   return {
@@ -47,13 +57,16 @@ test('renderers escape engine output and mark tiers per line', () => {
   assert.deepEqual(stats, { Findings: '3', 'Safe-fix': '2', Diagnostic: '1', Lines: '−4', Bytes: '−120', Time: '1.2 ms' });
 });
 
-test('samples cover TypeScript, JavaScript, Python, and a clean negative control', () => {
-  const extensions = SAMPLES.map((s) => path.extname(s.file));
-  for (const ext of ['.ts', '.js', '.py']) {
-    assert.ok(extensions.includes(ext), ext);
-  }
+test('samples cover all seven languages and a clean negative control', () => {
+  const slop = SAMPLES.filter((s) => !/negative control/i.test(s.label));
+  assert.deepEqual(slop.map((s) => path.extname(s.file)).sort(), Object.keys(SAMPLE_LANGUAGES).sort());
   assert.equal(new Set(SAMPLES.map((s) => s.id)).size, SAMPLES.length);
   assert.ok(SAMPLES.some((s) => /negative control/i.test(s.label)));
+
+  const hint = /Use a file name ending in ([^`]+)\./.exec(readFileSync(path.join(srcDir, 'app.js'), 'utf8'))[1];
+  for (const ext of Object.keys(SAMPLE_LANGUAGES)) {
+    assert.ok(hint.split(/,? (?:or )?/).includes(ext), `unsupported-language hint omits ${ext}`);
+  }
 });
 
 test('the site makes no external requests and pins snippets to the engine version', () => {
@@ -108,6 +121,7 @@ test('the WASM engine cleans every sample in under 10 ms and leaves the control 
   const { initSync, clean_snippet: clean, scan_snippet: scan } = await import('../pkg/codechisel_wasm.js');
   initSync({ module: bytes });
 
+  const covered = new Set();
   for (const sample of SAMPLES) {
     const result = JSON.parse(clean(sample.file, sample.source));
     assert.equal(result.parse_errors, 0, sample.id);
@@ -116,10 +130,15 @@ test('the WASM engine cleans every sample in under 10 ms and leaves the control 
       assert.equal(result.cleaned, sample.source);
       continue;
     }
+    assert.equal(result.language, SAMPLE_LANGUAGES[path.extname(sample.file)], sample.id);
+    covered.add(result.language);
     assert.ok(result.safe_fixable > 0 && result.diagnostics > 0, `${sample.id}: needs both tiers`);
     assert.ok(result.edits_applied > 0 && result.diff.startsWith(`--- a/${sample.file}`), sample.id);
     assert.equal(result.bytes_saved, Buffer.byteLength(sample.source) - Buffer.byteLength(result.cleaned));
-    assert.equal(JSON.parse(scan(sample.file, result.cleaned)).safe_fixable, 0, `${sample.id}: clean is not idempotent`);
+    const rescan = JSON.parse(scan(sample.file, result.cleaned));
+    assert.equal(rescan.parse_errors, 0, `${sample.id}: clean broke the syntax`);
+    assert.equal(rescan.safe_fixable, 0, `${sample.id}: clean is not idempotent`);
+    assert.equal(JSON.parse(clean(sample.file, result.cleaned)).cleaned, result.cleaned, `${sample.id}: second clean changed the output`);
 
     const timings = Array.from({ length: 30 }, () => {
       const started = performance.now();
@@ -128,5 +147,6 @@ test('the WASM engine cleans every sample in under 10 ms and leaves the control 
     }).sort((a, b) => a - b);
     assert.ok(timings[15] < 10, `${sample.id}: median ${timings[15].toFixed(2)} ms`);
   }
+  assert.deepEqual([...covered].sort(), Object.values(SAMPLE_LANGUAGES).sort());
   assert.throws(() => scan('notes.rb', 'puts 1'), /unsupported language or file extension/);
 });

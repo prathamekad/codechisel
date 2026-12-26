@@ -94,7 +94,7 @@ function analyze() {
     el.gutter.innerHTML = renderGutter(source, []);
     el.findings.innerHTML = '';
     el.stats.innerHTML = '';
-    setStatus(`${err.message}. Use a .ts, .tsx, .js, .jsx, .mjs, .cjs, .py, or .pyi file name.`, 'error');
+    setStatus(`${err.message}. Use a file name ending in .ts, .tsx, .js, .jsx, .py, .go, .rs, .java, or .kt.`, 'error');
     return;
   }
   const elapsed = performance.now() - started;
