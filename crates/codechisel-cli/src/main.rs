@@ -9,7 +9,6 @@ use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{
     CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
 };
-use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{
     clean_repo_with_config, get_repo_conventions_with_config, scan_repo_with_config,
 };
@@ -82,9 +81,10 @@ enum Commands {
         /// Allow MCP tool calls to execute shell verification commands (`verify_command` / `command`).
         #[arg(long)]
         allow_exec: bool,
-        /// Timeout in seconds for shell verification commands when --allow-exec is enabled.
-        #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
-        verify_timeout: u64,
+        /// Timeout in seconds for shell verification commands when --allow-exec is enabled
+        /// [default: `[verify] timeout_secs` from the tool call's root config, else 30].
+        #[arg(long)]
+        verify_timeout: Option<u64>,
     },
     /// Run fail-open lifecycle hooks for AI coding agents (Antigravity, Claude Code).
     Hook {
@@ -285,7 +285,7 @@ fn main() -> ExitCode {
                 default_root,
                 pin_root,
                 allow_exec,
-                verify_timeout: Duration::from_secs(verify_timeout),
+                verify_timeout: verify_timeout.map(Duration::from_secs),
             };
             if let Err(err) = codechisel_mcp::run_stdio_server(config) {
                 eprintln!("mcp server error: {err}");

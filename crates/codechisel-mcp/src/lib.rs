@@ -1,9 +1,8 @@
 use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::ScanScope;
-use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use codechisel_core::{
-    TOOL_VERSION, clean_repo_with_timeout, get_repo_conventions, scan_repo,
-    verify_workspace_with_timeout,
+    TOOL_VERSION, clean_repo, clean_repo_with_timeout, get_repo_conventions, scan_repo,
+    verify_workspace, verify_workspace_with_timeout,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -22,7 +21,9 @@ pub struct McpConfig {
     /// calls cannot escape `default_root` via their `root` argument.
     pub pin_root: bool,
     pub allow_exec: bool,
-    pub verify_timeout: Duration,
+    /// `None` uses `[verify] timeout_secs` from the target root's `.codechisel.toml`,
+    /// else 30 seconds, matching `codechisel clean` without `--verify-timeout`.
+    pub verify_timeout: Option<Duration>,
 }
 
 impl McpConfig {
@@ -31,7 +32,7 @@ impl McpConfig {
             default_root,
             pin_root: false,
             allow_exec: false,
-            verify_timeout: Duration::from_secs(DEFAULT_VERIFY_TIMEOUT_SECS),
+            verify_timeout: None,
         }
     }
 }
@@ -442,22 +443,20 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
                     "Shell command execution via `verify_command` is disabled by default. Restart the MCP server with `--allow-exec` to enable running verification commands.",
                 ));
             }
-            Ok(
-                match clean_repo_with_timeout(
-                    &root,
-                    &scope,
-                    !dry_run,
-                    verify_cmd.as_deref(),
-                    config.verify_timeout,
-                ) {
-                    Ok(report) => {
-                        // History is best effort: the cleanup has already succeeded.
-                        let _ = record_clean(&root, RunSource::Mcp, &report);
-                        tool_json(&report)
-                    }
-                    Err(err) => tool_error(&err.to_string()),
-                },
-            )
+            let apply = !dry_run;
+            let verify_cmd = verify_cmd.as_deref();
+            let report = match config.verify_timeout {
+                Some(timeout) => clean_repo_with_timeout(&root, &scope, apply, verify_cmd, timeout),
+                None => clean_repo(&root, &scope, apply, verify_cmd),
+            };
+            Ok(match report {
+                Ok(report) => {
+                    // History is best effort: the cleanup has already succeeded.
+                    let _ = record_clean(&root, RunSource::Mcp, &report);
+                    tool_json(&report)
+                }
+                Err(err) => tool_error(&err.to_string()),
+            })
         }
         "repo_conventions" => {
             reject_unknown_keys(&args, &["root"])?;
@@ -477,17 +476,16 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
                     "Shell command execution via `command` is disabled by default. Restart the MCP server with `--allow-exec` to enable running verification commands.",
                 ));
             }
-            Ok(
-                match verify_workspace_with_timeout(
-                    &root,
-                    &scope,
-                    cmd.as_deref(),
-                    config.verify_timeout,
-                ) {
-                    Ok(res) => tool_json(&res),
-                    Err(err) => tool_error(&err.to_string()),
-                },
-            )
+            let result = match config.verify_timeout {
+                Some(timeout) => {
+                    verify_workspace_with_timeout(&root, &scope, cmd.as_deref(), timeout)
+                }
+                None => verify_workspace(&root, &scope, cmd.as_deref()),
+            };
+            Ok(match result {
+                Ok(res) => tool_json(&res),
+                Err(err) => tool_error(&err.to_string()),
+            })
         }
         _ => Err((-32602, format!("Unknown tool: {name}"))),
     }
@@ -838,5 +836,36 @@ mod tests {
                 .contains("--allow-exec")
         );
         assert_eq!(responses[5]["id"], "alive");
+    }
+
+    #[test]
+    fn verify_timeout_defaults_to_the_root_config_and_an_explicit_flag_wins() {
+        let dir =
+            std::env::temp_dir().join(format!("codechisel-mcp-timeout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".codechisel.toml"), "[verify]\ntimeout_secs = 1\n").unwrap();
+        std::fs::write(dir.join("a.js"), "export const a = 1;\n").unwrap();
+        let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"verify_changes","arguments":{
+            "paths": ["a.js"],
+            "command": "node -e \"setTimeout(() => {}, 2500)\"",
+        }}});
+        let run = |verify_timeout| {
+            let config = McpConfig {
+                allow_exec: true,
+                verify_timeout,
+                ..McpConfig::new(dir.clone())
+            };
+            let response = handle_payload(&call, &config).unwrap();
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        };
+
+        let from_config = run(None);
+        assert_eq!(from_config["timed_out"], true, "{from_config}");
+        let explicit = run(Some(Duration::from_secs(30)));
+        assert_eq!(explicit["passed"], true, "{explicit}");
+        assert!(explicit.get("timed_out").is_none(), "{explicit}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
