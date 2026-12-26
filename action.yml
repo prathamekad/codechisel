@@ -129,6 +129,18 @@ runs:
           case "$flag" in true | false) ;; *) echo "::error::boolean inputs must be true or false, got '$flag'"; exit 1 ;; esac
         done
 
+        # Reports quote scanned source (messages, diff context lines, file names), so a pull
+        # request could otherwise smuggle `::error ...` or `##[...]` workflow commands into the
+        # log. Command processing stays off while raw output prints.
+        print_raw() {
+          local token status=0
+          token="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          echo "::stop-commands::$token"
+          "$@" || status=$?
+          echo "::$token::"
+          return "$status"
+        }
+
         if [ -n "$CODECHISEL_BASE" ]; then
           scope=(--base "$CODECHISEL_BASE")
         else
@@ -168,9 +180,9 @@ runs:
         fi
 
         case "$INPUT_FORMAT" in
-          text) codechisel scan "${scope[@]}" ;;
-          json) cat "$out/scan.json" ;;
-          sarif) if [ -n "$sarif_path" ]; then cat "$sarif_path"; fi ;;
+          text) print_raw codechisel scan "${scope[@]}" ;;
+          json) print_raw cat "$out/scan.json" ;;
+          sarif) if [ -n "$sarif_path" ]; then print_raw cat "$sarif_path"; fi ;;
         esac
 
         failed=false
@@ -180,7 +192,7 @@ runs:
         else
           codechisel clean "${scope[@]}" --format json > "$out/clean.json"
           edits="$(jq '.total_edits' "$out/clean.json")"
-          jq -r '.files[].diff' "$out/clean.json"
+          print_raw jq -r '.files[].diff' "$out/clean.json"
           reason="$edits Tier 1 safe fix(es) are pending. Run \`codechisel clean --apply\` and commit the result."
           if [ "$edits" -gt 0 ]; then failed=true; fi
         fi

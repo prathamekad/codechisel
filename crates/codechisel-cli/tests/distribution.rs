@@ -356,6 +356,25 @@ fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_script
     ] {
         assert!(run.contains(annotation), "{annotation}");
     }
+    // Scanned source text must never be read as workflow commands.
+    assert!(
+        run.contains(r#"echo "::stop-commands::$token""#) && run.contains(r#"echo "::$token::""#)
+    );
+    for raw in [
+        r#"codechisel scan "${scope[@]}" ;;"#,
+        r#"cat "$out/scan.json""#,
+        r#"cat "$sarif_path""#,
+        r"jq -r '.files[].diff'",
+    ] {
+        let line = run
+            .lines()
+            .find(|l| l.contains(raw))
+            .unwrap_or_else(|| panic!("{raw}"));
+        assert!(
+            line.contains("print_raw "),
+            "unescaped report output: {line}"
+        );
+    }
     assert_cli_accepts("codechisel scan --base main --format json");
     assert_cli_accepts("codechisel clean --base main --format json");
     assert_cli_accepts("codechisel scan --all");
