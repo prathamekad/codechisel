@@ -14,10 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Oldest supported runtimes on Linux, current ones elsewhere.
+          # Supported runtimes on Linux, current ones elsewhere.
           - os: ubuntu-latest
-            node: "18"
-            python: "3.9"
+            node: "20"
+            python: "3.11"
           - os: macos-latest
             node: lts/*
             python: "3.x"
