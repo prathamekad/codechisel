@@ -50,7 +50,7 @@ def render(template: str, version: str, checksums: dict[str, str]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--version", required=True, help="release version or tag, e.g. v0.1.0")
+    parser.add_argument("--version", required=True, help="release version or tag, e.g. v1.0.0")
     parser.add_argument("--checksums", required=True, type=Path, help="path to SHA256SUMS.txt")
     parser.add_argument("--template", type=Path, default=TEMPLATE)
     parser.add_argument("--output", type=Path, help="write here instead of stdout")

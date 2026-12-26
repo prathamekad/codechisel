@@ -1,7 +1,7 @@
 {
   "name": "codechisel",
   "displayName": "CodeChisel",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "3-layer clean-coding bundle: always-on anti-slop writing rules, full-lifecycle codechisel Agent Skill, deterministic AST MCP server, and automatic diff-scoped Stop guard.",
   "repository": "https://github.com/prathamekad/codechisel",
   "suggestedPrompts": [

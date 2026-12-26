@@ -401,6 +401,20 @@ fn wrapper_packages_and_action_pin_the_workspace_version() {
         source("packages/pypi/codechisel_bin/__init__.py")
             .contains(&format!("__version__ = \"{version}\""))
     );
+    let plugin: Value = serde_json::from_str(&source("plugin/antigravity/plugin.json")).unwrap();
+    assert_eq!(plugin["version"], version.as_str());
+    let lock = source("Cargo.lock");
+    for krate in [
+        "codechisel-cli",
+        "codechisel-core",
+        "codechisel-mcp",
+        "codechisel-wasm",
+    ] {
+        assert!(
+            lock.contains(&format!("name = \"{krate}\"\nversion = \"{version}\"\n")),
+            "Cargo.lock pins a different {krate} version"
+        );
+    }
 }
 
 #[test]

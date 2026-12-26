@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codechisel"
-version = "0.1.0"
+version = "1.0.0"
 description = "Run the CodeChisel CLI and MCP server via uvx or pip: downloads the checksum-verified prebuilt binary from GitHub Releases."
 readme = "README.md"
 license = "MIT"

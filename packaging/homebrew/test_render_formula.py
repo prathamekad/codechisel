@@ -54,7 +54,7 @@ class RenderFormulaTests(unittest.TestCase):
             sums = Path(tmp, "SHA256SUMS.txt")
             output = Path(tmp, "codechisel.rb")
             sums.write_text(checksums_text(release_assets()), encoding="utf-8")
-            args = ["--version", "v0.1.0", "--checksums", str(sums), "--output", str(output)]
+            args = ["--version", "v1.0.0", "--checksums", str(sums), "--output", str(output)]
             self.assertEqual(render_formula.main(args), 0)
             self.assertIn("class Codechisel < Formula", output.read_text(encoding="utf-8"))
             sums.write_text("", encoding="utf-8")

@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 RELEASES = "https://github.com/prathamekad/codechisel/releases/download"
 CHECKSUMS = "SHA256SUMS.txt"

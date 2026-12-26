@@ -1,6 +1,6 @@
 {
   "name": "codechisel",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Run the CodeChisel CLI and MCP server via npx: downloads the checksum-verified prebuilt binary from GitHub Releases.",
   "license": "MIT",
   "repository": {
