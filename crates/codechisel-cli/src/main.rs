@@ -1,18 +1,22 @@
 mod dashboard;
 mod hook;
+mod sarif;
 mod stats;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use codechisel_core::config::{ChiselConfig, load_config};
 use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{
     CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
 };
 use codechisel_core::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
-use codechisel_core::{clean_repo_with_timeout, get_repo_conventions, scan_repo};
+use codechisel_core::{
+    clean_repo_with_config, get_repo_conventions_with_config, scan_repo_with_config,
+};
 use codechisel_mcp::McpConfig;
 use hook::{HookFormat, run_hook};
 use stats::{StatsArgs, run_stats};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -33,8 +37,9 @@ enum Commands {
     Scan {
         #[command(flatten)]
         scope: ScopeArgs,
-        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
-        format: OutputFormat,
+        /// `sarif` emits SARIF 2.1.0 for GitHub Code Scanning and other SARIF consumers.
+        #[arg(long, value_enum, default_value_t = ScanOutputFormat::Text)]
+        format: ScanOutputFormat,
         /// Exit with code 2 if any findings exist or any target file was skipped (parse/read errors).
         #[arg(long)]
         fail_on_findings: bool,
@@ -49,9 +54,10 @@ enum Commands {
         /// Optional test/typecheck command to run after --apply; auto-rolls back on failure.
         #[arg(long)]
         verify: Option<String>,
-        /// Timeout in seconds for --verify commands.
-        #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
-        verify_timeout: u64,
+        /// Timeout in seconds for --verify commands [default: `[verify] timeout_secs` from
+        /// the config, else 30].
+        #[arg(long)]
+        verify_timeout: Option<u64>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -59,6 +65,9 @@ enum Commands {
     Conventions {
         #[arg(long, default_value = ".")]
         root: PathBuf,
+        /// Config file to use instead of `<root>/.codechisel.toml`.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -110,6 +119,9 @@ struct ScopeArgs {
     /// Git base ref for diff scoping (e.g. `main`, `HEAD~1`). Defaults to uncommitted changes.
     #[arg(long)]
     base: Option<String>,
+    /// Config file to use instead of `<root>/.codechisel.toml`.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// Explicit files or directories inside --root to scan instead of git diff.
     paths: Vec<PathBuf>,
 }
@@ -118,6 +130,20 @@ struct ScopeArgs {
 enum OutputFormat {
     Text,
     Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ScanOutputFormat {
+    Text,
+    Json,
+    Sarif,
+}
+
+/// Prints the error so callers can return `ExitCode::FAILURE` before doing any work.
+fn load_cli_config(root: &Path, explicit: Option<&Path>) -> Option<ChiselConfig> {
+    load_config(root, explicit)
+        .inspect_err(|err| eprintln!("error: {err}"))
+        .ok()
 }
 
 fn resolve_scope(args: &ScopeArgs) -> ScanScope {
@@ -154,14 +180,21 @@ fn main() -> ExitCode {
             format,
             fail_on_findings,
         } => {
+            let Some(config) = load_cli_config(&scope.root, scope.config.as_deref()) else {
+                return ExitCode::FAILURE;
+            };
             let scan_scope = resolve_scope(&scope);
-            match scan_repo(&scope.root, &scan_scope) {
+            match scan_repo_with_config(&scope.root, &scan_scope, &config) {
                 Ok(report) => {
                     match format {
-                        OutputFormat::Json => {
+                        ScanOutputFormat::Json => {
                             println!("{}", serde_json::to_string_pretty(&report).unwrap());
                         }
-                        OutputFormat::Text => print_scan_report(&report),
+                        ScanOutputFormat::Sarif => {
+                            let log = sarif::build_sarif(&report, &scope.root);
+                            println!("{}", serde_json::to_string_pretty(&log).unwrap());
+                        }
+                        ScanOutputFormat::Text => print_scan_report(&report),
                     }
                     if fail_on_findings && (report.total_findings > 0 || report.files_skipped > 0) {
                         ExitCode::from(2)
@@ -187,13 +220,19 @@ fn main() -> ExitCode {
                     "note: --verify only runs with --apply; dry-run preview does not execute shell commands"
                 );
             }
+            let Some(config) = load_cli_config(&scope.root, scope.config.as_deref()) else {
+                return ExitCode::FAILURE;
+            };
+            let timeout =
+                verify_timeout.map_or_else(|| config.verify_timeout(), Duration::from_secs);
             let scan_scope = resolve_scope(&scope);
-            match clean_repo_with_timeout(
+            match clean_repo_with_config(
                 &scope.root,
                 &scan_scope,
                 apply,
                 verify.as_deref(),
-                Duration::from_secs(verify_timeout),
+                timeout,
+                &config,
             ) {
                 Ok(report) => {
                     // History is best effort: the cleanup has already succeeded.
@@ -217,21 +256,16 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Conventions { root, format } => match get_repo_conventions(&root) {
-            Ok(conv) => {
-                match format {
-                    OutputFormat::Json => {
-                        println!("{}", serde_json::to_string_pretty(&conv).unwrap());
-                    }
-                    OutputFormat::Text => print_conventions(&conv),
-                }
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        Commands::Conventions {
+            root,
+            config,
+            format,
+        } => {
+            let Some(config) = load_cli_config(&root, config.as_deref()) else {
+                return ExitCode::FAILURE;
+            };
+            run_conventions(&root, &config, format)
+        }
         Commands::Stats(args) => match run_stats(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -265,6 +299,21 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
     }
+}
+
+fn run_conventions(root: &Path, config: &ChiselConfig, format: OutputFormat) -> ExitCode {
+    let conv = match get_repo_conventions_with_config(root, config) {
+        Ok(conv) => conv,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&conv).unwrap()),
+        OutputFormat::Text => print_conventions(&conv),
+    }
+    ExitCode::SUCCESS
 }
 
 fn print_scan_report(report: &ScanReport) {
