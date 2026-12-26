@@ -271,6 +271,10 @@ pub fn clean_repo_with_config(
         if current == original {
             continue;
         }
+        if let Some(reason) = lone_carriage_return(&original) {
+            file_results.push(CleanFileResult::skipped(target.rel_path, true, reason));
+            continue;
+        }
 
         // Post-rewrite fail-closed safety gate: re-parse and verify public exports per file.
         // Skipped files never contaminate or roll back other cleanly verified files.
@@ -523,6 +527,19 @@ pub struct SnippetCleanResult {
     pub file: CleanFileResult,
 }
 
+/// Java, Kotlin, and Python end a line at a bare `\r`, but their tree-sitter grammars keep
+/// it inside a `//` or `#` comment, so code after it would look like comment text to every
+/// rule. Rewrites are refused for such files.
+fn lone_carriage_return(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let index =
+        (0..bytes.len()).find(|&i| bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n'))?;
+    let line = bytes[..index].iter().filter(|&&b| b == b'\n').count() + 1;
+    Some(format!(
+        "fail-closed: line {line} has a carriage return without a line feed, which compilers may read as a line break the parser does not see"
+    ))
+}
+
 /// In-memory equivalent of a dry-run `clean_repo` on one file, with the same passes and
 /// fail-closed gates but no repository utility index, filesystem, git, or processes.
 pub fn clean_source_snippet(
@@ -574,6 +591,10 @@ pub fn clean_source_snippet(
         current = next;
     }
     if current == source {
+        return Ok(result);
+    }
+    if let Some(reason) = lone_carriage_return(source) {
+        result.file.skipped_reason = Some(reason);
         return Ok(result);
     }
 
@@ -710,6 +731,84 @@ def get_user():
             "getUserId",
             &params
         ));
+    }
+
+    #[test]
+    fn emoji_stripping_never_turns_a_comment_into_a_directive_or_doc_comment() {
+        for (file, src, language) in [
+            (
+                "a.go",
+                "package p\n\n//🚀go:noinline\nfunc f() {}\n",
+                Language::Go,
+            ),
+            (
+                "e_test.go",
+                "package p\n\nfunc ExampleF() {\n\tprintln(1)\n\t// 🚀 Output: 1\n}\n",
+                Language::Go,
+            ),
+            (
+                "a.ts",
+                "// 🚀 @ts-ignore\nconst a: number = 1;\n",
+                Language::TypeScript,
+            ),
+            ("a.py", "x = 1\n# 🚀 type: ignore\n", Language::Python),
+            ("a.rs", "fn f() {\n    //🚀/ note\n}\n", Language::Rust),
+        ] {
+            let findings = analyze_source_snippet(file, src, language).unwrap();
+            assert!(
+                findings.iter().all(|f| f.rule_id != "comment/emoji-noise"),
+                "{file}: {findings:?}"
+            );
+        }
+        let control = analyze_source_snippet(
+            "b.go",
+            "package p\n\n// 🚀 Fetch the user\nfunc f() {}\n",
+            Language::Go,
+        )
+        .unwrap();
+        assert!(control.iter().any(|f| f.rule_id == "comment/emoji-noise"));
+    }
+
+    #[test]
+    fn lone_carriage_returns_fail_closed_before_any_rewrite() {
+        // javac ends the comment at `\r`, so `static` is live code that tree-sitter reads as
+        // comment text, and deleting the "narration" line would delete the modifier.
+        let java = "public class Cr {\n  // Initialize the counter\r  static\n  int count = 0;\n  // ==========\n}\n";
+        let python = "# Initialize the total\rtotal = 0\n\n# ==========\nprint(total)\n";
+        for (file, src, language) in [
+            ("Cr.java", java, Language::Java),
+            ("cr.py", python, Language::Python),
+        ] {
+            let result = clean_source_snippet(file, src, language).unwrap();
+            assert_eq!(result.cleaned, src, "{file}");
+            let reason = result.file.skipped_reason.unwrap_or_default();
+            assert!(reason.contains("carriage return"), "{file}: {reason}");
+        }
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("codechisel-lone-cr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("Cr.java"), java).unwrap();
+        let crlf = "// ==========\r\nexport const a = 1;\r\n";
+        fs::write(temp_dir.join("crlf.ts"), crlf).unwrap();
+        let report = clean_repo(&temp_dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(fs::read_to_string(temp_dir.join("Cr.java")).unwrap(), java);
+        let skipped = report.files.iter().find(|f| f.path == "Cr.java").unwrap();
+        assert!(
+            skipped
+                .skipped_reason
+                .as_deref()
+                .unwrap()
+                .contains("line 2"),
+            "{skipped:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(temp_dir.join("crlf.ts")).unwrap(),
+            "export const a = 1;\r\n",
+            "CRLF files still clean"
+        );
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

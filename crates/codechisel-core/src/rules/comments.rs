@@ -221,6 +221,15 @@ pub fn check_comments(
             if emoji == "✅" && has_adjacent_cross_emoji(line_no, &line_bodies) {
                 continue;
             }
+            if stripping_changes_comment_kind(
+                raw,
+                prefix_len,
+                emoji_byte_start,
+                emoji_byte_end,
+                &syntax,
+            ) {
+                continue;
+            }
             let edit_start = node.start_byte() + emoji_byte_start;
             let edit_end = node.start_byte() + emoji_byte_end;
             findings.push(Finding {
@@ -437,6 +446,26 @@ fn find_leading_decorative_emoji(
         }
     }
     None
+}
+
+/// Removing the emoji must leave an ordinary comment. `// 🚀 @ts-ignore` would become a live
+/// directive, and `//🚀/ x` or `#🚀!/bin/sh` would become a doc comment or a shebang.
+fn stripping_changes_comment_kind(
+    raw: &str,
+    prefix_len: usize,
+    emoji_start: usize,
+    emoji_end: usize,
+    syntax: &CommentSyntax,
+) -> bool {
+    let rest = &raw[emoji_end..];
+    if starts_with_any_ignore_case(rest.trim_start(), syntax.directive_prefixes) {
+        return true;
+    }
+    emoji_start == prefix_len
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_alphanumeric() && !c.is_whitespace())
 }
 
 fn next_non_empty_line(source: &str, from_byte: usize) -> Option<&str> {
