@@ -8,6 +8,7 @@ Standard library only.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import os
 import platform
@@ -81,13 +82,14 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
 
 
 def download(url: str) -> bytes:
-    check_url(url)
-    opener = urllib.request.build_opener(_CheckedRedirects())
-    request = urllib.request.Request(url, headers={"User-Agent": f"codechisel-pypi/{__version__}"})
     try:
+        check_url(url)
+        opener = urllib.request.build_opener(_CheckedRedirects())
+        request = urllib.request.Request(url, headers={"User-Agent": f"codechisel-pypi/{__version__}"})
         with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             data = response.read(MAX_DOWNLOAD_BYTES + 1)
-    except OSError as err:
+    # ValueError covers malformed URLs; HTTPException covers truncated bodies (IncompleteRead).
+    except (OSError, ValueError, http.client.HTTPException) as err:
         raise LauncherError(f"GET {url} failed: {err}") from err
     if len(data) > MAX_DOWNLOAD_BYTES:
         raise LauncherError(f"{url} is larger than {MAX_DOWNLOAD_BYTES} bytes")
@@ -183,7 +185,8 @@ def ensure_binary(
         return target
     base = (env.get("CODECHISEL_DOWNLOAD_BASE_URL") or f"{RELEASES}/v{__version__}").rstrip("/")
     print(f"codechisel: downloading v{__version__} ({asset})", file=sys.stderr)
-    sums = download(f"{base}/{CHECKSUMS}").decode("utf-8")
+    # A checksum list that is not UTF-8 simply has no matching entry.
+    sums = download(f"{base}/{CHECKSUMS}").decode("utf-8", errors="replace")
     archive = download(f"{base}/{asset}")
     verify_checksum(archive, sums, asset)
     install_binary(extract_binary(archive, asset, binary), target)
@@ -194,7 +197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     try:
         binary = ensure_binary()
-    except (LauncherError, OSError, tarfile.TarError, zipfile.BadZipFile) as err:
+    except (LauncherError, OSError, tarfile.TarError, zipfile.BadZipFile, NotImplementedError) as err:
         print(f"codechisel: {err}", file=sys.stderr)
         return 1
     try:

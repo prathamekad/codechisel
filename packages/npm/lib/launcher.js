@@ -136,8 +136,12 @@ async function ensureBinary({ env = process.env, platform = process.platform, ar
   }
   const base = (env.CODECHISEL_DOWNLOAD_BASE_URL || `${RELEASES}/v${version}`).replace(/\/+$/, '');
   process.stderr.write(`codechisel: downloading v${version} (${asset})\n`);
-  const [sums, archive] = await Promise.all([download(`${base}/${CHECKSUMS}`), download(`${base}/${asset}`)]);
-  verifyChecksum(archive, sums.toString('utf8'), asset);
+  // Sequential, so a failed checksum fetch never leaves the archive download running
+  // until it finishes or times out, and a release without this asset fails before it.
+  const sums = (await download(`${base}/${CHECKSUMS}`)).toString('utf8');
+  expectedDigest(sums, asset);
+  const archive = await download(`${base}/${asset}`);
+  verifyChecksum(archive, sums, asset);
   installBinary(extractBinary(archive, asset, binary), binPath);
   return binPath;
 }

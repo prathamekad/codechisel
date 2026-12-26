@@ -14,7 +14,7 @@ from pathlib import Path
 TEMPLATE = Path(__file__).with_name("codechisel.rb.tmpl")
 PLACEHOLDER = re.compile(r"\{\{(version|sha256:[^}]+)\}\}")
 CHECKSUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
-VERSION = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+VERSION = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 
 
 def parse_checksums(text: str) -> dict[str, str]:
@@ -29,7 +29,8 @@ def parse_checksums(text: str) -> dict[str, str]:
 def render(template: str, version: str, checksums: dict[str, str]) -> str:
     if version.startswith("v"):
         version = version[1:]
-    if not VERSION.match(version):
+    # fullmatch: `$` would also match before a trailing newline and split the formula.
+    if not VERSION.fullmatch(version):
         raise ValueError(f"not a release version: {version!r}")
 
     def substitute(match: re.Match) -> str:

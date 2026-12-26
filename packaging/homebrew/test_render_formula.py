@@ -44,7 +44,7 @@ class RenderFormulaTests(unittest.TestCase):
 
     def test_rejects_malformed_versions_and_ignores_malformed_lines(self):
         sums = render_formula.parse_checksums(checksums_text(release_assets()))
-        for bad in ["latest", "1.2", '1.2.3" ; system "id']:
+        for bad in ["latest", "1.2", '1.2.3" ; system "id', "1.2.3\n", "v1.2.3\n"]:
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "not a release version"):
                 render_formula.render(self.template, bad, sums)
         self.assertEqual(render_formula.parse_checksums("abc  x.tar.gz\n"), {})

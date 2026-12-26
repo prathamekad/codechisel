@@ -166,6 +166,18 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(launcher.LauncherError, "refusing to download over http"):
             launcher.ensure_binary(env, "linux", "x86_64")
 
+    def test_malformed_mirror_urls_and_checksum_lists_fail_without_a_traceback(self):
+        env = {**self.env, "CODECHISEL_DOWNLOAD_BASE_URL": "https://[::1"}
+        with self.assertRaisesRegex(launcher.LauncherError, "failed: Invalid IPv6 URL"):
+            launcher.ensure_binary(env, "linux", "x86_64")
+        asset = launcher.TARGETS[("linux", "x86_64")]
+        archive = tar_gz([("codechisel", BINARY, tarfile.REGTYPE)])
+        routes = {f"/{launcher.CHECKSUMS}": b"\xff\xfe not utf-8\n", f"/{asset}": archive}
+        with serve(routes) as (base, _):
+            env = {**self.env, "CODECHISEL_DOWNLOAD_BASE_URL": base}
+            with self.assertRaisesRegex(launcher.LauncherError, "no entry for"):
+                launcher.ensure_binary(env, "linux", "x86_64")
+
     def test_forwards_arguments_stdio_and_exit_code(self):
         script = "import sys, json; sys.stdout.write(sys.stdin.read()); print(json.dumps(sys.argv[1:])); sys.exit(7)"
         result = subprocess.run(

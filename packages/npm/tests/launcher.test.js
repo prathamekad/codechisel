@@ -85,6 +85,21 @@ for (const [label, listing] of [
   });
 }
 
+test('a failed or incomplete checksum list stops before the archive download starts', async () => {
+  const asset = TARGETS['linux-x64'];
+  const routes = releaseFiles(asset, tarGz([{ name: 'codechisel', data: BINARY }]), { listedAs: 'other.zip' });
+  const server = await serve(routes);
+  try {
+    const env = isolatedEnv({ CODECHISEL_DOWNLOAD_BASE_URL: server.base });
+    await assert.rejects(ensureBinary({ env, platform: 'linux', arch: 'x64' }), /no entry for/);
+    delete routes['/SHA256SUMS.txt'];
+    await assert.rejects(ensureBinary({ env, platform: 'linux', arch: 'x64' }), /SHA256SUMS\.txt failed with HTTP 404/);
+    assert.equal(server.hits[`/${asset}`], undefined);
+  } finally {
+    await server.close();
+  }
+});
+
 test('rejects archives with traversal paths, absolute paths, or links (Zip Slip)', () => {
   const evil = [
     ['tar traversal', 'x.tar.gz', tarGz([{ name: 'codechisel', data: BINARY }, { name: '../../evil', data: BINARY }])],
