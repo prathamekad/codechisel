@@ -12,6 +12,8 @@ pub enum Language {
     Python,
     Go,
     Rust,
+    Java,
+    Kotlin,
 }
 
 /// Languages whose code can call each other's utilities, so duplicate-utility
@@ -23,6 +25,8 @@ pub enum LanguageFamily {
     Python,
     Go,
     Rust,
+    /// Java and Kotlin call each other's code directly on the JVM.
+    Jvm,
 }
 
 impl Language {
@@ -41,6 +45,8 @@ impl Language {
             Self::Python => "python",
             Self::Go => "go",
             Self::Rust => "rust",
+            Self::Java => "java",
+            Self::Kotlin => "kotlin",
         }
     }
 
@@ -50,6 +56,7 @@ impl Language {
             Self::Python => LanguageFamily::Python,
             Self::Go => LanguageFamily::Go,
             Self::Rust => LanguageFamily::Rust,
+            Self::Java | Self::Kotlin => LanguageFamily::Jvm,
         }
     }
 

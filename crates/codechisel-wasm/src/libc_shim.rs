@@ -103,6 +103,12 @@ extern "C" fn iswalpha(wc: u32) -> c_int {
     c_int::from(char::from_u32(wc).is_some_and(char::is_alphabetic))
 }
 
+/// Needed by the Kotlin grammar's external scanner.
+#[unsafe(no_mangle)]
+extern "C" fn iswalnum(wc: u32) -> c_int {
+    c_int::from(char::from_u32(wc).is_some_and(char::is_alphanumeric))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn iswdigit(wc: u32) -> c_int {
     c_int::from(char::from_u32(wc).is_some_and(|c| c.is_ascii_digit()))

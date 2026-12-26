@@ -1,0 +1,932 @@
+use crate::lang::{
+    CommentSyntax, LanguageAdapter, field_text, find_declaration_line, node_text, normalize_sig,
+    signature_text, signature_text_until,
+};
+use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
+use crate::rules::{
+    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util,
+    has_descendant_kind, jvm_doc_prose, non_comment_named_children, noop_try_catch, parroting_doc,
+    parrots_signature, safe_fix, single_use_return_temp, span_covering, utility_map,
+};
+use std::collections::HashMap;
+use tree_sitter::Node;
+
+const COMMENTS: &[&str] = &["line_comment", "block_comment"];
+
+const KOTLIN_COMMENTS: CommentSyntax = CommentSyntax {
+    node_kinds: COMMENTS,
+    line_prefixes: &["//"],
+    block_delimiters: Some(("/*", "*/")),
+    block_line_prefix: Some("*"),
+    doc_prefixes: &["/**"],
+    directive_prefixes: JVM_DIRECTIVE_PREFIXES,
+    verbatim_markers: &[],
+};
+
+const KOTLIN_NESTING: NestingKinds = NestingKinds {
+    nesting: &[
+        "if_expression",
+        "for_statement",
+        "while_statement",
+        "do_while_statement",
+        "when_expression",
+        "try_expression",
+    ],
+    if_kind: "if_expression",
+    // Trailing lambdas (`forEach { ... }`, `apply { ... }`) read as nested control flow of
+    // the enclosing function, so only real function boundaries stop the measurement.
+    functions: &[
+        "function_declaration",
+        "anonymous_function",
+        "class_body",
+        "object_literal",
+    ],
+};
+
+/// Nodes whose statements are children without a `block` wrapper.
+const STATEMENT_LISTS: &[&str] = &["block", "lambda_literal", "source_file"];
+
+/// Parents of a `block` whose value is always discarded, so an `if` that ends the block
+/// is still only a statement.
+const UNIT_BLOCK_PARENTS: &[&str] = &[
+    "function_body",
+    "for_statement",
+    "while_statement",
+    "do_while_statement",
+    "anonymous_initializer",
+    "secondary_constructor",
+];
+
+const REDUNDANT_BOOL_RATIONALE: &str = "Comparison, logical, and type-check operators always yield a non-null `Boolean`, so returning the condition is identical to returning the literals, including after boxing.";
+
+pub struct KotlinAdapter;
+
+impl LanguageAdapter for KotlinAdapter {
+    fn language(&self) -> Language {
+        Language::Kotlin
+    }
+
+    fn tree_sitter_language(&self) -> tree_sitter::Language {
+        tree_sitter_kotlin_ng::LANGUAGE.into()
+    }
+
+    fn comment_syntax(&self) -> CommentSyntax {
+        KOTLIN_COMMENTS
+    }
+
+    fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
+        let mut exports = Vec::new();
+        collect_exports(source, root, "", true, &mut exports);
+        exports
+    }
+
+    fn check_rules(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        findings: &mut Vec<Finding>,
+    ) {
+        check_kotlin(file, source, root, existing_utils, findings);
+    }
+
+    fn fn_node_kinds(&self) -> &'static [&'static str] {
+        &["function_declaration"]
+    }
+
+    fn export_fn_kinds(&self) -> &'static [&'static str] {
+        &["fun"]
+    }
+
+    fn find_symbol_line(&self, source: &str, name: &str) -> Option<usize> {
+        find_declaration_line(source, "fun", name)
+    }
+}
+
+/// Where an expression sits, carried down the walk because `parent()` lookups are
+/// quadratic on long `else if` chains.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// Element of a statement list. `value_unused` is false for the last statement of a
+    /// lambda or of a block whose value flows somewhere.
+    Statement {
+        value_unused: bool,
+    },
+    /// Branch after `else`; inherits whether the chain head's value is unused.
+    ElseBranch {
+        head_value_unused: bool,
+    },
+    /// A `block` whose value is always discarded.
+    UnitBlock,
+    Other,
+}
+
+impl Slot {
+    /// `if` without `else` is only legal where its value is never used, so the empty
+    /// branch may only go when the whole chain is a plain statement.
+    fn allows_empty_else_removal(self) -> bool {
+        match self {
+            Slot::Statement { value_unused } => value_unused,
+            Slot::ElseBranch { head_value_unused } => head_value_unused,
+            Slot::UnitBlock | Slot::Other => false,
+        }
+    }
+}
+
+/// `if (cond) consequence else alternative`; the grammar only names the condition.
+struct IfParts<'a> {
+    cond: Node<'a>,
+    cons: Option<Node<'a>>,
+    alt: Option<Node<'a>>,
+}
+
+fn if_parts(node: Node<'_>) -> Option<IfParts<'_>> {
+    let cond = node.child_by_field_name("condition")?;
+    let mut parts = IfParts {
+        cond,
+        cons: None,
+        alt: None,
+    };
+    let mut after_else = false;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.start_byte() < cond.end_byte() || COMMENTS.contains(&child.kind()) {
+            continue;
+        }
+        if !child.is_named() {
+            after_else |= child.kind() == "else";
+            continue;
+        }
+        if after_else {
+            parts.alt = Some(child);
+            break;
+        }
+        parts.cons.get_or_insert(child);
+    }
+    Some(parts)
+}
+
+fn check_kotlin(
+    file: &str,
+    source: &str,
+    root: Node<'_>,
+    existing_utils: &[UtilitySymbol],
+    findings: &mut Vec<Finding>,
+) {
+    let util_map = utility_map(existing_utils, file);
+    let mut stack = vec![(root, Slot::Other)];
+    while let Some((node, slot)) = stack.pop() {
+        let kind = node.kind();
+        let parts = (kind == "if_expression").then(|| if_parts(node)).flatten();
+        if let Some(parts) = &parts {
+            if slot.allows_empty_else_removal() {
+                check_empty_else(file, source, parts, findings);
+            }
+            if matches!(slot, Slot::Statement { .. }) {
+                check_redundant_bool_if(file, source, node, parts, findings);
+            }
+        }
+        match kind {
+            "try_expression" => check_noop_try_catch(file, source, node, findings),
+            "function_declaration" => check_function(file, source, node, &util_map, findings),
+            _ => {}
+        }
+        if STATEMENT_LISTS.contains(&kind) {
+            check_statement_pairs(file, source, node, findings);
+        }
+        if matches!(kind, "source_file" | "class_body" | "enum_class_body") {
+            check_member_docs(file, source, node, findings);
+        }
+
+        let children = non_comment_named_children(node, COMMENTS);
+        let first = stack.len();
+        for (idx, &child) in children.iter().enumerate() {
+            let is_last = idx + 1 == children.len();
+            let child_slot = if parts
+                .as_ref()
+                .and_then(|p| p.alt)
+                .is_some_and(|alt| alt.id() == child.id())
+            {
+                Slot::ElseBranch {
+                    head_value_unused: slot.allows_empty_else_removal(),
+                }
+            } else if STATEMENT_LISTS.contains(&kind) {
+                Slot::Statement {
+                    value_unused: !is_last || matches!(slot, Slot::UnitBlock),
+                }
+            } else if child.kind() == "block" && UNIT_BLOCK_PARENTS.contains(&kind) {
+                Slot::UnitBlock
+            } else {
+                Slot::Other
+            };
+            stack.push((child, child_slot));
+        }
+        stack[first..].reverse();
+    }
+}
+
+fn check_function(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    util_map: &HashMap<&str, &UtilitySymbol>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(name) = field_text(node, "name", source) else {
+        return;
+    };
+    if let Some(body) = child_of_kind(node, "function_body") {
+        check_deep_nesting(file, node, &name, body, &KOTLIN_NESTING, findings);
+    }
+    // An override implements a contract, so it cannot be replaced by a shared helper.
+    if !has_modifier(node, source, "override") {
+        check_reinvented_util(file, node, &name, util_map, findings);
+    }
+}
+
+fn child_of_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor).find(|c| c.kind() == kind)
+}
+
+fn has_modifier(decl: Node<'_>, source: &str, keyword: &str) -> bool {
+    let Some(modifiers) = child_of_kind(decl, "modifiers") else {
+        return false;
+    };
+    let mut cursor = modifiers.walk();
+    modifiers
+        .named_children(&mut cursor)
+        .filter(|m| m.kind() != "annotation")
+        .any(|m| node_text(m, source).trim() == keyword)
+}
+
+fn is_bool_literal(node: Node<'_>, source: &str) -> Option<bool> {
+    if !matches!(node.kind(), "identifier" | "boolean_literal") {
+        return None;
+    }
+    match node_text(node, source) {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = node.named_child(0) else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
+/// Only operators whose result is always a non-null `Boolean` qualify. A bare property
+/// or call could have the platform type `Boolean!` from Java, which `return flag` would
+/// pass through as null to a nullable or `Any` return type.
+fn is_provable_bool(cond: Node<'_>, source: &str) -> bool {
+    let node = unwrap_parens(cond);
+    let operator = || {
+        node.child_by_field_name("operator")
+            .map(|op| node_text(op, source))
+    };
+    match node.kind() {
+        "is_expression" => true,
+        "binary_expression" => matches!(
+            operator(),
+            Some("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+        ),
+        "unary_expression" => operator() == Some("!"),
+        _ => is_bool_literal(node, source).is_some(),
+    }
+}
+
+/// `return true` without a label, so it leaves the same function as `return <cond>`.
+fn return_bool(stmt: Node<'_>, source: &str) -> Option<bool> {
+    if stmt.kind() != "return_expression"
+        || stmt.child_by_field_name("label").is_some()
+        || stmt.named_child_count() != 1
+    {
+        return None;
+    }
+    is_bool_literal(stmt.named_child(0)?, source)
+}
+
+fn branch_return_bool(branch: Node<'_>, source: &str) -> Option<bool> {
+    if branch.kind() != "block" {
+        return return_bool(branch, source);
+    }
+    match non_comment_named_children(branch, COMMENTS)[..] {
+        [stmt] => return_bool(stmt, source),
+        _ => None,
+    }
+}
+
+fn bool_return(source: &str, cond: Node<'_>, value: bool) -> Option<String> {
+    if !is_provable_bool(cond, source) {
+        return None;
+    }
+    let text = node_text(unwrap_parens(cond), source).trim();
+    if text.contains(['\n', '\r']) {
+        return None;
+    }
+    Some(if value {
+        format!("return {text}")
+    } else {
+        format!("return !({text})")
+    })
+}
+
+/// Tier 1 Safe: `if (<cond>) { return true } else { return false }` becomes
+/// `return <cond>`. Both forms have type `Nothing`, so any statement position is fine;
+/// `else if` members, labeled returns, comments, and multi-line conditions are skipped.
+fn check_redundant_bool_if(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parts: &IfParts<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let (Some(cons), Some(alt)) = (parts.cons, parts.alt) else {
+        return;
+    };
+    let (Some(then_bool), Some(else_bool)) = (
+        branch_return_bool(cons, source),
+        branch_return_bool(alt, source),
+    ) else {
+        return;
+    };
+    if then_bool == else_bool || has_descendant_kind(node, COMMENTS) {
+        return;
+    }
+    let Some(replacement) = bool_return(source, parts.cond, then_bool) else {
+        return;
+    };
+    findings.push(safe_fix(
+        "expr/redundant-bool",
+        file,
+        Span::from_node(node),
+        (node.start_byte(), node.end_byte()),
+        replacement.clone(),
+        format!("Simplify redundant boolean if/else to `{replacement}`."),
+        REDUNDANT_BOOL_RATIONALE,
+    ));
+}
+
+/// Tier 1 Safe: drop an empty `else {}` after a braced branch when the `if` is a plain
+/// statement. A braced consequence keeps the next line from joining the `if`.
+fn check_empty_else(file: &str, source: &str, parts: &IfParts<'_>, findings: &mut Vec<Finding>) {
+    let (Some(cons), Some(alt)) = (parts.cons, parts.alt) else {
+        return;
+    };
+    if cons.kind() != "block" || alt.kind() != "block" || alt.named_child_count() > 0 {
+        return;
+    }
+    let gap_has_comment = source
+        .get(cons.end_byte()..alt.start_byte())
+        .is_none_or(|gap| gap.contains("//") || gap.contains("/*"));
+    if gap_has_comment {
+        return;
+    }
+    findings.push(safe_fix(
+        "syntax/empty-block",
+        file,
+        Span::from_node(alt),
+        (cons.end_byte(), alt.end_byte()),
+        String::new(),
+        "Remove empty `else {}` block.".to_string(),
+        "An empty else branch has no runtime effect.",
+    ));
+}
+
+/// Adjacent statement pairs: `if (c) return true` + `return false` (Tier 1) and
+/// `val x = expr` + `return x` (Tier 2).
+fn check_statement_pairs(file: &str, source: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
+    let stmts = non_comment_named_children(list, COMMENTS);
+    for pair in stmts.windows(2) {
+        let (first, second) = (pair[0], pair[1]);
+        match first.kind() {
+            "if_expression" => check_redundant_bool_tail(file, source, first, second, findings),
+            "property_declaration" => check_return_temp(file, source, first, second, findings),
+            _ => {}
+        }
+    }
+}
+
+fn check_redundant_bool_tail(
+    file: &str,
+    source: &str,
+    if_expr: Node<'_>,
+    ret: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(parts) = if_parts(if_expr) else {
+        return;
+    };
+    let Some(cons) = parts.cons.filter(|_| parts.alt.is_none()) else {
+        return;
+    };
+    let (Some(then_bool), Some(after_bool)) =
+        (branch_return_bool(cons, source), return_bool(ret, source))
+    else {
+        return;
+    };
+    if then_bool == after_bool || has_descendant_kind(if_expr, COMMENTS) {
+        return;
+    }
+    // The merged rewrite deletes everything between the two statements.
+    let gap_is_blank = source
+        .get(if_expr.end_byte()..ret.start_byte())
+        .is_some_and(|gap| gap.chars().all(|c| c.is_whitespace() || c == ';'));
+    if !gap_is_blank {
+        return;
+    }
+    let Some(replacement) = bool_return(source, parts.cond, then_bool) else {
+        return;
+    };
+    findings.push(safe_fix(
+        "expr/redundant-bool",
+        file,
+        span_covering(if_expr, ret),
+        (if_expr.start_byte(), ret.end_byte()),
+        replacement.clone(),
+        format!("Simplify redundant boolean if/return to `{replacement}`."),
+        REDUNDANT_BOOL_RATIONALE,
+    ));
+}
+
+/// Tier 2 Diagnostic: `val x = expr` directly followed by `return x`.
+fn check_return_temp(
+    file: &str,
+    source: &str,
+    decl: Node<'_>,
+    ret: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    if ret.kind() != "return_expression"
+        || ret.child_by_field_name("label").is_some()
+        || child_of_kind(decl, "property_delegate").is_some()
+    {
+        return;
+    }
+    let mut cursor = decl.walk();
+    let has_initializer = decl.children(&mut cursor).any(|c| c.kind() == "=");
+    let name = child_of_kind(decl, "variable_declaration").and_then(|v| v.named_child(0));
+    let (Some(name), Some(returned)) = (name, ret.named_child(0)) else {
+        return;
+    };
+    let name = node_text(name, source);
+    if has_initializer && returned.kind() == "identifier" && node_text(returned, source) == name {
+        findings.push(single_use_return_temp(file, decl, name));
+    }
+}
+
+/// Tier 2 Diagnostic: `try { ... } catch (e: E) { throw e }` with a single catch and no
+/// `finally`. `try` is an expression, so unwrapping by hand may change its value.
+fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if child_of_kind(node, "finally_block").is_some() {
+        return;
+    }
+    let mut cursor = node.walk();
+    let catches: Vec<Node<'_>> = node
+        .named_children(&mut cursor)
+        .filter(|c| c.kind() == "catch_block")
+        .collect();
+    let [catch] = catches[..] else {
+        return;
+    };
+    let (Some(param), Some(body)) = (
+        child_of_kind(catch, "identifier"),
+        child_of_kind(catch, "block"),
+    ) else {
+        return;
+    };
+    if has_descendant_kind(body, COMMENTS) {
+        return;
+    }
+    let [throw] = non_comment_named_children(body, COMMENTS)[..] else {
+        return;
+    };
+    let rethrows_param = throw.kind() == "throw_expression"
+        && throw.named_child(0).is_some_and(|thrown| {
+            thrown.kind() == "identifier" && node_text(thrown, source) == node_text(param, source)
+        });
+    if rethrows_param {
+        findings.push(noop_try_catch(file, node));
+    }
+}
+
+/// Tier 2 Diagnostic: KDoc on a function that only restates its signature.
+fn check_member_docs(file: &str, source: &str, body: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut cursor = body.walk();
+    let mut previous: Option<Node<'_>> = None;
+    for member in body.named_children(&mut cursor) {
+        let doc = previous.replace(member);
+        if member.kind() != "function_declaration" {
+            continue;
+        }
+        let Some(doc) = doc.filter(|d| d.kind() == "block_comment") else {
+            continue;
+        };
+        let (Some(prose), Some(name)) = (
+            jvm_doc_prose(node_text(doc, source)),
+            field_text(member, "name", source),
+        ) else {
+            continue;
+        };
+        let params = param_names(member, source);
+        if parrots_signature(&prose, &name, &params) {
+            findings.push(parroting_doc(file, Span::from_node(doc), &name));
+        }
+    }
+}
+
+fn param_names(decl: Node<'_>, source: &str) -> Vec<String> {
+    let Some(params) = child_of_kind(decl, "function_value_parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = params.walk();
+    params
+        .named_children(&mut cursor)
+        .filter(|p| p.kind() == "parameter")
+        .filter_map(|p| child_of_kind(p, "identifier"))
+        .map(|name| node_text(name, source).to_string())
+        .collect()
+}
+
+fn is_visible(decl: Node<'_>, source: &str) -> bool {
+    let Some(modifiers) = child_of_kind(decl, "modifiers") else {
+        return true;
+    };
+    let mut cursor = modifiers.walk();
+    !modifiers
+        .named_children(&mut cursor)
+        .filter(|m| m.kind() == "visibility_modifier")
+        .any(|m| matches!(node_text(m, source).trim(), "private" | "internal"))
+}
+
+fn has_keyword(node: Node<'_>, keyword: &str) -> bool {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .any(|c| !c.is_named() && c.kind() == keyword)
+}
+
+/// Declarations without `private` or `internal`. Top-level and `object` functions are
+/// kind `fun` so the utility index can offer them; class members are `method`.
+/// Signatures stop where a body starts, so cleanups inside bodies never read as API changes.
+fn collect_exports(
+    source: &str,
+    container: Node<'_>,
+    owner: &str,
+    static_scope: bool,
+    out: &mut Vec<ExportSignature>,
+) {
+    let mut cursor = container.walk();
+    for decl in container.named_children(&mut cursor) {
+        let kind = decl.kind();
+        if kind == "enum_entry" {
+            if let Some(name) = child_of_kind(decl, "identifier") {
+                let name = node_text(name, source).to_string();
+                out.push(ExportSignature {
+                    kind: "enum entry".to_string(),
+                    signature: format!("{owner}.{name}"),
+                    name,
+                });
+            }
+            continue;
+        }
+        if !is_visible(decl, source) {
+            continue;
+        }
+        match kind {
+            "function_declaration" => {
+                let name = field_text(decl, "name", source).unwrap_or_default();
+                let end = child_of_kind(decl, "function_body")
+                    .map_or(decl.end_byte(), |b| b.start_byte());
+                let mut signature = signature_text_until(decl, end, source, COMMENTS);
+                if !owner.is_empty() {
+                    signature = format!("{owner}: {signature}");
+                }
+                out.push(ExportSignature {
+                    kind: if static_scope { "fun" } else { "method" }.to_string(),
+                    name,
+                    signature,
+                });
+            }
+            "class_declaration" | "object_declaration" | "companion_object" => {
+                let name = field_text(decl, "name", source).unwrap_or_else(|| "Companion".into());
+                let qualified = if owner.is_empty() {
+                    name
+                } else {
+                    format!("{owner}.{name}")
+                };
+                let body = child_of_kind(decl, "class_body")
+                    .or_else(|| child_of_kind(decl, "enum_class_body"));
+                let end = body.map_or(decl.end_byte(), |b| b.start_byte());
+                let decl_kind = match kind {
+                    "class_declaration" if has_keyword(decl, "interface") => "interface",
+                    "class_declaration" => "class",
+                    _ => "object",
+                };
+                out.push(ExportSignature {
+                    kind: decl_kind.to_string(),
+                    name: qualified.clone(),
+                    signature: signature_text_until(decl, end, source, COMMENTS),
+                });
+                if let Some(body) = body {
+                    collect_exports(source, body, &qualified, decl_kind == "object", out);
+                }
+            }
+            "type_alias" => {
+                let name = field_text(decl, "type", source).unwrap_or_default();
+                out.push(ExportSignature {
+                    kind: "typealias".to_string(),
+                    name,
+                    signature: normalize_sig(&signature_text(decl, source, COMMENTS)),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analyze_source_snippet;
+    use crate::lang::{extract_public_exports, parse_source};
+    use crate::model::{Finding, Language};
+    use crate::rewrite::apply_non_overlapping_edits;
+
+    fn findings(src: &str) -> Vec<Finding> {
+        let parsed = parse_source(src, Language::Kotlin).unwrap();
+        assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+        analyze_source_snippet("src/App.kt", src, Language::Kotlin).unwrap()
+    }
+
+    fn rules(src: &str) -> Vec<String> {
+        findings(src).into_iter().map(|f| f.rule_id).collect()
+    }
+
+    fn cleaned(src: &str) -> String {
+        let edits: Vec<_> = findings(src).into_iter().filter_map(|f| f.edit).collect();
+        let (out, _) = apply_non_overlapping_edits(src, &edits);
+        let reparsed = parse_source(&out, Language::Kotlin).unwrap();
+        assert_eq!(
+            reparsed.parse_errors, 0,
+            "cleaned output must parse:\n{out}"
+        );
+        out
+    }
+
+    #[test]
+    fn rewrites_provable_boolean_returns() {
+        let src = "\
+fun a(x: Int, y: Int): Boolean {
+    if (x > y && y != 0) {
+        return true
+    } else {
+        return false
+    }
+}
+
+fun b(o: Any): Any {
+    if (o is String) return false
+    return true
+}
+
+fun c(f: Boolean): Boolean {
+    if (!f) return true else return false
+}
+";
+        let out = cleaned(src);
+        assert!(out.contains("    return x > y && y != 0\n}"), "{out}");
+        assert!(out.contains("    return !(o is String)\n}"), "{out}");
+        assert!(out.contains("    return !f\n}"), "{out}");
+        assert!(
+            findings(&out).is_empty(),
+            "second pass must be clean:\n{out}"
+        );
+    }
+
+    #[test]
+    fn keeps_boolean_branches_that_are_not_provable() {
+        let cases = [
+            // A Java getter may return a nullable platform `Boolean!`.
+            "fun f(o: java.util.concurrent.atomic.AtomicBoolean): Any? {\n    if (o.get()) {\n        return true\n    } else {\n        return false\n    }\n}\n",
+            // A labeled return leaves the lambda, not the function.
+            "fun f(xs: List<Int>): Boolean = xs.any {\n    if (it > 0) return@any true else return@any false\n}\n",
+            "fun f(x: Int): Boolean {\n    if (x > 0) {\n        // positive inputs are always accepted\n        return true\n    } else {\n        return false\n    }\n}\n",
+            "fun f(x: Int): Boolean {\n    if (x > 0) {\n        return true\n    } else if (x < -5) {\n        return true\n    } else {\n        return false\n    }\n}\n",
+            "fun f(x: Int, xs: List<Int>): Boolean {\n    if (x in xs) return true\n    return false\n}\n",
+        ];
+        for src in cases {
+            assert!(
+                !rules(src).contains(&"expr/redundant-bool".to_string()),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn removes_empty_else_only_where_the_if_is_a_statement() {
+        let src = "\
+fun f(a: Boolean, b: Boolean) {
+    if (a) {
+        run()
+    } else {
+    }
+    if (a) {
+        run()
+    } else if (b) {
+        run()
+    } else {}
+    for (i in 0..2) {
+        if (a) { run() } else { }
+    }
+}
+
+fun run() {}
+";
+        let out = cleaned(src);
+        assert!(
+            !out.contains("else {}") && !out.contains("else { }"),
+            "{out}"
+        );
+        assert!(!out.contains("} else {\n    }"), "{out}");
+        assert!(out.contains("} else if (b) {"), "{out}");
+
+        // Each of these uses the `if` as a value, where dropping `else` does not compile.
+        let values = [
+            "fun f(a: Boolean): Any {\n    val x = if (a) { 1 } else { }\n    return x\n}\n",
+            "fun f(a: Boolean) = run { if (a) { 1 } else { } }\n",
+            "fun f(a: Boolean, n: Int) {\n    when (n) {\n        1 -> if (a) { g() } else { }\n    }\n}\n\nfun g() {}\n",
+            "fun f(a: Boolean, b: Boolean): Any {\n    val x = if (a) {\n        if (b) { 1 } else { }\n    } else {\n        2\n    }\n    return x\n}\n",
+            "fun f(a: Boolean): Any {\n    return if (a) { 1 } else { }\n}\n",
+        ];
+        for src in values {
+            assert!(
+                !rules(src).contains(&"syntax/empty-block".to_string()),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn comment_rules_preserve_kdoc_and_tool_directives() {
+        let src = "\
+// ==========
+/** 🚀 Fast path. See [Other]. */
+@Suppress(\"UNUSED_PARAMETER\")
+fun f(x: Int): Int {
+    //noinspection SpellCheckingInspection
+    // ktlint-disable no-wildcard-imports
+    // language=SQL
+    // Initialize the counter
+    val count = 0
+    // 🚀 Compute the value
+    return count + x
+}
+";
+        let out = cleaned(src);
+        for kept in [
+            "/** 🚀 Fast path. See [Other]. */",
+            "@Suppress(\"UNUSED_PARAMETER\")",
+            "//noinspection SpellCheckingInspection",
+            "// ktlint-disable no-wildcard-imports",
+            "// language=SQL",
+            // Part of a comment paragraph, so it is not standalone narration.
+            "// Initialize the counter",
+        ] {
+            assert!(out.contains(kept), "lost {kept:?}:\n{out}");
+        }
+        assert!(out.contains("    // Compute the value\n"), "{out}");
+        assert!(!out.contains("=========="), "{out}");
+    }
+
+    #[test]
+    fn diagnostics_cover_docs_temps_try_and_nesting() {
+        let src = "\
+/**
+ * Is adult.
+ *
+ * @param age the age
+ * @return the is adult result
+ */
+fun isAdult(age: Int): Boolean {
+    val adult = age >= 18
+    return adult
+}
+
+/**
+ * Loads the user.
+ *
+ * @throws java.io.IOException when the disk fails
+ */
+fun loadUser() {
+    try {
+        read()
+    } catch (e: java.io.IOException) {
+        throw e
+    }
+}
+
+fun read() {}
+
+fun deep(xs: List<Int>): Int {
+    var a = 0
+    for (x in xs) {
+        xs.forEach {
+            if (it > x) {
+                when (it) {
+                    1 -> if (a >= 0) a++
+                }
+            }
+        }
+    }
+    return a
+}
+";
+        let found = findings(src);
+        let ids: Vec<&str> = found.iter().map(|f| f.rule_id.as_str()).collect();
+        assert_eq!(
+            ids.iter()
+                .filter(|r| **r == "docs/parroting-docstring")
+                .count(),
+            1,
+            "@throws keeps the second KDoc: {ids:?}"
+        );
+        for rule in [
+            "expr/single-use-return-temp",
+            "control/noop-try-catch",
+            "complexity/deep-nesting",
+        ] {
+            assert!(ids.contains(&rule), "{rule}: {ids:?}");
+        }
+        assert!(
+            found.iter().all(|f| f.edit.is_none()),
+            "diagnostics never edit"
+        );
+    }
+
+    #[test]
+    fn exports_skip_private_and_internal_declarations() {
+        let src = "\
+package p
+
+fun slugify(s: String): String = s.lowercase()
+private fun hidden() {}
+internal fun moduleOnly() {}
+class Api(val name: String) : Base() {
+    fun run(): Int { return 1 }
+    private fun secret() {}
+    companion object {
+        fun create(): Api = Api(\"x\")
+    }
+}
+// tree-sitter-kotlin-ng rejects a one-line `object { ... }` followed by a declaration.
+object Registry {
+    fun lookup(key: String): Int = 0
+}
+interface Shape {
+    fun area(): Double
+}
+enum class Mode { FAST, SLOW }
+typealias Name = String
+private class Internal {
+    fun exposed() {}
+}
+";
+        let parsed = parse_source(src, Language::Kotlin).unwrap();
+        assert_eq!(parsed.parse_errors, 0);
+        let exports = extract_public_exports(src, &parsed.tree, Language::Kotlin);
+        let names: Vec<(&str, &str)> = exports
+            .iter()
+            .map(|e| (e.kind.as_str(), e.name.as_str()))
+            .collect();
+        for expected in [
+            ("fun", "slugify"),
+            ("class", "Api"),
+            ("method", "run"),
+            ("object", "Api.Companion"),
+            ("fun", "create"),
+            ("object", "Registry"),
+            ("fun", "lookup"),
+            ("interface", "Shape"),
+            ("method", "area"),
+            ("class", "Mode"),
+            ("enum entry", "FAST"),
+            ("typealias", "Name"),
+        ] {
+            assert!(names.contains(&expected), "{expected:?} missing: {names:?}");
+        }
+        for hidden in ["hidden", "moduleOnly", "secret", "Internal", "exposed"] {
+            assert!(
+                names.iter().all(|(_, n)| *n != hidden),
+                "{hidden} leaked: {names:?}"
+            );
+        }
+        let slug = exports.iter().find(|e| e.name == "slugify").unwrap();
+        assert_eq!(slug.signature, "fun slugify(s: String): String");
+    }
+}

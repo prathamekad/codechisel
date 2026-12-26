@@ -1,5 +1,7 @@
 pub mod comments;
 pub mod go_rules;
+pub mod java_rules;
+pub mod kotlin_rules;
 pub mod py_rules;
 pub mod rust_rules;
 pub mod ts_rules;
@@ -369,10 +371,19 @@ pub(crate) fn measure_nesting(body: Node<'_>, kinds: &NestingKinds) -> usize {
         max_depth = max_depth.max(next_depth);
 
         let alternative = node.child_by_field_name("alternative");
-        for child in node.named_children(&mut cursor) {
+        // Grammars without an `alternative` field (Kotlin) mark the branch with an `else` token.
+        let mut after_else = false;
+        for child in node.children(&mut cursor) {
+            if !child.is_named() {
+                after_else = child.kind() == "else";
+                continue;
+            }
             let chained = child.kind() == kinds.if_kind
-                && (kind == "else_clause" || alternative.is_some_and(|alt| alt.id() == child.id()));
+                && (kind == "else_clause"
+                    || after_else
+                    || alternative.is_some_and(|alt| alt.id() == child.id()));
             stack.push((child, next_depth, chained));
+            after_else = false;
         }
     }
     max_depth
@@ -479,4 +490,69 @@ pub(crate) fn parroting_doc(file: &str, span: Span, fn_name: &str) -> Finding {
         format!("Doc comment for `{fn_name}` merely repeats its name and parameter names."),
         "Boilerplate doc comments that restate the signature add clutter and go stale quickly.",
     )
+}
+
+pub(crate) fn noop_try_catch(file: &str, try_node: Node<'_>) -> Finding {
+    diagnostic(
+        "control/noop-try-catch",
+        Severity::Medium,
+        file,
+        Span::from_node(try_node),
+        "No-op try/catch only rethrows the caught error unchanged.".to_string(),
+        "Catching an error solely to rethrow it adds nesting; unwrap manually after confirming scoping and surrounding control flow.",
+    )
+}
+
+/// Comment bodies that IDEs, linters, and formatters on the JVM read as instructions.
+pub(crate) const JVM_DIRECTIVE_PREFIXES: &[&str] = &[
+    "noinspection",
+    "@formatter:",
+    "@suppress",
+    "checkstyle:",
+    "nosonar",
+    "nopmd",
+    "language=",
+    "$non-nls",
+    "spotless:",
+    "ktlint",
+    "detekt",
+    "lint:",
+    "region",
+    "endregion",
+    "<editor-fold",
+    "</editor-fold",
+];
+
+/// Javadoc / KDoc markers that carry information beyond the signature: links, thrown
+/// exceptions, cross references, deprecation, samples, and visibility suppression.
+const DOC_PRESERVE_MARKERS: &[&str] = &[
+    "{@link",
+    "{@inheritdoc",
+    "{@code",
+    "@see",
+    "@throws",
+    "@exception",
+    "@deprecated",
+    "@since",
+    "@sample",
+    "@suppress",
+    "@implnote",
+    "@apinote",
+    "[",
+];
+
+/// Prose of a `/** ... */` comment without its delimiters and leading `*`, or `None`
+/// when the comment holds a marker that makes it worth keeping regardless of wording.
+pub(crate) fn jvm_doc_prose(raw: &str) -> Option<String> {
+    let body = raw.strip_prefix("/**")?.strip_suffix("*/")?;
+    let lower = body.to_ascii_lowercase();
+    if DOC_PRESERVE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return None;
+    }
+    let lines: Vec<&str> = body
+        .lines()
+        .map(|line| line.trim().trim_start_matches('*').trim())
+        .filter(|line| !line.is_empty())
+        .collect();
+    Some(lines.join("\n"))
 }

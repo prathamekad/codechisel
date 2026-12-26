@@ -1,6 +1,8 @@
 use crate::error::{ChiselError, Result};
 use crate::model::{ExportSignature, Finding, Language, UtilitySymbol};
 use crate::rules::go_rules::GoAdapter;
+use crate::rules::java_rules::JavaAdapter;
+use crate::rules::kotlin_rules::KotlinAdapter;
 use crate::rules::rust_rules::RustAdapter;
 use crate::rules::{py_rules, ts_rules};
 use std::collections::BTreeSet;
@@ -87,6 +89,14 @@ static REGISTRY: &[Registration] = &[
     Registration {
         extensions: &["rs"],
         adapter: &RustAdapter,
+    },
+    Registration {
+        extensions: &["java"],
+        adapter: &JavaAdapter,
+    },
+    Registration {
+        extensions: &["kt", "kts"],
+        adapter: &KotlinAdapter,
     },
 ];
 
@@ -590,6 +600,8 @@ mod tests {
             Language::Python,
             Language::Go,
             Language::Rust,
+            Language::Java,
+            Language::Kotlin,
         ];
         for language in all {
             // Fails to compile when a variant is added, so `all` cannot silently fall behind.
@@ -600,7 +612,9 @@ mod tests {
                 | Language::Jsx
                 | Language::Python
                 | Language::Go
-                | Language::Rust => {}
+                | Language::Rust
+                | Language::Java
+                | Language::Kotlin => {}
             }
         }
         all.to_vec()
