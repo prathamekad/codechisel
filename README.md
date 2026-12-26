@@ -66,11 +66,15 @@ export function parseAge(raw: string): number {
 
 ---
 
-## Supported Languages (v0.1)
+## Supported Languages
 
 - TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`)
 - JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`)
 - Python (`.py`, `.pyi`)
+- Go (`.go`)
+- Rust (`.rs`)
+- Java (`.java`)
+- Kotlin (`.kt`, `.kts`)
 
 ---
 
@@ -115,6 +119,45 @@ codechisel conventions
 codechisel stats
 codechisel stats --html --open
 ```
+
+---
+
+## Configuration (`.codechisel.toml`)
+
+`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). Without the file, nothing changes. Every key is optional:
+
+```toml
+# Globs relative to --root, excluded in addition to .gitignore. A matching directory
+# excludes everything below it.
+ignore = ["generated/**", "**/*.pb.ts"]
+
+[rules]
+"comment/narration" = "off"          # never report
+"expr/redundant-bool" = "diagnostic" # report, never auto-fix
+# Tier 2 diagnostics can never be set to "safe".
+
+[thresholds]
+deep_nesting = 4      # 2..=12
+max_clean_passes = 5  # 1..=20
+
+[verify]
+timeout_secs = 120    # an explicit --verify-timeout wins
+
+[profile]
+utility_dirs = ["utils", "helpers", "common", "shared"]
+```
+
+An invalid file (bad TOML, unknown key or rule ID, out-of-range value, or a diagnostic promoted to `"safe"`) stops the command with exit code 1 and names the file and key. `codechisel hook` is the exception: it still prints `{}` so agents are never blocked.
+
+---
+
+## GitHub Code Scanning (SARIF)
+
+```bash
+codechisel scan --base origin/main --format sarif --fail-on-findings > codechisel.sarif
+```
+
+The output is SARIF 2.1.0 with artifact URIs relative to `--root`, so run it from the repository root for Code Scanning. `--fail-on-findings` still exits with code 2 and writes the full log to stdout; skipped files set `executionSuccessful` to `false` and appear as tool notifications.
 
 ---
 
@@ -218,7 +261,7 @@ CodeChisel works **proactively while agents write code** as well as reactively o
 - `expr/redundant-bool`: Python rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
 - `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family
 - `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once
-- `complexity/deep-nesting`: Control-flow nesting depth >= 4
+- `complexity/deep-nesting`: Control-flow nesting depth >= 4 (`[thresholds] deep_nesting`)
 - `docs/parroting-docstring`: JSDoc / Python docstring merely echoing function and parameter names
 - `expr/single-use-return-temp`: Untyped temporary assigned and immediately returned on the next line
 
