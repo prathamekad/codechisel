@@ -678,6 +678,41 @@ def get_user():
     }
 
     #[test]
+    fn parroting_docs_may_name_camel_case_parameters_verbatim() {
+        for (file, src, language) in [
+            (
+                "users.ts",
+                "/**\n * Gets the user.\n * @param userId - The user id\n */\nexport function getUser(userId: string) {\n  return db.find(userId);\n}\n",
+                Language::TypeScript,
+            ),
+            (
+                "Users.java",
+                "class Users {\n    /**\n     * Finds the user.\n     *\n     * @param userId the user id\n     */\n    public static Object findUser(String userId) {\n        return null;\n    }\n}\n",
+                Language::Java,
+            ),
+            (
+                "Session.kt",
+                "/**\n * Is expired.\n *\n * @param ageSeconds the age seconds\n * @return the is expired result\n */\nfun isExpired(ageSeconds: Long): Boolean {\n    return ageSeconds > 3600\n}\n",
+                Language::Kotlin,
+            ),
+        ] {
+            let findings = analyze_source_snippet(file, src, language).unwrap();
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.rule_id == "docs/parroting-docstring"),
+                "{file}: {findings:?}"
+            );
+        }
+        let params = ["userId".to_string()];
+        assert!(!rules::is_parroting_docstring(
+            "Returns the user id, or zero for guests.",
+            "getUserId",
+            &params
+        ));
+    }
+
+    #[test]
     fn empty_scope_skips_utility_indexing() {
         let root = workspace_root();
         profiler::INDEX_CALLS.set(0);

@@ -167,9 +167,16 @@ pub fn is_parroting_docstring(doc_text: &str, fn_name: &str, param_names: &[Stri
         return false;
     }
 
-    let mut known_words = split_identifier_words(fn_name);
-    for p in param_names {
-        known_words.extend(split_identifier_words(p));
+    let mut known_words = Vec::new();
+    for name in std::iter::once(fn_name).chain(param_names.iter().map(String::as_str)) {
+        known_words.extend(split_identifier_words(name));
+        // Doc tokens split only on non-letters, so `@param userId` yields `userid`.
+        let joined: String = name
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        known_words.push(joined);
     }
 
     const STOP_WORDS: &[&str] = &[
@@ -188,6 +195,8 @@ pub fn is_parroting_docstring(doc_text: &str, fn_name: &str, param_names: &[Stri
         }
         let echoes_known = known_words.iter().any(|k| {
             k == &word
+                // Third-person verbs echo short names: `Gets` for `get`, `Sets` for `set`.
+                || word.strip_suffix('s') == Some(k.as_str())
                 || (k.len() >= 4 && word.starts_with(k.as_str()))
                 || (word.len() >= 4 && k.starts_with(word.as_str()))
         });
