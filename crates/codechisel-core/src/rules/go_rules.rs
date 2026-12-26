@@ -170,9 +170,12 @@ fn rebinds_bool_constants(root: Node<'_>, source: &str) -> bool {
             "identifier" | "type_identifier" => {
                 matches!(node_text(node, source), "true" | "false")
             }
-            "short_var_declaration" | "range_clause" => node
+            "short_var_declaration" | "range_clause" | "receive_statement" => node
                 .child_by_field_name("left")
                 .is_some_and(|left| has_descendant_kind(left, &["true", "false"])),
+            "type_switch_statement" => node
+                .child_by_field_name("alias")
+                .is_some_and(|alias| has_descendant_kind(alias, &["true", "false"])),
             _ => false,
         };
         if rebinds {
@@ -821,6 +824,19 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn rebinding_true_or_false_in_select_or_type_switch_blocks_the_rewrite() {
+        for src in [
+            "package p\n\nfunc f(ch chan bool, x int) bool {\n\tselect {\n\tcase true := <-ch:\n\t\tif x > 0 {\n\t\t\treturn true\n\t\t}\n\t\treturn false\n\t}\n\treturn false\n}\n",
+            "package p\n\nfunc f(v any, x int) bool {\n\tswitch true := v.(type) {\n\tcase bool:\n\t\tif x > 0 {\n\t\t\treturn true\n\t\t} else {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn false\n}\n",
+        ] {
+            assert!(
+                !rules(src).contains(&"expr/redundant-bool".to_string()),
+                "{src}"
+            );
+        }
     }
 
     #[test]
