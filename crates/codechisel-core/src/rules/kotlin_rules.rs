@@ -76,7 +76,7 @@ impl LanguageAdapter for KotlinAdapter {
 
     fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
         let mut exports = Vec::new();
-        collect_exports(source, root, "", true, &mut exports);
+        collect_exports(source, root, &mut exports);
         exports
     }
 
@@ -287,17 +287,28 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
 /// pass through as null to a nullable or `Any` return type.
 fn is_provable_bool(cond: Node<'_>, source: &str) -> bool {
     let node = unwrap_parens(cond);
-    let operator = || {
-        node.child_by_field_name("operator")
+    let operator_of = |n: Node<'_>| {
+        n.child_by_field_name("operator")
             .map(|op| node_text(op, source))
     };
     match node.kind() {
         "is_expression" => true,
+        // tree-sitter-kotlin-ng parses the generic call `read<Boolean>("k")` as
+        // `(read < Boolean) > ("k")`. Kotlin comparisons do not chain, so that shape is
+        // always a call and its result may be a nullable or platform `Boolean`.
+        "binary_expression"
+            if operator_of(node) == Some(">")
+                && node.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "binary_expression" && operator_of(left) == Some("<")
+                }) =>
+        {
+            false
+        }
         "binary_expression" => matches!(
-            operator(),
+            operator_of(node),
             Some("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||")
         ),
-        "unary_expression" => operator() == Some("!"),
+        "unary_expression" => operator_of(node) == Some("!"),
         _ => is_bool_literal(node, source).is_some(),
     }
 }
@@ -575,11 +586,21 @@ fn has_keyword(node: Node<'_>, keyword: &str) -> bool {
 /// Declarations without `private` or `internal`. Top-level and `object` functions are
 /// kind `fun` so the utility index can offer them; class members are `method`.
 /// Signatures stop where a body starts, so cleanups inside bodies never read as API changes.
-fn collect_exports(
+/// Nested class bodies are queued rather than recursed into, so deep nesting cannot
+/// overflow the stack.
+fn collect_exports(source: &str, root: Node<'_>, out: &mut Vec<ExportSignature>) {
+    let mut pending = vec![(root, String::new(), true)];
+    while let Some((container, owner, static_scope)) = pending.pop() {
+        collect_body_exports(source, container, &owner, static_scope, &mut pending, out);
+    }
+}
+
+fn collect_body_exports<'a>(
     source: &str,
-    container: Node<'_>,
+    container: Node<'a>,
     owner: &str,
     static_scope: bool,
+    pending: &mut Vec<(Node<'a>, String, bool)>,
     out: &mut Vec<ExportSignature>,
 ) {
     let mut cursor = container.walk();
@@ -635,7 +656,7 @@ fn collect_exports(
                     signature: signature_text_until(decl, end, source, COMMENTS),
                 });
                 if let Some(body) = body {
-                    collect_exports(source, body, &qualified, decl_kind == "object", out);
+                    pending.push((body, qualified, decl_kind == "object"));
                 }
             }
             "type_alias" => {
@@ -677,6 +698,51 @@ mod tests {
             "cleaned output must parse:\n{out}"
         );
         out
+    }
+
+    #[test]
+    fn generic_calls_are_not_provable_booleans() {
+        // tree-sitter-kotlin-ng reads `read<Boolean>("debug")` as `(read < Boolean) > ("debug")`.
+        let src = "\
+fun debugFlag(): Any? {
+    if (read<Boolean>(\"debug\")) return true else return false
+}
+
+fun tail(x: Any): Any {
+    if (isA<String>(x)) return true
+    return false
+}
+
+fun lambda(): Any {
+    if (enabled<Feature> { it.on }) return true else return false
+}
+";
+        assert!(
+            !rules(src).contains(&"expr/redundant-bool".to_string()),
+            "{:?}",
+            findings(src)
+        );
+        let out = cleaned(
+            "fun f(a: Int, b: Int, c: Int): Boolean {\n    if (a < b && b > c) return true else return false\n}\n",
+        );
+        assert!(out.contains("return a < b && b > c"), "{out}");
+    }
+
+    #[test]
+    fn deeply_nested_classes_do_not_overflow_the_stack() {
+        let depth = 5_000;
+        let src = format!(
+            "{}fun f(x: Int): Boolean {{ if (x > 0) return true else return false }}\n{}",
+            (0..depth)
+                .map(|i| format!("class C{i} {{\n"))
+                .collect::<String>(),
+            "}\n".repeat(depth)
+        );
+        let parsed = parse_source(&src, Language::Kotlin).unwrap();
+        assert_eq!(parsed.parse_errors, 0);
+        let exports = extract_public_exports(&src, &parsed.tree, Language::Kotlin);
+        assert_eq!(exports.len(), depth + 1);
+        assert!(rules(&src).contains(&"expr/redundant-bool".to_string()));
     }
 
     #[test]

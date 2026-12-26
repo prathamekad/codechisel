@@ -71,7 +71,7 @@ impl LanguageAdapter for JavaAdapter {
 
     fn extract_public_exports(&self, source: &str, root: Node<'_>) -> Vec<ExportSignature> {
         let mut exports = Vec::new();
-        collect_exports(source, root, "", false, &mut exports);
+        collect_exports(source, root, &mut exports);
         exports
     }
 
@@ -540,11 +540,21 @@ fn param_names(decl: Node<'_>, source: &str) -> Vec<String> {
 
 /// Public and protected types and members (interface members are implicitly public).
 /// Signatures stop where a body starts, so cleanups inside bodies never read as API changes.
-fn collect_exports(
+/// Nested type bodies are queued rather than recursed into, so deep nesting cannot
+/// overflow the stack.
+fn collect_exports(source: &str, root: Node<'_>, out: &mut Vec<ExportSignature>) {
+    let mut pending = vec![(root, String::new(), false)];
+    while let Some((container, owner, in_interface)) = pending.pop() {
+        collect_body_exports(source, container, &owner, in_interface, &mut pending, out);
+    }
+}
+
+fn collect_body_exports<'a>(
     source: &str,
-    container: Node<'_>,
+    container: Node<'a>,
     owner: &str,
     in_interface: bool,
+    pending: &mut Vec<(Node<'a>, String, bool)>,
     out: &mut Vec<ExportSignature>,
 ) {
     let visible = |decl: Node<'_>| {
@@ -558,7 +568,7 @@ fn collect_exports(
     for decl in container.named_children(&mut cursor) {
         let kind = decl.kind();
         if kind == "enum_body_declarations" {
-            collect_exports(source, decl, owner, false, out);
+            pending.push((decl, owner.to_string(), false));
             continue;
         }
         if kind == "enum_constant" {
@@ -614,7 +624,7 @@ fn collect_exports(
                 kind,
                 "interface_declaration" | "annotation_type_declaration"
             );
-            collect_exports(source, body, &qualified, interface_like, out);
+            pending.push((body, qualified, interface_like));
         }
     }
 }
@@ -649,6 +659,23 @@ mod tests {
 
     fn class(body: &str) -> String {
         format!("class A {{\n{body}\n}}\n")
+    }
+
+    #[test]
+    fn deeply_nested_public_types_do_not_overflow_the_stack() {
+        let depth = 5_000;
+        let src = format!(
+            "{}public static boolean f(int x) {{ if (x > 0) {{ return true; }} else {{ return false; }} }}\n{}",
+            (0..depth)
+                .map(|i| format!("public class C{i} {{\n"))
+                .collect::<String>(),
+            "}\n".repeat(depth)
+        );
+        let parsed = parse_source(&src, Language::Java).unwrap();
+        assert_eq!(parsed.parse_errors, 0);
+        let exports = extract_public_exports(&src, &parsed.tree, Language::Java);
+        assert_eq!(exports.len(), depth + 1);
+        assert!(rules(&src).contains(&"expr/redundant-bool".to_string()));
     }
 
     #[test]
