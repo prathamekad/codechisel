@@ -226,6 +226,44 @@ fn assert_cli_accepts(command: &str) {
 
 #[test]
 fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
+    use codechisel_core::model::Language;
+    // pre-commit `identify` tags and the extensions each one matches.
+    let tag_extensions = [
+        ("ts", &["ts", "mts", "cts"][..]),
+        ("tsx", &["tsx"]),
+        ("javascript", &["js", "mjs", "cjs"]),
+        ("jsx", &["jsx"]),
+        ("python", &["py"]),
+        ("go", &["go"]),
+        ("rust", &["rs"]),
+        ("java", &["java"]),
+        ("kotlin", &["kt", "kts"]),
+    ];
+    let mut covered = Vec::new();
+    for (tag, extensions) in tag_extensions {
+        for ext in extensions {
+            let language = Language::from_path(Path::new(&format!("file.{ext}")))
+                .unwrap_or_else(|| panic!("`{tag}` matches .{ext}, which the engine skips"));
+            if !covered.contains(&language) {
+                covered.push(language);
+            }
+        }
+    }
+    for language in [
+        Language::TypeScript,
+        Language::Tsx,
+        Language::JavaScript,
+        Language::Jsx,
+        Language::Python,
+        Language::Go,
+        Language::Rust,
+        Language::Java,
+        Language::Kotlin,
+    ] {
+        assert!(covered.contains(&language), "no hook tag for {language:?}");
+    }
+    let expected_tags: Vec<&str> = tag_extensions.iter().map(|(tag, _)| *tag).collect();
+
     let hooks = yaml(".pre-commit-hooks.yaml");
     let hooks = hooks.as_vec().unwrap();
     let ids: Vec<&str> = hooks.iter().map(|h| h["id"].as_str().unwrap()).collect();
@@ -242,7 +280,22 @@ fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
             .iter()
             .map(|t| t.as_str().unwrap())
             .collect();
-        assert_eq!(types, ["ts", "tsx", "javascript", "jsx", "python"]);
+        assert_eq!(types, expected_tags);
+        let description = hook["description"].as_str().unwrap();
+        for name in [
+            "TypeScript",
+            "JavaScript",
+            "Python",
+            "Go",
+            "Rust",
+            "Java",
+            "Kotlin",
+        ] {
+            assert!(
+                description.contains(name),
+                "{entry}: description omits {name}"
+            );
+        }
         assert_cli_accepts(&format!("{entry} src/app.ts"));
     }
 }
