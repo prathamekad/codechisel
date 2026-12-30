@@ -206,18 +206,11 @@ fn check_function(
     if let Some(body) = node.child_by_field_name("body") {
         check_deep_nesting(file, node, &name, body, &JAVA_NESTING, findings);
     }
-    // An override implements a contract, so it cannot be replaced by a shared helper.
-    if node.kind() == "method_declaration" && !modifiers_text(node, source).contains("@Override") {
+    // Instance methods belong to their type and may implement a contract, so only static
+    // methods can be replaced by a shared helper.
+    if has_modifier(node, "static") {
         check_reinvented_util(file, node, &name, util_map, findings);
     }
-}
-
-fn modifiers_text<'a>(decl: Node<'_>, source: &'a str) -> &'a str {
-    let mut cursor = decl.walk();
-    decl.children(&mut cursor)
-        .find(|child| child.kind() == "modifiers")
-        .map(|m| node_text(m, source))
-        .unwrap_or("")
 }
 
 fn has_modifier(decl: Node<'_>, keyword: &str) -> bool {
@@ -365,16 +358,34 @@ fn check_empty_else(file: &str, source: &str, node: Node<'_>, findings: &mut Vec
 /// `T x = expr; return x;` (Tier 2).
 fn check_statement_pairs(file: &str, source: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
     let stmts = non_comment_named_children(list, COMMENTS);
+    let mut in_guard_ladder = false;
     for pair in stmts.windows(2) {
         let (first, second) = (pair[0], pair[1]);
         match first.kind() {
-            "if_statement" => check_redundant_bool_tail(file, source, first, second, findings),
+            "if_statement" if !in_guard_ladder => {
+                check_redundant_bool_tail(file, source, first, second, findings);
+            }
             "local_variable_declaration" => {
                 check_return_temp(file, source, first, second, findings);
             }
             _ => {}
         }
+        in_guard_ladder = match first.kind() {
+            "local_variable_declaration" => in_guard_ladder,
+            _ => is_bool_guard(first),
+        };
     }
+}
+
+/// A guard ladder (`equals()`, multi-step predicates) reads best with every rung alike, so
+/// its last `if`/`return` pair is left alone. A ladder starts at a boolean guard and continues
+/// through further guards and local declarations (such as casts) between them; any other statement ends it.
+fn is_bool_guard(stmt: Node<'_>) -> bool {
+    stmt.kind() == "if_statement"
+        && stmt.child_by_field_name("alternative").is_none()
+        && stmt
+            .child_by_field_name("consequence")
+            .is_some_and(|cons| branch_return_bool(cons).is_some())
 }
 
 fn check_redundant_bool_tail(
@@ -697,6 +708,63 @@ mod tests {
             findings(&out).is_empty(),
             "second pass must be clean:\n{out}"
         );
+    }
+
+    #[test]
+    fn guard_ladders_keep_their_last_rung() {
+        let src = class(
+            "    int a, b;\n    @Override\n    public boolean equals(Object o) {\n        if (this == o) return true;\n        if (!(o instanceof A)) return false;\n        if (a != ((A) o).a) return false;\n        // compared last because it is the slowest\n        if (b != ((A) o).b) return false;\n        return true;\n    }\n    boolean braced(int x, int y) {\n        if (x < 0) {\n            return true;\n        }\n        if (y > 0) {\n            return true;\n        }\n        return false;\n    }",
+        );
+        assert!(findings(&src).is_empty(), "{:?}", findings(&src));
+    }
+
+    #[test]
+    fn locals_between_guards_continue_the_ladder() {
+        let src = class(
+            "    int a;\n    @Override\n    public boolean equals(Object other) {\n        if (!(other instanceof A)) return false;\n        A o = (A) other;\n        if (a != o.a) return false;\n        return true;\n    }",
+        );
+        assert!(findings(&src).is_empty(), "{:?}", findings(&src));
+    }
+
+    #[test]
+    fn unrelated_work_ends_the_ladder() {
+        for work in [
+            "        run();\n",
+            "        run();\n        int b = a;\n",
+            "        for (int i = 0; i < a; i++) run();\n",
+            "        if (a < 5) run();\n",
+        ] {
+            let body = |tail: &str| {
+                class(&format!(
+                    "    boolean f(int a) {{\n        if (a < 0) return false;\n{work}        {tail}\n    }}"
+                ))
+            };
+            assert_eq!(
+                cleaned(&body("if (a == 3) return true;\n        return false;")),
+                body("return a == 3;")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_preceding_boolean_guard_protects_the_tail() {
+        for before in [
+            "",
+            "        run();\n",
+            "        if (a < 0) run();\n",
+            "        if (a < 0) throw new IllegalArgumentException();\n",
+            "        if (a < 0) return false; else run();\n",
+        ] {
+            let body = |tail: &str| {
+                class(&format!(
+                    "    boolean f(int a) {{\n{before}        {tail}\n    }}"
+                ))
+            };
+            assert_eq!(
+                cleaned(&body("if (a == 3) return true;\n        return false;")),
+                body("return a == 3;")
+            );
+        }
     }
 
     #[test]

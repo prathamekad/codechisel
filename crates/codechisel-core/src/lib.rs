@@ -91,6 +91,7 @@ pub fn scan_repo_with_config(
                 language: target.language,
                 status: FileStatus::SkippedReadError,
                 parse_errors: 0,
+                parse_error_span: None,
                 findings: Vec::new(),
             });
             continue;
@@ -104,6 +105,7 @@ pub fn scan_repo_with_config(
                 language: target.language,
                 status: FileStatus::SkippedParseError,
                 parse_errors: parsed.parse_errors,
+                parse_error_span: parsed.first_error,
                 findings: Vec::new(),
             });
             continue;
@@ -136,6 +138,7 @@ pub fn scan_repo_with_config(
             language: target.language,
             status: FileStatus::Scanned,
             parse_errors: 0,
+            parse_error_span: None,
             findings,
         });
     }

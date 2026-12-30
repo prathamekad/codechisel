@@ -1,9 +1,11 @@
+pub mod catalog;
 pub mod comments;
 pub mod go_rules;
 pub mod java_rules;
 pub mod kotlin_rules;
 pub mod py_rules;
 pub mod rust_rules;
+pub mod suppressions;
 pub mod ts_rules;
 
 use crate::lang::{adapter_for, node_text};
@@ -102,6 +104,7 @@ pub fn analyze_tree_with_options(
             )
         };
     adapter_for(language).check_rules(file, source, root, &same_family, &mut findings);
+    suppressions::filter_suppressed(source, root, language, &mut findings);
 
     findings.sort_by_key(|f| (f.span.start_byte, f.span.end_byte, f.rule_id.clone()));
     findings

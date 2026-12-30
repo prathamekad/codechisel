@@ -175,8 +175,9 @@ fn check_kotlin(
     findings: &mut Vec<Finding>,
 ) {
     let util_map = utility_map(existing_utils, file);
-    let mut stack = vec![(root, Slot::Other)];
-    while let Some((node, slot)) = stack.pop() {
+    // The flag tells functions callable without an instance from class members.
+    let mut stack = vec![(root, Slot::Other, true)];
+    while let Some((node, slot, static_scope)) = stack.pop() {
         let kind = node.kind();
         let parts = (kind == "if_expression").then(|| if_parts(node)).flatten();
         if let Some(parts) = &parts {
@@ -189,7 +190,9 @@ fn check_kotlin(
         }
         match kind {
             "try_expression" => check_noop_try_catch(file, source, node, findings),
-            "function_declaration" => check_function(file, source, node, &util_map, findings),
+            "function_declaration" => {
+                check_function(file, source, node, static_scope, &util_map, findings);
+            }
             _ => {}
         }
         if STATEMENT_LISTS.contains(&kind) {
@@ -199,6 +202,11 @@ fn check_kotlin(
             check_member_docs(file, source, node, findings);
         }
 
+        let child_static_scope = match kind {
+            "source_file" | "object_declaration" | "companion_object" => true,
+            "class_declaration" | "object_literal" => false,
+            _ => static_scope,
+        };
         let children = non_comment_named_children(node, COMMENTS);
         let first = stack.len();
         for (idx, &child) in children.iter().enumerate() {
@@ -220,7 +228,7 @@ fn check_kotlin(
             } else {
                 Slot::Other
             };
-            stack.push((child, child_slot));
+            stack.push((child, child_slot, child_static_scope));
         }
         stack[first..].reverse();
     }
@@ -230,6 +238,7 @@ fn check_function(
     file: &str,
     source: &str,
     node: Node<'_>,
+    static_scope: bool,
     util_map: &HashMap<&str, &UtilitySymbol>,
     findings: &mut Vec<Finding>,
 ) {
@@ -239,8 +248,12 @@ fn check_function(
     if let Some(body) = child_of_kind(node, "function_body") {
         check_deep_nesting(file, node, &name, body, &KOTLIN_NESTING, findings);
     }
-    // An override implements a contract, so it cannot be replaced by a shared helper.
-    if !has_modifier(node, source, "override") {
+    // Instance methods belong to their type, and `override`, `expect`, and `actual` functions
+    // are bound to a matching declaration, so none can be replaced by a shared helper.
+    let bound_to_contract = ["override", "expect", "actual"]
+        .iter()
+        .any(|keyword| has_modifier(node, source, keyword));
+    if static_scope && !bound_to_contract {
         check_reinvented_util(file, node, &name, util_map, findings);
     }
 }
@@ -415,14 +428,34 @@ fn check_empty_else(file: &str, source: &str, parts: &IfParts<'_>, findings: &mu
 /// `val x = expr` + `return x` (Tier 2).
 fn check_statement_pairs(file: &str, source: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
     let stmts = non_comment_named_children(list, COMMENTS);
+    let mut in_guard_ladder = false;
     for pair in stmts.windows(2) {
         let (first, second) = (pair[0], pair[1]);
         match first.kind() {
-            "if_expression" => check_redundant_bool_tail(file, source, first, second, findings),
+            "if_expression" if !in_guard_ladder => {
+                check_redundant_bool_tail(file, source, first, second, findings);
+            }
             "property_declaration" => check_return_temp(file, source, first, second, findings),
             _ => {}
         }
+        in_guard_ladder = match first.kind() {
+            "property_declaration" => in_guard_ladder,
+            _ => is_bool_guard(first, source),
+        };
     }
+}
+
+/// A guard ladder (`equals()`, multi-step predicates) reads best with every rung alike, so
+/// its last `if`/`return` pair is left alone. A ladder starts at a boolean guard and continues
+/// through further guards and local declarations (such as casts) between them; any other statement ends it.
+fn is_bool_guard(stmt: Node<'_>, source: &str) -> bool {
+    stmt.kind() == "if_expression"
+        && if_parts(stmt).is_some_and(|parts| {
+            parts.alt.is_none()
+                && parts
+                    .cons
+                    .is_some_and(|cons| branch_return_bool(cons, source).is_some())
+        })
 }
 
 fn check_redundant_bool_tail(
@@ -773,6 +806,87 @@ fun c(f: Boolean): Boolean {
             findings(&out).is_empty(),
             "second pass must be clean:\n{out}"
         );
+    }
+
+    #[test]
+    fn guard_ladders_keep_their_last_rung() {
+        let src = "\
+class P(val a: Int, val b: Int) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is P) return false
+        if (a != other.a) return false
+        // compared last because it is the slowest
+        if (b != other.b) return false
+        return true
+    }
+}
+
+fun braced(a: Int, b: Int): Boolean {
+    if (a < 0) {
+        return true
+    }
+    if (b > 0) {
+        return true
+    }
+    return false
+}
+";
+        assert!(findings(src).is_empty(), "{:?}", findings(src));
+    }
+
+    #[test]
+    fn locals_between_guards_continue_the_ladder() {
+        let src = "\
+class Foo(val a: Int) {
+    override fun equals(other: Any?): Boolean {
+        if (other !is Foo) return false
+        val o = other as Foo
+        if (a != o.a) return false
+        return true
+    }
+}
+";
+        assert!(findings(src).is_empty(), "{:?}", findings(src));
+    }
+
+    #[test]
+    fn unrelated_work_ends_the_ladder() {
+        for work in [
+            "    println(a)\n",
+            "    println(a)\n    val b = a\n",
+            "    for (i in 0..a) println(i)\n",
+            "    if (a < 5) println(a)\n",
+        ] {
+            let body = |tail: &str| {
+                format!(
+                    "fun f(a: Int): Boolean {{\n    if (a < 0) return false\n{work}    {tail}\n}}\n"
+                )
+            };
+            assert_eq!(
+                cleaned(&body("if (a == 3) return true\n    return false")),
+                body("return a == 3")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_preceding_boolean_guard_protects_the_tail() {
+        for before in [
+            "",
+            "    println(a)\n",
+            "    if (a < 0) println(a)\n",
+            "    if (a < 0) throw IllegalArgumentException()\n",
+            "    if (a < 0) return false else println(a)\n",
+        ] {
+            let src = format!(
+                "fun f(a: Int): Boolean {{\n{before}    if (a == 3) return true\n    return false\n}}\n"
+            );
+            assert_eq!(
+                cleaned(&src),
+                format!("fun f(a: Int): Boolean {{\n{before}    return a == 3\n}}\n")
+            );
+        }
     }
 
     #[test]

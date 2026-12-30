@@ -2,8 +2,9 @@ use crate::config::{IgnoreMatcher, ProfileConfig};
 use crate::diff::walk_directory_with_ignore;
 use crate::error::{ChiselError, Result};
 use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_source};
-use crate::model::{RepoConventions, TargetFile, UtilitySymbol};
+use crate::model::{Language, LanguageFamily, RepoConventions, TargetFile, UtilitySymbol};
 use crate::rules::normalize_symbol_name;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use tree_sitter::Node;
@@ -13,6 +14,82 @@ const MAX_PROFILE_FILES: usize = 400;
 /// Path words that mark a module as a shared utility when `[profile] utility_dirs` is unset.
 pub const DEFAULT_UTILITY_DIRS: &[&str] =
     &["util", "utils", "helper", "helpers", "common", "shared"];
+
+/// Entry points, lifecycle hooks, and CRUD verbs that say nothing about what a helper does, so
+/// two functions sharing one are not duplicates. Compared without word separators, which also
+/// covers `hashCode` and `isEmpty`.
+const GENERIC_NAMES: &[&str] = &[
+    "main",
+    "init",
+    "setup",
+    "teardown",
+    "run",
+    "handler",
+    "index",
+    "render",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "head",
+    "options",
+    "clear",
+    "load",
+    "save",
+    "build",
+    "parse",
+    "encode",
+    "decode",
+    "update",
+    "search",
+    "select",
+    "next",
+    "reset",
+    "close",
+    "start",
+    "stop",
+    "open",
+    "read",
+    "write",
+    "copy",
+    "clone",
+    "create",
+    "remove",
+    "insert",
+    "apply",
+    "fetch",
+    "send",
+    "publish",
+    "dispatch",
+    "install",
+    "register",
+    "lookup",
+    "extract",
+    "consume",
+    "record",
+    "snapshot",
+    "forget",
+    "equals",
+    "hashcode",
+    "tostring",
+    "compareto",
+    "dispose",
+    "destroy",
+    "flush",
+    "sync",
+    "ping",
+    "poll",
+    "push",
+    "pop",
+    "peek",
+    "contains",
+    "size",
+    "count",
+    "length",
+    "empty",
+    "isempty",
+];
 
 /// Profiles repository coding conventions and indexes existing exported utility
 /// functions so AI agents can match the repo's real human style and avoid reinventing helpers.
@@ -150,10 +227,18 @@ pub fn index_repo_utilities_with(
 }
 
 fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec<UtilitySymbol> {
+    let default_dirs = is_default_utility_dirs(utility_dirs);
     let mut utils = Vec::new();
     for target in files
         .iter()
-        .filter(|target| is_utility_module_path(&target.rel_path, utility_dirs))
+        .filter(|target| {
+            is_utility_module_path(
+                &target.rel_path,
+                target.language,
+                utility_dirs,
+                default_dirs,
+            )
+        })
         .take(MAX_PROFILE_FILES)
     {
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
@@ -166,27 +251,15 @@ fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec
             continue;
         }
         let adapter = adapter_for(target.language);
+        let mut seen = HashSet::new();
         for exp in extract_public_exports(&source, &parsed.tree, target.language) {
             if adapter.export_fn_kinds().contains(&exp.kind.as_str()) && !exp.name.is_empty() {
                 let normalized_name = normalize_symbol_name(&exp.name);
-                if matches!(
-                    normalized_name.replace('_', "").as_str(),
-                    "main"
-                        | "init"
-                        | "setup"
-                        | "teardown"
-                        | "run"
-                        | "handler"
-                        | "index"
-                        | "render"
-                        | "get"
-                        | "post"
-                        | "put"
-                        | "patch"
-                        | "delete"
-                        | "head"
-                        | "options"
-                ) {
+                if GENERIC_NAMES.contains(&normalized_name.replace('_', "").as_str()) {
+                    continue;
+                }
+                // Overloads share one name and resolve to the same declaration line.
+                if !seen.insert(normalized_name.clone()) {
                     continue;
                 }
                 let line = adapter.find_symbol_line(&source, &exp.name).unwrap_or(1);
@@ -203,7 +276,28 @@ fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec
     utils
 }
 
-fn is_utility_module_path(rel_path: &str, utility_dirs: &[String]) -> bool {
+fn is_default_utility_dirs(utility_dirs: &[String]) -> bool {
+    utility_dirs
+        .iter()
+        .map(String::as_str)
+        .eq(DEFAULT_UTILITY_DIRS.iter().copied())
+}
+
+fn is_utility_module_path(
+    rel_path: &str,
+    language: Language,
+    utility_dirs: &[String],
+    default_dirs: bool,
+) -> bool {
+    let (module_prefix, source_path) = split_module_path(rel_path);
+    if language.family() == LanguageFamily::Jvm
+        && module_prefix.is_some()
+        && source_path
+            .split_once('/')
+            .is_some_and(|(dir, _)| is_test_source_set(dir))
+    {
+        return false;
+    }
     let lower = rel_path.to_ascii_lowercase();
     let file = lower.rsplit('/').next().unwrap_or_default();
     if lower.split('/').any(|segment| {
@@ -225,13 +319,65 @@ fn is_utility_module_path(rel_path: &str, utility_dirs: &[String]) -> bool {
         return false;
     }
 
-    crate::rules::split_identifier_words(rel_path)
+    let names_utility = |word: &str| {
+        utility_dirs
+            .iter()
+            .any(|dir| dir.eq_ignore_ascii_case(word))
+    };
+    if crate::rules::split_identifier_words(strip_main_source_set(source_path))
         .iter()
-        .any(|word| {
-            utility_dirs
-                .iter()
-                .any(|dir| dir.eq_ignore_ascii_case(word))
-        })
+        .any(|word| names_utility(word))
+    {
+        return true;
+    }
+    // Package names before `src/` such as `packages/utils/src/date.ts` count too. In Gradle
+    // builds, though, `shared/`, `sharedUi/`, and `common/` are routine module roots holding
+    // the whole app, so there they only count when the config asks for them.
+    let is_gradle_root = |word: &str| {
+        default_dirs
+            && language.family() == LanguageFamily::Jvm
+            && matches!(word, "shared" | "common")
+    };
+    module_prefix.is_some_and(|prefix| {
+        crate::rules::split_identifier_words(prefix)
+            .iter()
+            .any(|word| names_utility(word) && !is_gradle_root(word))
+    })
+}
+
+/// Splits `rel_path` around the first `src/` directory into the build module before it
+/// (`shared/`, `packages/utils/`; empty when `src/` comes first) and the path inside it.
+/// Without `src/` there is no module and the whole path is returned.
+fn split_module_path(rel_path: &str) -> (Option<&str>, &str) {
+    if let Some(tail) = rel_path.strip_prefix("src/") {
+        return (Some(""), tail);
+    }
+    match rel_path.split_once("/src/") {
+        Some((prefix, tail)) => (Some(prefix), tail),
+        None => (None, rel_path),
+    }
+}
+
+/// Gradle test source sets (`test`, `commonTest`, `androidTest`, `testFixtures`). Only
+/// meaningful right after `src/`, since `abTest/` elsewhere is an ordinary directory.
+fn is_test_source_set(dir: &str) -> bool {
+    dir == "test" || dir.ends_with("Test") || dir == "testFixtures"
+}
+
+/// Drops a leading Gradle source set (`main/java/`, `commonMain/kotlin/`), which names a
+/// platform rather than a utility directory.
+fn strip_main_source_set(source_path: &str) -> &str {
+    // The case-sensitive suffix keeps ordinary directories such as `domain`.
+    let Some((_, tail)) = source_path
+        .split_once('/')
+        .filter(|(dir, _)| *dir == "main" || dir.ends_with("Main"))
+    else {
+        return source_path;
+    };
+    match tail.split_once('/') {
+        Some(("kotlin" | "java", rest)) => rest,
+        _ => tail,
+    }
 }
 
 fn starts_comment_line(trimmed: &str, syntax: &CommentSyntax) -> bool {
@@ -286,4 +432,59 @@ fn collect_js_style(
 
 fn round2(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_utility(path: &str, dirs: &[String]) -> bool {
+        let language = Language::from_path(Path::new(path)).unwrap();
+        is_utility_module_path(path, language, dirs, is_default_utility_dirs(dirs))
+    }
+
+    #[test]
+    fn module_and_source_set_names_do_not_mark_utilities() {
+        let dirs = ProfileConfig::default().utility_dirs;
+        for path in [
+            "shared/src/jvmSharedMain/kotlin/com/app/data/Foo.kt",
+            "shared/src/commonMain/kotlin/com/app/data/Foo.kt",
+            "shared/src/commonMain/Foo.kt",
+            "sharedUi/src/androidMain/kotlin/com/app/Screen.kt",
+            "common/src/main/java/com/app/Foo.java",
+            "shared/src/commonTest/kotlin/com/app/utils/Foo.kt",
+            "src/test/java/com/app/utils/Foo.java",
+            "src/testFixtures/kotlin/com/app/utils/Foo.kt",
+        ] {
+            assert!(!is_utility(path, &dirs), "{path}");
+        }
+        for path in [
+            "src/shared/Dates.kt",
+            "src/utils/StringUtils.java",
+            "app/src/main/java/com/app/utils/Bar.java",
+            "shared/src/commonMain/kotlin/com/app/utils/Strings.kt",
+            "utils/date.ts",
+            "lib/dateUtils.ts",
+            "utils/src/app.rs",
+            "packages/utils/src/date.ts",
+            "packages/shared/src/dates.ts",
+            "crates/common/src/fmt.rs",
+            "src/utils/abTest/variant.ts",
+            "src/abTest/utils.ts",
+        ] {
+            assert!(is_utility(path, &dirs), "{path}");
+        }
+    }
+
+    #[test]
+    fn configured_utility_dirs_apply_to_module_roots_in_every_language() {
+        for (path, dir) in [
+            ("src/toolbox/dates.ts", "toolbox"),
+            ("src/domain/dates.ts", "domain"),
+            ("packages/shared/src/dates.ts", "shared"),
+            ("shared/src/commonMain/kotlin/com/app/data/Foo.kt", "shared"),
+        ] {
+            assert!(is_utility(path, &[dir.to_string()]), "{path}");
+        }
+    }
 }

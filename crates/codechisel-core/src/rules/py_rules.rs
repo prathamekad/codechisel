@@ -1,7 +1,8 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use crate::rules::{
-    is_parroting_docstring, nesting_threshold, normalize_symbol_name, standalone_line_span,
+    has_descendant_kind, is_parroting_docstring, nesting_threshold, normalize_symbol_name,
+    standalone_line_span,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -22,9 +23,9 @@ pub fn check_py(
         .collect();
 
     // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
-    let mut stack = vec![(root, false)];
+    let mut stack = vec![(root, false, false)];
     let mut cursor = root.walk();
-    while let Some((node, in_class)) = stack.pop() {
+    while let Some((node, in_class, decorated)) = stack.pop() {
         let kind = node.kind();
         match kind {
             "try_statement" => check_noop_try_except(file, source, node, findings),
@@ -36,8 +37,11 @@ pub fn check_py(
             "function_definition" => {
                 check_deep_nesting(file, source, node, findings);
                 check_parroting_py_docstring(file, source, node, findings);
-                if !in_class {
+                // A decorator such as `@functools.cache` adds behavior of its own.
+                if !in_class && !decorated {
                     check_single_use_wrapper(file, source, node, &ident_counts, findings);
+                }
+                if !in_class {
                     check_reinvented_util(file, source, node, &util_map, findings);
                 }
             }
@@ -50,10 +54,11 @@ pub fn check_py(
             "function_definition" => false,
             _ => in_class,
         };
+        let child_decorated = kind == "decorated_definition";
         let first = stack.len();
         stack.extend(
             node.named_children(&mut cursor)
-                .map(|ch| (ch, child_in_class)),
+                .map(|ch| (ch, child_in_class, child_decorated)),
         );
         stack[first..].reverse();
     }
@@ -426,6 +431,29 @@ fn check_parroting_py_docstring(
     }
 }
 
+/// Kinds that make a forwarded call more than a pass-through.
+const NON_THIN_KINDS: &[&str] = &[
+    "call",
+    "lambda",
+    "list_comprehension",
+    "set_comprehension",
+    "dictionary_comprehension",
+    "generator_expression",
+    "conditional_expression",
+    "await",
+];
+
+/// A forwarded call is thin when it is one line and does nothing but pass values along.
+/// Chained or nested calls and inline functions carry logic that the helper's name documents.
+fn is_thin_call(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "call"
+        && node.start_position().row == node.end_position().row
+        && !node
+            .children(&mut cursor)
+            .any(|part| has_descendant_kind(part, NON_THIN_KINDS))
+}
+
 /// Tier 2 Diagnostic: Private single-call module helper used at most once (skips class methods).
 fn check_single_use_wrapper(
     file: &str,
@@ -451,7 +479,7 @@ fn check_single_use_wrapper(
     let Some(ret_expr) = stmts[0].named_child(0) else {
         return;
     };
-    if ret_expr.kind() != "call" {
+    if !is_thin_call(ret_expr) {
         return;
     }
 
@@ -636,4 +664,47 @@ fn is_provably_py_bool(root: Node<'_>, source: &str) -> bool {
 fn is_comparison_expr(node: Node<'_>) -> bool {
     let node = unwrap_parens(node);
     matches!(node.kind(), "comparison_operator" | "boolean_operator")
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analyze_source_snippet;
+    use crate::lang::parse_source;
+    use crate::model::Language;
+
+    #[test]
+    fn only_thin_forwarding_wrappers_are_reported() {
+        let wrapper_reported = |src: &str| {
+            let parsed = parse_source(src, Language::Python).unwrap();
+            assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+            analyze_source_snippet("app.py", src, Language::Python)
+                .unwrap()
+                .iter()
+                .any(|f| f.rule_id == "abstraction/single-use-wrapper")
+        };
+        let flagged = |body: &str| {
+            wrapper_reported(&format!(
+                "async def _wrap(x):\n    return {body}\n\n\ny = _wrap(1)\n"
+            ))
+        };
+        for thin in ["abs(x)", "x.strip()", "send(x.id, retry=True)"] {
+            assert!(flagged(thin), "{thin}");
+        }
+        for logic in [
+            "x.strip().lower()",
+            "abs(int(x))",
+            "sorted(x, key=lambda i: i.id)",
+            "sum(i.n for i in x)",
+            "tuple([i.n for i in x])",
+            "send(1 if x else 2)",
+            "send(await x)",
+            "send(\n        x,\n    )",
+        ] {
+            assert!(!flagged(logic), "{logic}");
+        }
+        for (decorator, expected) in [("", true), ("@functools.cache\n", false)] {
+            let src = format!("{decorator}def _load(x):\n    return read(x)\n\n\ny = _load(1)\n");
+            assert_eq!(wrapper_reported(&src), expected, "{src}");
+        }
+    }
 }

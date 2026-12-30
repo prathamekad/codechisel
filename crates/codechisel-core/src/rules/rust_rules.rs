@@ -606,7 +606,7 @@ impl ItemContext<'_> {
         }
     }
 
-    /// Tier 2 Diagnostic: private free function whose body only forwards one call and that
+    /// Tier 2 Diagnostic: private free function whose body only forwards one thin call and that
     /// is called once in this file.
     fn check_single_use_wrapper(&self, func: Node<'_>, name: &str, findings: &mut Vec<Finding>) {
         let Some(body) = func.child_by_field_name("body") else {
@@ -625,9 +625,7 @@ impl ItemContext<'_> {
             _ => None,
         };
         // One identifier is the declaration itself, the other the only call site.
-        if forwarded.is_some_and(|call| call.kind() == "call_expression")
-            && self.ident_counts.get(name) == Some(&2)
-        {
+        if forwarded.is_some_and(is_thin_call) && self.ident_counts.get(name) == Some(&2) {
             findings.push(single_use_wrapper(self.file, func, name));
         }
     }
@@ -661,6 +659,29 @@ impl ItemContext<'_> {
             findings.push(parroting_doc(self.file, span_covering(*first, *last), name));
         }
     }
+}
+
+/// Kinds that make a forwarded call more than a pass-through. Macro arguments are unparsed
+/// tokens, so a nested macro counts as a nested call.
+const NON_THIN_KINDS: &[&str] = &[
+    "call_expression",
+    "macro_invocation",
+    "closure_expression",
+    "block",
+    "match_block",
+    "try_expression",
+    "await_expression",
+];
+
+/// A forwarded call is thin when it is one line and does nothing but pass values along.
+/// Chained or nested calls and inline functions carry logic that the helper's name documents.
+fn is_thin_call(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "call_expression"
+        && node.start_position().row == node.end_position().row
+        && !node
+            .children(&mut cursor)
+            .any(|part| has_descendant_kind(part, NON_THIN_KINDS))
 }
 
 fn param_names(func: Node<'_>, source: &str) -> Vec<String> {
@@ -1166,6 +1187,39 @@ pub fn caller() -> i32 {
         assert!(temps[0].message.contains("`r`"));
         assert_eq!(temps[0].span.start_line, 32);
         assert!(found.iter().all(|f| f.edit.is_none()));
+    }
+
+    #[test]
+    fn only_thin_forwarding_wrappers_are_reported() {
+        let flagged = |body: &str| {
+            let src = format!(
+                "fn wrap(x: T) -> T {{\n    {body}\n}}\n\npub fn caller() {{\n    wrap(v);\n}}\n"
+            );
+            rules(&src).contains(&"abstraction/single-use-wrapper".to_string())
+        };
+        for thin in [
+            "x.to_uppercase()",
+            "absolute(x)",
+            "return parse::<u8>(&x.raw);",
+        ] {
+            assert!(flagged(thin), "{thin}");
+        }
+        for logic in [
+            "x.lines().map(|l| l.trim()).collect::<Vec<_>>().join(\" \")",
+            "PathBuf::from(x).parent().unwrap().to_path_buf()",
+            "x.trim().to_uppercase()",
+            "Some(absolute(x))",
+            "apply(|| x)",
+            "log(format!(\"{x}\"))",
+            "pick(if x { 1 } else { 2 })",
+            "pick(match x { _ => 1 })",
+            "absolute(x?)",
+            "x.inner?.name()",
+            "absolute(x.await)",
+            "build(\n        x,\n    )",
+        ] {
+            assert!(!flagged(logic), "{logic}");
+        }
     }
 
     #[test]

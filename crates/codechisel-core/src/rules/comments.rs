@@ -1,5 +1,6 @@
 use crate::lang::{CommentSyntax, adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier};
+use crate::rules::suppressions::is_suppression_comment;
 use crate::rules::{standalone_line_span, starts_with_any_ignore_case};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
@@ -140,12 +141,19 @@ pub fn check_comments(
     let mut line_bodies: BTreeMap<usize, &str> = BTreeMap::new();
     let mut protected_lines: BTreeSet<usize> = BTreeSet::new();
     let mut non_divider_comment_lines: BTreeSet<usize> = BTreeSet::new();
+    // Suppression lines stay transparent when walking contiguous license/verbatim blocks
+    // without masquerading as prose in paragraphs or heading underlines.
+    let mut suppression_lines: BTreeSet<usize> = BTreeSet::new();
 
     for &n in &comment_nodes {
         let raw = node_text(n, source);
         let line = n.start_position().row + 1;
         if let Some((_, body)) = split_single_line_comment(raw, &syntax) {
             let trimmed = body.trim();
+            if is_suppression_comment(trimmed) {
+                suppression_lines.insert(line);
+                continue;
+            }
             line_bodies.insert(line, trimmed);
             if is_protected_comment(trimmed) {
                 protected_lines.insert(line);
@@ -155,7 +163,8 @@ pub fn check_comments(
             }
         }
     }
-    let verbatim_lines = verbatim_comment_lines(&line_bodies, syntax.verbatim_markers);
+    let verbatim_lines =
+        verbatim_comment_lines(&line_bodies, &suppression_lines, syntax.verbatim_markers);
 
     for node in comment_nodes {
         let raw = node_text(node, source);
@@ -173,6 +182,7 @@ pub fn check_comments(
         let trimmed = body.trim();
         if trimmed.is_empty()
             || is_protected_comment(trimmed)
+            || is_suppression_comment(trimmed)
             || starts_with_any_ignore_case(trimmed, syntax.directive_prefixes)
         {
             continue;
@@ -187,7 +197,7 @@ pub fn check_comments(
         // Rule 1: Decorative AI divider banners (`// ======`, `# ------`).
         // Never remove license box borders, heading underlines, or ASCII tables.
         if is_divider_comment(trimmed) {
-            if is_structural_divider(line_no, &line_bodies, &protected_lines) {
+            if is_structural_divider(line_no, &line_bodies, &protected_lines, &suppression_lines) {
                 continue;
             }
             if let Some((ls, le)) = standalone_line_span(source, node.start_byte(), node.end_byte())
@@ -283,17 +293,17 @@ pub fn check_comments(
 /// Iterative tree walk so deeply nested ASTs never overflow the call stack.
 fn collect_comment_nodes_iter<'a>(root: Node<'a>, kinds: &[&str], out: &mut Vec<Node<'a>>) {
     let mut stack = vec![root];
+    let mut cursor = root.walk();
     while let Some(node) = stack.pop() {
         if kinds.contains(&node.kind()) {
             out.push(node);
             continue;
         }
-        let child_count = node.child_count();
-        for idx in (0..child_count).rev() {
-            if let Some(child) = node.child(idx) {
-                stack.push(child);
-            }
-        }
+        // Use a TreeCursor (`children`) instead of indexed `child(idx)`, which is O(idx)
+        // on parents with thousands of siblings.
+        let first = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[first..].reverse();
     }
 }
 
@@ -306,6 +316,7 @@ fn split_single_line_comment<'a>(raw: &'a str, syntax: &CommentSyntax) -> Option
 
 fn verbatim_comment_lines(
     line_bodies: &BTreeMap<usize, &str>,
+    suppression_lines: &BTreeSet<usize>,
     markers: &[&str],
 ) -> BTreeSet<usize> {
     let mut lines = BTreeSet::new();
@@ -314,7 +325,7 @@ fn verbatim_comment_lines(
             continue;
         }
         let mut cur = line;
-        while line_bodies.contains_key(&cur) {
+        while line_bodies.contains_key(&cur) || suppression_lines.contains(&cur) {
             lines.insert(cur);
             cur += 1;
         }
@@ -349,6 +360,7 @@ fn is_structural_divider(
     line_no: usize,
     line_bodies: &BTreeMap<usize, &str>,
     protected_lines: &BTreeSet<usize>,
+    suppression_lines: &BTreeSet<usize>,
 ) -> bool {
     // 1. Directly near a protected/license comment (within 3 lines even across blank lines).
     for offset in 1..=3usize {
@@ -366,7 +378,7 @@ fn is_structural_divider(
         let Some(prev) = cur.checked_sub(1) else {
             break;
         };
-        if !line_bodies.contains_key(&prev) {
+        if !line_bodies.contains_key(&prev) && !suppression_lines.contains(&prev) {
             break;
         }
         if protected_lines.contains(&prev) {
@@ -377,7 +389,7 @@ fn is_structural_divider(
     let mut cur = line_no;
     for _ in 0..50 {
         let next = cur + 1;
-        if !line_bodies.contains_key(&next) {
+        if !line_bodies.contains_key(&next) && !suppression_lines.contains(&next) {
             break;
         }
         if protected_lines.contains(&next) {
@@ -458,7 +470,10 @@ fn stripping_changes_comment_kind(
     syntax: &CommentSyntax,
 ) -> bool {
     let rest = &raw[emoji_end..];
-    if starts_with_any_ignore_case(rest.trim_start(), syntax.directive_prefixes) {
+    let rest_trimmed = rest.trim_start();
+    if is_suppression_comment(rest_trimmed)
+        || starts_with_any_ignore_case(rest_trimmed, syntax.directive_prefixes)
+    {
         return true;
     }
     emoji_start == prefix_len

@@ -8,6 +8,7 @@
 use crate::error::{ChiselError, Result};
 use crate::model::{Finding, Tier};
 use crate::profiler::DEFAULT_UTILITY_DIRS;
+pub use crate::rules::catalog::{KNOWN_RULES, KnownRule, known_rule};
 use crate::rules::{AnalysisOptions, MAX_NESTING_DEPTH, split_identifier_words};
 use crate::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -23,89 +24,6 @@ pub const CONFIG_FILE_NAME: &str = ".codechisel.toml";
 
 pub const DEEP_NESTING_RANGE: RangeInclusive<usize> = 2..=12;
 pub const MAX_CLEAN_PASSES_RANGE: RangeInclusive<usize> = 1..=20;
-
-/// Canonical registry entry for a rule ID the engine can emit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KnownRule {
-    pub id: &'static str,
-    /// The tier the rule is built for. Configuration may lower it, never raise it.
-    pub tier: Tier,
-    pub summary: &'static str,
-    pub help: &'static str,
-}
-
-pub const KNOWN_RULES: &[KnownRule] = &[
-    KnownRule {
-        id: "abstraction/single-use-wrapper",
-        tier: Tier::Diagnostic,
-        summary: "Private helper only forwards to a single call and is called once.",
-        help: "Inline the wrapper at its only call site unless the name documents a domain concept.",
-    },
-    KnownRule {
-        id: "comment/divider-banner",
-        tier: Tier::Safe,
-        summary: "Decorative divider banner comment.",
-        help: "Safe auto-fix: `codechisel clean --apply` deletes the banner line.",
-    },
-    KnownRule {
-        id: "comment/emoji-noise",
-        tier: Tier::Safe,
-        summary: "Decorative emoji prefix in a comment.",
-        help: "Safe auto-fix: `codechisel clean --apply` strips the emoji and keeps the comment text.",
-    },
-    KnownRule {
-        id: "comment/narration",
-        tier: Tier::Safe,
-        summary: "Comment narrates what the next line does.",
-        help: "Safe auto-fix: `codechisel clean --apply` deletes the comment. Keep comments that explain why.",
-    },
-    KnownRule {
-        id: "complexity/deep-nesting",
-        tier: Tier::Diagnostic,
-        summary: "Function exceeds the control-flow nesting threshold.",
-        help: "Flatten nested branches with guard clauses or early returns.",
-    },
-    KnownRule {
-        id: "control/noop-try-catch",
-        tier: Tier::Diagnostic,
-        summary: "try/catch only rethrows the caught error unchanged.",
-        help: "Remove the try/catch by hand after checking scoping and surrounding control flow.",
-    },
-    KnownRule {
-        id: "docs/parroting-docstring",
-        tier: Tier::Diagnostic,
-        summary: "Doc comment only restates the signature.",
-        help: "Delete the doc comment or replace it with behavior, constraints, or examples.",
-    },
-    KnownRule {
-        id: "duplication/reinvented-util",
-        tier: Tier::Diagnostic,
-        summary: "Function duplicates an existing shared utility.",
-        help: "Call the existing utility instead of maintaining a second copy.",
-    },
-    KnownRule {
-        id: "expr/redundant-bool",
-        tier: Tier::Safe,
-        summary: "Branches only to return true or false.",
-        help: "Safe auto-fix when the condition is provably boolean: `codechisel clean --apply` returns the condition directly.",
-    },
-    KnownRule {
-        id: "expr/single-use-return-temp",
-        tier: Tier::Diagnostic,
-        summary: "Variable is assigned and immediately returned.",
-        help: "Return the expression directly unless the variable name adds domain meaning.",
-    },
-    KnownRule {
-        id: "syntax/empty-block",
-        tier: Tier::Safe,
-        summary: "Empty else block.",
-        help: "Safe auto-fix: `codechisel clean --apply` deletes the empty branch.",
-    },
-];
-
-pub fn known_rule(id: &str) -> Option<&'static KnownRule> {
-    KNOWN_RULES.iter().find(|rule| rule.id == id)
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

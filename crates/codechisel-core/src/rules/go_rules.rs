@@ -3,6 +3,7 @@ use crate::lang::{
     signature_text,
 };
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
+use crate::rules::suppressions::is_suppression_comment;
 use crate::rules::{
     NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
     has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature, safe_fix,
@@ -235,50 +236,77 @@ fn check_redundant_bool_tail(
     findings: &mut Vec<Finding>,
 ) {
     let stmts = non_comment_named_children(list, COMMENT);
+    let mut in_guard_ladder = false;
     for pair in stmts.windows(2) {
-        let (if_stmt, ret) = (pair[0], pair[1]);
-        if if_stmt.kind() != "if_statement"
-            || if_stmt.child_by_field_name("initializer").is_some()
-            || if_stmt.child_by_field_name("alternative").is_some()
-        {
-            continue;
+        let (first, second) = (pair[0], pair[1]);
+        if !in_guard_ladder {
+            check_bool_tail_pair(file, source, first, second, findings);
         }
-        let (Some(cond), Some(cons)) = (
-            if_stmt.child_by_field_name("condition"),
-            if_stmt.child_by_field_name("consequence"),
-        ) else {
-            continue;
+        in_guard_ladder = match first.kind() {
+            "short_var_declaration" | "var_declaration" => in_guard_ladder,
+            _ => is_bool_guard(first),
         };
-        let (Some(then_bool), Some(after_bool)) = (single_return_bool(cons), return_bool(ret))
-        else {
-            continue;
-        };
-        if then_bool == after_bool {
-            continue;
-        }
-        // The merged rewrite deletes everything between the two statements.
-        let gap_is_blank = source
-            .get(if_stmt.end_byte()..ret.start_byte())
-            .is_some_and(|gap| gap.chars().all(|c| c.is_whitespace() || c == ';'));
-        if !gap_is_blank {
-            continue;
-        }
-        let Some(replacement) = bool_return(source, cond, then_bool) else {
-            continue;
-        };
-        if has_descendant_kind(if_stmt, COMMENT) || has_descendant_kind(ret, COMMENT) {
-            continue;
-        }
-        findings.push(safe_fix(
-            "expr/redundant-bool",
-            file,
-            span_covering(if_stmt, ret),
-            (if_stmt.start_byte(), ret.end_byte()),
-            replacement.clone(),
-            format!("Simplify redundant boolean if/return to `{replacement}`."),
-            REDUNDANT_BOOL_RATIONALE,
-        ));
     }
+}
+
+fn check_bool_tail_pair(
+    file: &str,
+    source: &str,
+    if_stmt: Node<'_>,
+    ret: Node<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    if if_stmt.kind() != "if_statement"
+        || if_stmt.child_by_field_name("initializer").is_some()
+        || if_stmt.child_by_field_name("alternative").is_some()
+    {
+        return;
+    }
+    let (Some(cond), Some(cons)) = (
+        if_stmt.child_by_field_name("condition"),
+        if_stmt.child_by_field_name("consequence"),
+    ) else {
+        return;
+    };
+    let (Some(then_bool), Some(after_bool)) = (single_return_bool(cons), return_bool(ret)) else {
+        return;
+    };
+    if then_bool == after_bool {
+        return;
+    }
+    // The merged rewrite deletes everything between the two statements.
+    let gap_is_blank = source
+        .get(if_stmt.end_byte()..ret.start_byte())
+        .is_some_and(|gap| gap.chars().all(|c| c.is_whitespace() || c == ';'));
+    if !gap_is_blank {
+        return;
+    }
+    let Some(replacement) = bool_return(source, cond, then_bool) else {
+        return;
+    };
+    if has_descendant_kind(if_stmt, COMMENT) || has_descendant_kind(ret, COMMENT) {
+        return;
+    }
+    findings.push(safe_fix(
+        "expr/redundant-bool",
+        file,
+        span_covering(if_stmt, ret),
+        (if_stmt.start_byte(), ret.end_byte()),
+        replacement.clone(),
+        format!("Simplify redundant boolean if/return to `{replacement}`."),
+        REDUNDANT_BOOL_RATIONALE,
+    ));
+}
+
+/// A guard ladder (`equals()`, multi-step predicates) reads best with every rung alike, so
+/// its last `if`/`return` pair is left alone. A ladder starts at a boolean guard and continues
+/// through further guards and variable declarations between them; any other statement ends it.
+fn is_bool_guard(stmt: Node<'_>) -> bool {
+    stmt.kind() == "if_statement"
+        && stmt.child_by_field_name("alternative").is_none()
+        && stmt
+            .child_by_field_name("consequence")
+            .is_some_and(|cons| single_return_bool(cons).is_some())
 }
 
 fn bool_return(source: &str, cond: Node<'_>, value: bool) -> Option<String> {
@@ -465,7 +493,18 @@ fn shadows_named_result(node: Node<'_>, source: &str, name: &str) -> bool {
     false
 }
 
-/// Tier 2 Diagnostic: unexported function whose body only returns one call and that is
+/// A forwarded call is thin when it is one line and does nothing but pass values along.
+/// Chained or nested calls and inline functions carry logic that the helper's name documents.
+fn is_thin_call(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "call_expression"
+        && node.start_position().row == node.end_position().row
+        && !node
+            .children(&mut cursor)
+            .any(|part| has_descendant_kind(part, &["call_expression", "func_literal"]))
+}
+
+/// Tier 2 Diagnostic: unexported function whose body only returns one thin call and that is
 /// called once in this file. Other files of the package may call it too, so this stays
 /// a review hint.
 fn check_single_use_wrapper(
@@ -488,9 +527,7 @@ fn check_single_use_wrapper(
         && ret.named_child(0).is_some_and(|values| {
             values.kind() == "expression_list"
                 && values.named_child_count() == 1
-                && values
-                    .named_child(0)
-                    .is_some_and(|value| value.kind() == "call_expression")
+                && values.named_child(0).is_some_and(is_thin_call)
         });
     // One identifier is the declaration itself, the other the only call site.
     if forwards_one_call && ident_counts.get(name) == Some(&2) {
@@ -498,7 +535,8 @@ fn check_single_use_wrapper(
     }
 }
 
-/// Tier 2 Diagnostic: GoDoc that only restates the function and parameter names.
+/// Tier 2 Diagnostic: GoDoc that only restates the function and parameter names. Suppression
+/// directives are not documentation, so they neither count as prose nor anchor the finding.
 fn check_parroting_doc(
     file: &str,
     source: &str,
@@ -506,30 +544,33 @@ fn check_parroting_doc(
     docs: &[Node<'_>],
     findings: &mut Vec<Finding>,
 ) {
-    let (Some(name), Some(first), Some(last)) =
-        (field_text(decl, "name", source), docs.first(), docs.last())
-    else {
+    let Some(name) = field_text(decl, "name", source) else {
         return;
     };
     let mut prose = Vec::new();
-    for doc in docs {
-        let Some(body) = node_text(*doc, source).strip_prefix("//") else {
+    let mut extent = None;
+    for &doc in docs {
+        let Some(body) = node_text(doc, source).strip_prefix("//") else {
             return;
         };
         let body = body.trim();
+        if is_suppression_comment(body) {
+            continue;
+        }
+        extent = Some((extent.map_or(doc, |(first, _)| first), doc));
         if !starts_with_any_ignore_case(body, GO_COMMENTS.directive_prefixes) {
             prose.push(body);
         }
     }
-    if prose.is_empty() {
+    let Some((first, last)) = extent.filter(|_| !prose.is_empty()) else {
         return;
-    }
+    };
     let params = param_names(decl, source);
     let mut idents: Vec<&str> = params.iter().map(String::as_str).collect();
     idents.push(&name);
     let doc_text = spell_out_identifiers(&prose.join("\n"), &idents);
     if parrots_signature(&doc_text, &name, &params) {
-        findings.push(parroting_doc(file, span_covering(*first, *last), &name));
+        findings.push(parroting_doc(file, span_covering(first, last), &name));
     }
 }
 
@@ -850,6 +891,106 @@ mod tests {
             findings(&out).is_empty(),
             "second pass must be clean:\n{out}"
         );
+    }
+
+    #[test]
+    fn guard_ladders_keep_their_last_rung() {
+        let src = "package p\n\ntype P struct{ a, b int }\n\nfunc (p P) Equal(o P) bool {\n\tif p.a != o.a {\n\t\treturn false\n\t}\n\t// compared last because it is the slowest\n\tif p.b != o.b {\n\t\treturn false\n\t}\n\treturn true\n}\n\nfunc f(m map[int]int, x int) bool {\n\tif _, ok := m[x]; ok {\n\t\treturn true\n\t}\n\tif x > 0 {\n\t\treturn true\n\t}\n\treturn false\n}\n";
+        assert!(findings(src).is_empty(), "{:?}", findings(src));
+    }
+
+    #[test]
+    fn locals_between_guards_continue_the_ladder() {
+        for local in ["o := other.(Foo)", "var o = other.(Foo)"] {
+            let src = format!(
+                "package p\n\ntype Foo struct{{ a int }}\n\nfunc (f Foo) Equal(other any) bool {{\n\tif other == nil {{\n\t\treturn false\n\t}}\n\t{local}\n\tif f.a != o.a {{\n\t\treturn false\n\t}}\n\treturn true\n}}\n"
+            );
+            assert!(findings(&src).is_empty(), "{:?}", findings(&src));
+        }
+    }
+
+    #[test]
+    fn unrelated_work_ends_the_ladder() {
+        for work in [
+            "\twork()\n",
+            "\twork()\n\tb := a\n\t_ = b\n",
+            "\tfor i := 0; i < a; i++ {\n\t\twork()\n\t}\n",
+            "\tif a < 5 {\n\t\twork()\n\t}\n",
+        ] {
+            let body = |tail: &str| {
+                format!(
+                    "package p\n\nfunc f(a int) bool {{\n\tif a < 0 {{\n\t\treturn false\n\t}}\n{work}\t{tail}\n}}\n\nfunc work() {{}}\n"
+                )
+            };
+            assert_eq!(
+                cleaned(&body("if a == 3 {\n\t\treturn true\n\t}\n\treturn false")),
+                body("return a == 3")
+            );
+        }
+    }
+
+    #[test]
+    fn suppression_directives_are_not_godoc_prose() {
+        let parroting_lines = |directive: &str| -> Vec<usize> {
+            findings(&format!(
+                "package p\n\n{directive}// Sum returns the sum of values.\nfunc Sum(values []int) int {{\n\treturn len(values)\n}}\n"
+            ))
+            .iter()
+            .filter(|f| f.rule_id == "docs/parroting-docstring")
+            .map(|f| f.span.start_line)
+            .collect()
+        };
+        assert_eq!(parroting_lines(""), [3]);
+        for unrelated in ["typo/rule", "complexity/deep-nesting"] {
+            let directive = format!("// codechisel-ignore-next-line {unrelated}\n");
+            assert_eq!(parroting_lines(&directive), [4], "{unrelated}");
+        }
+        for matching in ["", " docs/parroting-docstring"] {
+            let directive = format!("// codechisel-ignore-next-line{matching}\n");
+            assert!(parroting_lines(&directive).is_empty(), "{matching:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_preceding_boolean_guard_protects_the_tail() {
+        for before in [
+            "",
+            "\twork()\n",
+            "\tif a < 0 {\n\t\twork()\n\t}\n",
+            "\tif a < 0 {\n\t\treturn false\n\t} else {\n\t\twork()\n\t}\n",
+        ] {
+            let body = |tail: &str| {
+                format!(
+                    "package p\n\nfunc f(a int) bool {{\n{before}\t{tail}\n}}\n\nfunc work() {{}}\n"
+                )
+            };
+            assert_eq!(
+                cleaned(&body("if a == 3 {\n\t\treturn true\n\t}\n\treturn false")),
+                body("return a == 3")
+            );
+        }
+    }
+
+    #[test]
+    fn only_thin_forwarding_wrappers_are_reported() {
+        let flagged = |body: &str| {
+            let src = format!(
+                "package p\n\nfunc wrap(x T) T {{\n\treturn {body}\n}}\n\nvar _ = wrap(v)\n"
+            );
+            rules(&src).contains(&"abstraction/single-use-wrapper".to_string())
+        };
+        for thin in ["strings.ToUpper(x)", "x.Name()", "add(x.n, 1)"] {
+            assert!(flagged(thin), "{thin}");
+        }
+        for logic in [
+            "http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tx.ServeHTTP(w, r)\n\t})",
+            "apply(func() {})",
+            "strings.ToUpper(strings.TrimSpace(x))",
+            "x.Lines().First()",
+            "build(\n\t\tx,\n\t)",
+        ] {
+            assert!(!flagged(logic), "{logic}");
+        }
     }
 
     #[test]

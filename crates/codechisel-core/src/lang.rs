@@ -1,5 +1,5 @@
 use crate::error::{ChiselError, Result};
-use crate::model::{ExportSignature, Finding, Language, UtilitySymbol};
+use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::go_rules::GoAdapter;
 use crate::rules::java_rules::JavaAdapter;
 use crate::rules::kotlin_rules::KotlinAdapter;
@@ -264,6 +264,8 @@ pub(crate) fn find_declaration_line(source: &str, keyword: &str, name: &str) -> 
 pub struct ParsedFile {
     pub tree: Tree,
     pub parse_errors: usize,
+    /// Earliest error or missing node; `None` when `parse_errors` is zero.
+    pub first_error: Option<Span>,
 }
 
 pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
@@ -282,19 +284,31 @@ pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
             message: "tree-sitter returned no syntax tree".to_string(),
         })?;
 
-    let parse_errors = count_parse_errors(tree.root_node());
-    Ok(ParsedFile { tree, parse_errors })
+    let (parse_errors, first_error) = find_parse_errors(tree.root_node());
+    Ok(ParsedFile {
+        tree,
+        parse_errors,
+        first_error,
+    })
 }
 
-fn count_parse_errors(root: Node<'_>) -> usize {
+/// Number of error and missing nodes, and the span of the one that starts first. Walks
+/// with an explicit stack, so deeply nested trees cannot overflow.
+fn find_parse_errors(root: Node<'_>) -> (usize, Option<Span>) {
     if !root.has_error() {
-        return 0;
+        return (0, None);
     }
     let mut errors = 0;
+    let mut first: Option<Node<'_>> = None;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.is_error() || node.is_missing() {
             errors += 1;
+            if first.is_none_or(|best| {
+                (node.start_byte(), node.end_byte()) < (best.start_byte(), best.end_byte())
+            }) {
+                first = Some(node);
+            }
             continue;
         }
         if node.has_error() {
@@ -304,7 +318,7 @@ fn count_parse_errors(root: Node<'_>) -> usize {
             }
         }
     }
-    errors
+    (errors, first.map(Span::from_node))
 }
 
 /// Extracts normalized public export signatures so verification can guarantee
@@ -573,6 +587,7 @@ pub(crate) fn signature_text_until(
     let mut text = String::new();
     let mut pos = node.start_byte();
     let mut stack = vec![node];
+    let mut cursor = node.walk();
     while let Some(n) = stack.pop() {
         if n.start_byte() >= end {
             continue;
@@ -583,11 +598,9 @@ pub(crate) fn signature_text_until(
             pos = n.end_byte();
             continue;
         }
-        for idx in (0..n.child_count()).rev() {
-            if let Some(child) = n.child(idx) {
-                stack.push(child);
-            }
-        }
+        let first = stack.len();
+        stack.extend(n.children(&mut cursor));
+        stack[first..].reverse();
     }
     text.push_str(source.get(pos..end.max(pos)).unwrap_or(""));
     normalize_sig(&text)
@@ -637,6 +650,19 @@ mod tests {
             assert_eq!(entries, 1, "{language:?}");
             assert!(parse_source("", language).is_ok(), "{language:?}");
         }
+    }
+
+    #[test]
+    fn first_error_points_at_the_earliest_parse_error() {
+        let valid = parse_source("const a = 1;\n", Language::TypeScript).unwrap();
+        assert_eq!(valid.parse_errors, 0);
+        assert_eq!(valid.first_error, None);
+
+        let src = "const a = 1;\n  )\nconst b = 2;\n)\n";
+        let broken = parse_source(src, Language::TypeScript).unwrap();
+        assert!(broken.parse_errors >= 2, "{}", broken.parse_errors);
+        let span = broken.first_error.expect("broken source has a location");
+        assert_eq!((span.start_line, span.start_col), (2, 3));
     }
 
     #[test]

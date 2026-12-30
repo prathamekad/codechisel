@@ -150,6 +150,9 @@ pub struct FileReport {
     pub language: Language,
     pub status: FileStatus,
     pub parse_errors: usize,
+    /// Where the first parse error is, for files with `SkippedParseError` status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error_span: Option<Span>,
     pub findings: Vec<Finding>,
 }
 

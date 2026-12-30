@@ -1,6 +1,8 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
-use crate::rules::{is_parroting_docstring, nesting_threshold, normalize_symbol_name};
+use crate::rules::{
+    has_descendant_kind, is_parroting_docstring, nesting_threshold, normalize_symbol_name,
+};
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -424,6 +426,30 @@ fn check_parroting_jsdoc(
     }
 }
 
+/// Kinds that make a forwarded call more than a pass-through.
+const NON_THIN_KINDS: &[&str] = &[
+    "call_expression",
+    "new_expression",
+    "arrow_function",
+    "function_expression",
+    "generator_function",
+    "ternary_expression",
+    "await_expression",
+    "method_definition",
+    "class",
+];
+
+/// A forwarded call is thin when it is one line and does nothing but pass values along.
+/// Chained or nested calls and inline functions carry logic that the helper's name documents.
+fn is_thin_call(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    node.kind() == "call_expression"
+        && node.start_position().row == node.end_position().row
+        && !node
+            .children(&mut cursor)
+            .any(|part| has_descendant_kind(part, NON_THIN_KINDS))
+}
+
 /// Tier 2 Diagnostic: Non-exported single-call wrapper function used at most once.
 fn check_single_use_wrapper(
     file: &str,
@@ -446,7 +472,7 @@ fn check_single_use_wrapper(
     let Some(ret_expr) = stmts[0].named_child(0) else {
         return;
     };
-    if ret_expr.kind() != "call_expression" {
+    if !is_thin_call(ret_expr) {
         return;
     }
 
@@ -654,4 +680,44 @@ fn is_guaranteed_bool_expr(root: Node<'_>, source: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::analyze_source_snippet;
+    use crate::lang::parse_source;
+    use crate::model::Language;
+
+    #[test]
+    fn only_thin_forwarding_wrappers_are_reported() {
+        let flagged = |body: &str| {
+            let src = format!(
+                "async function wrap(x: any) {{\n  return {body};\n}}\nexport const y = wrap(1);\n"
+            );
+            let parsed = parse_source(&src, Language::TypeScript).unwrap();
+            assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+            analyze_source_snippet("src/app.ts", &src, Language::TypeScript)
+                .unwrap()
+                .iter()
+                .any(|f| f.rule_id == "abstraction/single-use-wrapper")
+        };
+        for thin in ["Math.abs(x)", "x.trim()", "send(x.id, { retry: true })"] {
+            assert!(flagged(thin), "{thin}");
+        }
+        for logic in [
+            "x.split(\",\").map(Number).join(\" \")",
+            "Math.abs(Number(x))",
+            "wrapAsync(() => x)",
+            "wrapAsync(function () {})",
+            "wrapAsync(function* () {})",
+            "format(new Date(x))",
+            "send(x ? 1 : 2)",
+            "send(await x)",
+            "register({ get() { return x; } })",
+            "register(class { id = 1; })",
+            "send({\n    id: x,\n  })",
+        ] {
+            assert!(!flagged(logic), "{logic}");
+        }
+    }
 }
