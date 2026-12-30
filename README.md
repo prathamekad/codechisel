@@ -13,7 +13,7 @@ CodeChisel cleans those edges deterministically using **Tree-sitter AST analysis
 - **Diff-scoped by default:** Diffs your working tree directly against `HEAD` (or the merge-base of `--base main`) with exact working-tree line numbers, respecting `--root` confinement and `.gitignore`.
 - **Two strict safety tiers:**
   - **Tier 1 (`SAFE-FIX`):** Provably behavior-preserving AST edits only. Never alters strings/template literals, mixed line endings, `TODO`/`FIXME`, license headers/boxes, shebangs, doc comments (JSDoc, GoDoc on exported declarations, Rust `///`, Javadoc, KDoc), tool directives (`eslint-disable`, `@ts-`, `noqa`, `//go:generate`, `//nolint`, Go example `// Output:` blocks, Rust `// SAFETY:`, `//noinspection`, `@formatter:off`), rationale comments, Python rich comparisons (`>`/`==` that may return non-`bool` like NumPy scalars), or dangling `else` structures.
-  - **Tier 2 (`DIAGNOSTIC`):** Evidence-backed findings with exact source spans (no-op `try/catch`, Python rich-comparison boolean wrappers, reinvented same-language utilities, deep nesting, single-use pass-through wrappers, parroting docstrings, single-use return temporaries). Reported for guided review, never auto-rewritten blindly.
+  - **Tier 2 (`DIAGNOSTIC`):** Evidence-backed findings with exact source spans (empty `catch`/`except`, no-op `try/catch`, redundant `else`, Python rich-comparison boolean wrappers, reinvented same-language utilities, deep nesting, single-use pass-through wrappers, parroting docstrings, single-use return temporaries). Reported for guided review, never auto-rewritten blindly.
 - **Fail-closed:** Files with syntax parse errors are skipped (and `--fail-on-findings` exits non-zero when any file is skipped).
 - **Transactional apply, export guard, and auto-rollback:** Before and after `--apply`, CodeChisel verifies AST parse health, confirms exported public signatures did not change, and optionally runs your test/typecheck suite (`--verify "npm test"` with configurable timeout). Any write error, spawn error, timeout, or non-zero exit rolls back unmodified files, deliberately skips overwriting any file modified externally while `--verify` was running, and explicitly reports any skipped or failed restore in `rollback_errors`.
 
@@ -102,6 +102,10 @@ codechisel scan
 codechisel scan --base main
 codechisel scan src/api.ts
 codechisel scan --all --format json
+
+# Filter by safety tier or rule ID (repeatable)
+codechisel scan --tier safe
+codechisel scan --rule expr/redundant-bool
 
 # Fail CI / pre-commit if findings exist or any file is skipped (exit code 2)
 codechisel scan --base main --fail-on-findings
@@ -232,7 +236,7 @@ CodeChisel ships a built-in stdio MCP server inside the same binary, so no Node 
 
 | Primitive | Kind | What it does |
 | --- | --- | --- |
-| `scan_slop` | Tool | Read-only AST scan of git diff or explicit paths inside root |
+| `scan_slop` | Tool | Read-only AST scan of git diff or explicit paths inside root (supports `tier`/`rules` filters; omits clean files by default with `include_clean_files: false`) |
 | `clean_safe` | Tool | Tier 1 deterministic AST cleanup (`dry_run: true` default) with syntax, export, and optional test verification |
 | `repo_conventions` | Tool | Profiles comment ratio, function size, JS style, and existing shared utilities |
 | `verify_changes` | Tool | Verifies AST parse health and optionally runs a verification command (requires `--allow-exec`) |
@@ -285,7 +289,9 @@ Run `codechisel explain <rule-id>` for a rule's full safety guards and examples.
 - `syntax/empty-block`: Empty `else {}` (TS/JS, Go, Rust, Java, Kotlin; only where removal can never re-attach a dangling `else`, and never when a comment sits inside or before it) and `else: pass` (Python)
 
 ### Tier 2: Evidence-Backed Diagnostics
+- `control/empty-catch`: Empty `catch` / `except` handlers that silently swallow errors with no comment (including trailing same-line comments) explaining why, skipping expected-exception `try { ... fail(...) }` test blocks (TS/JS, Python, Java, Kotlin)
 - `control/noop-try-catch`: `try/catch` or `try/except` blocks that solely rethrow/re-raise (TS/JS, Java, Kotlin, and Python excluding `except*`)
+- `control/redundant-else`: Unnecessary braced `else` block (or Python `else:` suite) wrapping multi-statement or nested logic after an `if` branch that unconditionally exits (`return`/`throw`/`raise`/`break`/`continue`), skipping `else if` chains, expression-position `if/else` in Rust/Kotlin, Go `if` initializers, braceless outer statements, and symmetric single-statement `else` branches
 - `expr/redundant-bool`: Python only: rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
 - `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family (Java and Kotlin share one). Instance methods and `override`, `expect`, or `actual` declarations are never compared. Test files, test source sets (`src/*Test/`, `src/testFixtures/`), and generic names (`main`, `get`, `parse`, `equals`) are not indexed. Under the default `utility_dirs`, JVM `shared/` or `common/` module roots and Gradle source sets such as `commonMain/` do not by themselves mark a file as a utility, while utility packages such as `packages/utils/src/` and inner `utils/` folders are still indexed
 - `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once (TS/JS, Python, Go, Rust). Forwards that span lines, chain or nest calls, or pass closures are skipped

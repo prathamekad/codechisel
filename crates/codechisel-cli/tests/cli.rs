@@ -408,3 +408,329 @@ fn cli_scan_text_footer_reports_skipped_files_and_rule_breakdown() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_scan_filters_by_tier_in_json_and_sarif() {
+    let root = workspace_root();
+    let run_scan = |extra_args: &[&str]| {
+        let out = Command::new(bin_path())
+            .args(["scan", "--root", root.to_str().unwrap()])
+            .args(extra_args)
+            .arg("fixtures/ts_slop/sample.ts")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+
+    let all = run_scan(&["--format", "json"]);
+    let all_safe = all["safe_fixable"].as_u64().unwrap();
+    let all_diag = all["diagnostics"].as_u64().unwrap();
+    assert!(all_safe > 0 && all_diag > 0, "{all}");
+
+    let safe_json = run_scan(&["--format", "json", "--tier", "safe"]);
+    assert_eq!(safe_json["files_scanned"], 1);
+    assert_eq!(safe_json["files_skipped"], 0);
+    assert_eq!(safe_json["total_findings"], all_safe);
+    assert_eq!(safe_json["safe_fixable"], all_safe);
+    assert_eq!(safe_json["diagnostics"], 0);
+    let safe_findings = safe_json["files"][0]["findings"].as_array().unwrap();
+    assert_eq!(safe_findings.len() as u64, all_safe);
+    assert!(safe_findings.iter().all(|f| f["tier"] == "safe"));
+
+    let diag_json = run_scan(&["--format", "json", "--tier", "diagnostic"]);
+    assert_eq!(diag_json["files_scanned"], 1);
+    assert_eq!(diag_json["files_skipped"], 0);
+    assert_eq!(diag_json["total_findings"], all_diag);
+    assert_eq!(diag_json["safe_fixable"], 0);
+    assert_eq!(diag_json["diagnostics"], all_diag);
+    let diag_findings = diag_json["files"][0]["findings"].as_array().unwrap();
+    assert_eq!(diag_findings.len() as u64, all_diag);
+    assert!(diag_findings.iter().all(|f| f["tier"] == "diagnostic"));
+
+    let safe_sarif = run_scan(&["--format", "sarif", "--tier", "safe"]);
+    let safe_results = safe_sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(safe_results.len() as u64, all_safe);
+    assert!(
+        safe_results
+            .iter()
+            .all(|r| r["properties"]["tier"] == "safe")
+    );
+    let safe_rules = safe_sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(!safe_rules.is_empty());
+    assert!(safe_rules.iter().all(|r| r["properties"]["tier"] == "safe"));
+
+    let diag_sarif = run_scan(&["--format", "sarif", "--tier", "diagnostic"]);
+    let diag_results = diag_sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(diag_results.len() as u64, all_diag);
+    assert!(
+        diag_results
+            .iter()
+            .all(|r| r["properties"]["tier"] == "diagnostic")
+    );
+    let diag_rules = diag_sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(!diag_rules.is_empty());
+    assert!(
+        diag_rules
+            .iter()
+            .all(|r| r["properties"]["tier"] == "diagnostic")
+    );
+}
+
+#[test]
+fn cli_scan_filters_by_repeatable_rules_and_combined_tier() {
+    let root = workspace_root();
+    let out = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--rule",
+            "expr/redundant-bool",
+            "--rule",
+            "comment/emoji-noise",
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let findings = report["files"][0]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 2, "{report}");
+    assert_eq!(report["total_findings"], 2);
+    assert_eq!(report["safe_fixable"], 2);
+    assert_eq!(report["diagnostics"], 0);
+    let rule_ids: Vec<&str> = findings
+        .iter()
+        .map(|f| f["rule_id"].as_str().unwrap())
+        .collect();
+    assert!(rule_ids.contains(&"expr/redundant-bool"));
+    assert!(rule_ids.contains(&"comment/emoji-noise"));
+
+    // Combining --tier safe with one safe rule and one diagnostic rule keeps only the safe rule.
+    let combined = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--tier",
+            "safe",
+            "--rule",
+            "expr/redundant-bool",
+            "--rule",
+            "control/noop-try-catch",
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        combined.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+    let combined_report: Value = serde_json::from_slice(&combined.stdout).unwrap();
+    let combined_findings = combined_report["files"][0]["findings"].as_array().unwrap();
+    assert_eq!(combined_findings.len(), 1, "{combined_report}");
+    assert_eq!(combined_findings[0]["rule_id"], "expr/redundant-bool");
+    assert_eq!(combined_findings[0]["tier"], "safe");
+    assert_eq!(combined_report["total_findings"], 1);
+    assert_eq!(combined_report["safe_fixable"], 1);
+    assert_eq!(combined_report["diagnostics"], 0);
+}
+
+#[test]
+fn cli_scan_unknown_rule_exits_one_with_known_rules_on_stderr() {
+    let out = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            workspace_root().to_str().unwrap(),
+            "--rule",
+            "unknown/rule",
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown/rule"), "{stderr}");
+    assert!(stderr.contains("Known rules:"), "{stderr}");
+    for rule in KNOWN_RULES {
+        assert!(
+            stderr.contains(rule.id),
+            "stderr missing known rule {}: {stderr}",
+            rule.id
+        );
+    }
+}
+
+#[test]
+fn cli_scan_tier_filter_with_fail_on_findings_respects_filtered_results_and_parse_errors() {
+    let id = std::process::id();
+    let dir = std::env::temp_dir().join(format!("codechisel-cli-tier-fail-{id}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("safe_only.ts"),
+        "// ==========================================\nexport const ok = true;\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("broken.ts"), "export function ( { @@@\n").unwrap();
+
+    // Only safe findings exist: filtering to --tier diagnostic leaves 0 findings -> exit 0.
+    let safe_filtered = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            dir.to_str().unwrap(),
+            "--tier",
+            "diagnostic",
+            "--fail-on-findings",
+            "safe_only.ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        safe_filtered.status.success(),
+        "expected exit 0, got {:?}; stderr: {}",
+        safe_filtered.status.code(),
+        String::from_utf8_lossy(&safe_filtered.stderr)
+    );
+
+    // Broken file (parse error) must still fail closed with exit 2 even when filtered.
+    let broken_filtered = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            dir.to_str().unwrap(),
+            "--tier",
+            "diagnostic",
+            "--fail-on-findings",
+            "broken.ts",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        broken_filtered.status.code(),
+        Some(2),
+        "expected exit 2 on parse error, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&broken_filtered.stdout),
+        String::from_utf8_lossy(&broken_filtered.stderr)
+    );
+
+    // SARIF output with --tier diagnostic --fail-on-findings on a repo with a safe-only file
+    // and a SkippedParseError file must exit 2 with empty rules/results, executionSuccessful: false,
+    // and preserved toolExecutionNotifications.
+    let sarif_filtered = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            dir.to_str().unwrap(),
+            "--all",
+            "--format",
+            "sarif",
+            "--tier",
+            "diagnostic",
+            "--fail-on-findings",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sarif_filtered.status.code(),
+        Some(2),
+        "expected exit 2 for SARIF with skipped parse error, stderr: {}",
+        String::from_utf8_lossy(&sarif_filtered.stderr)
+    );
+    let sarif: Value = serde_json::from_slice(&sarif_filtered.stdout).unwrap();
+    let run = &sarif["runs"][0];
+    assert_eq!(run["tool"]["driver"]["rules"], json!([]));
+    assert_eq!(run["results"], json!([]));
+    let invocation = &run["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    let notifications = invocation["toolExecutionNotifications"]
+        .as_array()
+        .expect("expected preserved toolExecutionNotifications");
+    assert_eq!(notifications.len(), 1, "{sarif}");
+    assert_eq!(
+        notifications[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "broken.ts"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_scan_empty_rule_exits_one_and_contradictory_tier_rule_exits_zero() {
+    let root = workspace_root();
+
+    let empty_rule = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            root.to_str().unwrap(),
+            "--rule",
+            "",
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(empty_rule.status.code(), Some(1));
+    assert!(
+        empty_rule.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&empty_rule.stdout)
+    );
+    let stderr = String::from_utf8(empty_rule.stderr).unwrap();
+    assert!(
+        stderr.contains("error:") && stderr.contains("Known rules:"),
+        "expected error on stderr, got: {stderr}"
+    );
+
+    let contradictory = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            root.to_str().unwrap(),
+            "--format",
+            "json",
+            "--tier",
+            "safe",
+            "--rule",
+            "control/empty-catch",
+            "--fail-on-findings",
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        contradictory.status.success(),
+        "expected exit 0, got {:?}; stderr: {}",
+        contradictory.status.code(),
+        String::from_utf8_lossy(&contradictory.stderr)
+    );
+    let report: Value = serde_json::from_slice(&contradictory.stdout).unwrap();
+    assert_eq!(report["total_findings"], 0);
+    assert_eq!(report["safe_fixable"], 0);
+    assert_eq!(report["diagnostics"], 0);
+}

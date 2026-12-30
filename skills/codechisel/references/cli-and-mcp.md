@@ -5,7 +5,7 @@
 | Tool | Purpose | Safety Notes |
 | --- | --- | --- |
 | `repo_conventions` | Profiles quote style, semicolon rate, comment density, avg function size, and `existing_utils` | Read-only |
-| `scan_slop` | AST scan for Tier 1 (`safe`) and Tier 2 (`diagnostic`) findings | Read-only; defaults to `scope: "git_diff"` |
+| `scan_slop` | AST scan for Tier 1 (`safe`) and Tier 2 (`diagnostic`) findings | Read-only; defaults to `scope: "git_diff"`; omits clean zero-finding files by default (`include_clean_files: false`) and accepts optional `tier` and `rules` filters |
 | `clean_safe` | Deterministic Tier 1 AST edits with syntax + export signature guards | Defaults to `dry_run: true`; `verify_command` requires `--allow-exec` |
 | `verify_changes` | AST syntax health check across scoped files | Optional `command` requires `--allow-exec` |
 
@@ -31,6 +31,8 @@ codechisel scan
 codechisel scan --base main
 codechisel scan src/api.ts
 codechisel scan --all --format json
+codechisel scan --tier safe
+codechisel scan --rule <rule-id>                 # repeatable; filter by rule ID
 codechisel scan --base main --fail-on-findings   # exit 2 on findings or parse-error skips
 codechisel scan --base main --format sarif > codechisel.sarif   # SARIF 2.1.0 for GitHub Code Scanning
 

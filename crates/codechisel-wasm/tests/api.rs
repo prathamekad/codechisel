@@ -68,19 +68,29 @@ fn scan_json_reports_findings_and_fails_closed_on_parse_errors() {
     let report = parse(scan_json("sample.py", &source));
     assert_eq!(report["language"], "python");
     assert_eq!(report["parse_errors"], 0);
+    assert!(report.get("parse_error_span").is_none());
     assert!(report["total_findings"].as_u64().unwrap() > 0);
     assert!(report.get("cleaned").is_none());
+
+    let clean_valid = parse(clean_json("sample.py", &source));
+    assert_eq!(clean_valid["parse_errors"], 0);
+    assert!(clean_valid.get("parse_error_span").is_none());
 
     let broken = parse(scan_json(
         "broken.ts",
         "export function broken( { return ;;\n",
     ));
     assert!(broken["parse_errors"].as_u64().unwrap() > 0);
+    assert_eq!(broken["parse_error_span"]["start_line"].as_u64(), Some(1));
+    assert!(broken["parse_error_span"]["start_col"].as_u64().unwrap() >= 1);
     assert_eq!(broken["total_findings"], 0);
     let broken = parse(clean_json(
         "broken.ts",
         "export function broken( { return ;;\n",
     ));
+    assert!(broken["parse_errors"].as_u64().unwrap() > 0);
+    assert_eq!(broken["parse_error_span"]["start_line"].as_u64(), Some(1));
+    assert!(broken["parse_error_span"]["start_col"].as_u64().unwrap() >= 1);
     assert!(
         broken["skipped_reason"]
             .as_str()
@@ -90,6 +100,28 @@ fn scan_json_reports_findings_and_fails_closed_on_parse_errors() {
 
     let err = scan_json("notes.rb", "puts 1").unwrap_err();
     assert!(err.contains("unsupported language"), "{err}");
+}
+
+#[test]
+fn inline_suppressions_apply_in_scan_and_clean() {
+    let unsuppressed = "export function isAdult(age: number): boolean {\n  if (age >= 18) {\n    return true;\n  } else {\n    return false;\n  }\n}\n";
+    let baseline_scan = parse(scan_json("guard.ts", unsuppressed));
+    assert!(baseline_scan["safe_fixable"].as_u64().unwrap() > 0);
+    let baseline_clean = parse(clean_json("guard.ts", unsuppressed));
+    assert!(baseline_clean["edits_applied"].as_u64().unwrap() > 0);
+    assert_ne!(baseline_clean["cleaned"].as_str().unwrap(), unsuppressed);
+
+    let suppressed = "export function isAdult(age: number): boolean {\n  // codechisel-ignore-next-line\n  if (age >= 18) {\n    return true;\n  } else {\n    return false;\n  }\n}\n";
+    let scan = parse(scan_json("guard.ts", suppressed));
+    assert_eq!(scan["parse_errors"], 0);
+    assert_eq!(scan["total_findings"], 0);
+    assert_eq!(scan["safe_fixable"], 0);
+
+    let clean = parse(clean_json("guard.ts", suppressed));
+    assert_eq!(clean["parse_errors"], 0);
+    assert_eq!(clean["total_findings"], 0);
+    assert_eq!(clean["edits_applied"], 0);
+    assert_eq!(clean["cleaned"].as_str().unwrap(), suppressed);
 }
 
 #[test]

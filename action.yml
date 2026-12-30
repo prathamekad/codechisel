@@ -157,7 +157,11 @@ runs:
           def prop: data | gsub(":"; "%3A") | gsub(","; "%2C");
           .files[] | .path as $path
           | if .status != "scanned" then
-              "::warning file=\($path | prop),title=codechisel skipped file::\(.status) (parse errors: \(.parse_errors))"
+              if .parse_error_span != null then
+                "::warning file=\($path | prop),line=\(.parse_error_span.start_line),title=codechisel skipped file::\(.status) (parse errors: \(.parse_errors), first at line \(.parse_error_span.start_line))"
+              else
+                "::warning file=\($path | prop),title=codechisel skipped file::\(.status) (parse errors: \(.parse_errors))"
+              end
             else
               .findings[]
               | (if .tier == "safe" then ["warning", "SAFE-FIX"] else ["notice", "DIAGNOSTIC"] end) as [$level, $tag]

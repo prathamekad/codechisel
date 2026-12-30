@@ -38,6 +38,12 @@ enum Commands {
     Scan {
         #[command(flatten)]
         scope: ScopeArgs,
+        /// Only report findings of this tier (`safe` or `diagnostic`).
+        #[arg(long, value_enum)]
+        tier: Option<TierFilter>,
+        /// Only report findings matching this rule ID (repeatable).
+        #[arg(long = "rule", value_name = "RULE_ID")]
+        rules: Vec<String>,
         /// `sarif` emits SARIF 2.1.0 for GitHub Code Scanning and other SARIF consumers.
         #[arg(long, value_enum, default_value_t = ScanOutputFormat::Text)]
         format: ScanOutputFormat,
@@ -148,6 +154,21 @@ enum ScanOutputFormat {
     Sarif,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TierFilter {
+    Safe,
+    Diagnostic,
+}
+
+impl From<TierFilter> for Tier {
+    fn from(value: TierFilter) -> Self {
+        match value {
+            TierFilter::Safe => Tier::Safe,
+            TierFilter::Diagnostic => Tier::Diagnostic,
+        }
+    }
+}
+
 /// Prints the error so callers can return `ExitCode::FAILURE` before doing any work.
 fn load_cli_config(root: &Path, explicit: Option<&Path>) -> Option<ChiselConfig> {
     load_config(root, explicit)
@@ -186,15 +207,24 @@ fn main() -> ExitCode {
     match cli.command {
         Commands::Scan {
             scope,
+            tier,
+            rules,
             format,
             fail_on_findings,
         } => {
+            for id in &rules {
+                if known_rule(id).is_none() {
+                    print_unknown_rule_error(id);
+                    return ExitCode::FAILURE;
+                }
+            }
             let Some(config) = load_cli_config(&scope.root, scope.config.as_deref()) else {
                 return ExitCode::FAILURE;
             };
             let scan_scope = resolve_scope(&scope);
             match scan_repo_with_config(&scope.root, &scan_scope, &config) {
-                Ok(report) => {
+                Ok(mut report) => {
+                    report.filter_findings(tier.map(Into::into), &rules);
                     match format {
                         ScanOutputFormat::Json => {
                             println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -349,16 +379,20 @@ fn run_explain(rule_id: Option<&str>, format: OutputFormat) -> ExitCode {
                 ExitCode::SUCCESS
             }
             None => {
-                let known = KNOWN_RULES
-                    .iter()
-                    .map(|r| r.id)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                eprintln!("error: unknown rule ID `{id}`\nKnown rules: {known}");
+                print_unknown_rule_error(id);
                 ExitCode::FAILURE
             }
         },
     }
+}
+
+fn print_unknown_rule_error(id: &str) {
+    let known = KNOWN_RULES
+        .iter()
+        .map(|r| r.id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("error: unknown rule ID `{id}`\nKnown rules: {known}");
 }
 
 fn tier_label(tier: Tier) -> &'static str {

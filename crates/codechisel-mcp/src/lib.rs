@@ -1,5 +1,6 @@
+use codechisel_core::config::{KNOWN_RULES, known_rule};
 use codechisel_core::history::{RunSource, record_clean};
-use codechisel_core::model::ScanScope;
+use codechisel_core::model::{ScanScope, Tier};
 use codechisel_core::{
     TOOL_VERSION, clean_repo, clean_repo_with_timeout, get_repo_conventions, scan_repo,
     verify_workspace, verify_workspace_with_timeout,
@@ -300,6 +301,7 @@ fn handle_tools_list(allow_exec: bool) -> Value {
     } else {
         "Shell verification commands are disabled by default; start the server with `--allow-exec` to enable running test commands."
     };
+    let known_rule_ids: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
 
     json!({
         "tools": [
@@ -319,7 +321,10 @@ fn handle_tools_list(allow_exec: bool) -> Value {
                         "root": { "type": "string", "description": "Repository root path (defaults to server root)." },
                         "scope": { "type": "string", "enum": ["git_diff", "all", "paths"], "default": "git_diff" },
                         "base": { "type": "string", "description": "Optional git base ref (e.g. 'main') when scope is 'git_diff'." },
-                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Explicit files or directories inside root (infers scope='paths' if scope is omitted)." }
+                        "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Explicit files or directories inside root (infers scope='paths' if scope is omitted)." },
+                        "tier": { "type": "string", "enum": ["safe", "diagnostic"], "description": "Optional filter to report only Tier 1 ('safe') or Tier 2 ('diagnostic') findings." },
+                        "rules": { "type": "array", "items": { "type": "string", "enum": known_rule_ids }, "minItems": 1, "description": "Optional list of rule IDs to include (e.g. ['expr/redundant-bool'])." },
+                        "include_clean_files": { "type": "boolean", "default": false, "description": "When false (default), omits scanned files with zero reported findings from `files` to keep responses compact while keeping `files_scanned` exact." }
                     }
                 }
             },
@@ -405,11 +410,40 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
 
     match name {
         "scan_slop" => {
-            reject_unknown_keys(&args, &["root", "scope", "base", "paths"])?;
+            reject_unknown_keys(
+                &args,
+                &[
+                    "root",
+                    "scope",
+                    "base",
+                    "paths",
+                    "tier",
+                    "rules",
+                    "include_clean_files",
+                ],
+            )?;
             let root = resolve_root(&args, config)?;
             let scope = parse_scope(&args)?;
+            let tier = parse_optional_tier(&args)?;
+            let rules = parse_optional_rules(&args)?;
+            let include_clean_files = match args.get("include_clean_files") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err((
+                        -32602,
+                        "Invalid params: `include_clean_files` must be a boolean".to_string(),
+                    ));
+                }
+            };
             Ok(match scan_repo(&root, &scope) {
-                Ok(report) => tool_json(&report),
+                Ok(mut report) => {
+                    report.filter_findings(tier, &rules);
+                    if !include_clean_files {
+                        report.strip_clean_files();
+                    }
+                    tool_json(&report)
+                }
                 Err(err) => tool_error(&err.to_string()),
             })
         }
@@ -518,6 +552,68 @@ fn parse_optional_string(
         }
         Some(_) => Err((-32602, format!("Invalid params: `{key}` must be a string"))),
     }
+}
+
+fn parse_optional_tier(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Option<Tier>, (i32, String)> {
+    match args.get("tier") {
+        None => Ok(None),
+        Some(Value::String(s)) => match s.as_str() {
+            "safe" => Ok(Some(Tier::Safe)),
+            "diagnostic" => Ok(Some(Tier::Diagnostic)),
+            other => Err((
+                -32602,
+                format!("Invalid params: unknown tier `{other}` (expected safe or diagnostic)"),
+            )),
+        },
+        Some(_) => Err((
+            -32602,
+            "Invalid params: `tier` must be a string".to_string(),
+        )),
+    }
+}
+
+fn parse_optional_rules(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, (i32, String)> {
+    let Some(raw) = args.get("rules") else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err((
+            -32602,
+            "Invalid params: `rules` must be an array of strings".to_string(),
+        ));
+    };
+    if arr.is_empty() {
+        return Err((
+            -32602,
+            "Invalid params: `rules` array must not be empty".to_string(),
+        ));
+    }
+    let mut rules = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.as_str() else {
+            return Err((
+                -32602,
+                "Invalid params: every entry in `rules` must be a string".to_string(),
+            ));
+        };
+        if known_rule(id).is_none() {
+            let known = KNOWN_RULES
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                -32602,
+                format!("Invalid params: unknown rule ID `{id}` (known rules: {known})"),
+            ));
+        }
+        rules.push(id.to_string());
+    }
+    Ok(rules)
 }
 
 fn resolve_root(
@@ -693,7 +789,7 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i32, String)> {
         "Clean AI-generated bloat from the current diff without altering core logic or public contracts:\n\
          1. Call `scan_slop` {scope_hint} to identify Tier 1 (safe auto-fixable) and Tier 2 (structural diagnostic) findings.\n\
          2. Call `clean_safe` {scope_hint} with `dry_run: true` to review the deterministic Tier 1 diff, then apply with `dry_run: false`.\n\
-         3. Call `repo_conventions` and address any high-signal Tier 2 diagnostics (no-op try/catch, reinvented utilities, deep nesting, single-use wrappers, parroting docstrings) in the repository's own style—without changing runtime behavior or public exports.\n\
+         3. Call `repo_conventions` and address any high-signal Tier 2 diagnostics (empty catch/except, no-op try/catch, redundant else, reinvented utilities, deep nesting, single-use wrappers, parroting docstrings) in the repository's own style—without changing runtime behavior or public exports.\n\
          4. Call `verify_changes` (and run the project's test/typecheck suite) to confirm zero regressions."
     );
 
@@ -867,5 +963,200 @@ mod tests {
         assert_eq!(explicit["passed"], true, "{explicit}");
         assert!(explicit.get("timed_out").is_none(), "{explicit}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn call_scan_slop(root: &Path, arguments: Value) -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "scan_slop",
+                "arguments": arguments
+            }
+        });
+        handle_message(&req, root).unwrap()
+    }
+
+    fn unwrap_tool_json(resp: &Value) -> Value {
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn scan_slop_omits_clean_files_by_default_and_includes_when_requested() {
+        let dir =
+            std::env::temp_dir().join(format!("codechisel-mcp-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("clean.ts"), "export const value = 42;\n").unwrap();
+        std::fs::write(
+            dir.join("slop.ts"),
+            "// ==========================================\nexport const ok = true;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("broken.ts"), "export function ( { @@@\n").unwrap();
+
+        let compact = unwrap_tool_json(&call_scan_slop(&dir, json!({ "scope": "all" })));
+        assert_eq!(compact["files_scanned"], 2);
+        assert_eq!(compact["files_skipped"], 1);
+        assert!(compact["total_findings"].as_u64().unwrap() >= 1);
+        let compact_paths: Vec<&str> = compact["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(!compact_paths.contains(&"clean.ts"), "{compact_paths:?}");
+        assert!(compact_paths.contains(&"slop.ts"), "{compact_paths:?}");
+        assert!(compact_paths.contains(&"broken.ts"), "{compact_paths:?}");
+
+        let full = unwrap_tool_json(&call_scan_slop(
+            &dir,
+            json!({ "scope": "all", "include_clean_files": true }),
+        ));
+        assert_eq!(full["files_scanned"], 2);
+        assert_eq!(full["files_skipped"], 1);
+        assert_eq!(full["total_findings"], compact["total_findings"]);
+        let full_paths: Vec<&str> = full["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(full_paths.contains(&"clean.ts"), "{full_paths:?}");
+        assert!(full_paths.contains(&"slop.ts"), "{full_paths:?}");
+        assert!(full_paths.contains(&"broken.ts"), "{full_paths:?}");
+
+        // Filtering away all findings from slop.ts also strips it in compact mode, while keeping broken.ts.
+        let filtered_compact = unwrap_tool_json(&call_scan_slop(
+            &dir,
+            json!({ "scope": "all", "tier": "diagnostic" }),
+        ));
+        assert_eq!(filtered_compact["files_scanned"], 2);
+        assert_eq!(filtered_compact["files_skipped"], 1);
+        assert_eq!(filtered_compact["total_findings"], 0);
+        let filtered_paths: Vec<&str> = filtered_compact["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(filtered_paths, vec!["broken.ts"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_slop_filters_by_tier_and_rules_and_rejects_invalid_params() {
+        let root = workspace_root();
+
+        let all = unwrap_tool_json(&call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"] }),
+        ));
+        let all_safe = all["safe_fixable"].as_u64().unwrap();
+        let all_diag = all["diagnostics"].as_u64().unwrap();
+        assert!(all_safe > 0 && all_diag > 0, "{all}");
+
+        let safe_only = unwrap_tool_json(&call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "tier": "safe" }),
+        ));
+        assert_eq!(safe_only["safe_fixable"], all_safe);
+        assert_eq!(safe_only["diagnostics"], 0);
+        assert_eq!(safe_only["total_findings"], all_safe);
+        for f in safe_only["files"][0]["findings"].as_array().unwrap() {
+            assert_eq!(f["tier"], "safe");
+        }
+
+        let diag_only = unwrap_tool_json(&call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "tier": "diagnostic" }),
+        ));
+        assert_eq!(diag_only["diagnostics"], all_diag);
+        assert_eq!(diag_only["safe_fixable"], 0);
+        assert_eq!(diag_only["total_findings"], all_diag);
+        for f in diag_only["files"][0]["findings"].as_array().unwrap() {
+            assert_eq!(f["tier"], "diagnostic");
+        }
+
+        let rules_only = unwrap_tool_json(&call_scan_slop(
+            &root,
+            json!({
+                "paths": ["fixtures/ts_slop/sample.ts"],
+                "rules": ["expr/redundant-bool", "comment/emoji-noise"]
+            }),
+        ));
+        let rule_findings = rules_only["files"][0]["findings"].as_array().unwrap();
+        assert_eq!(rule_findings.len(), 2, "{rules_only}");
+        assert_eq!(rules_only["total_findings"], 2);
+        let ids: Vec<&str> = rule_findings
+            .iter()
+            .map(|f| f["rule_id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&"expr/redundant-bool"));
+        assert!(ids.contains(&"comment/emoji-noise"));
+
+        let bad_tier = call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "tier": "invalid" }),
+        );
+        assert_eq!(bad_tier["error"]["code"], -32602);
+
+        let bad_tier_type = call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "tier": 1 }),
+        );
+        assert_eq!(bad_tier_type["error"]["code"], -32602);
+
+        let bad_rule = call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "rules": ["unknown/rule"] }),
+        );
+        assert_eq!(bad_rule["error"]["code"], -32602);
+        assert!(
+            bad_rule["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unknown/rule")
+        );
+
+        let empty_rules = call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "rules": [] }),
+        );
+        assert_eq!(empty_rules["error"]["code"], -32602);
+
+        let bad_include = call_scan_slop(
+            &root,
+            json!({ "paths": ["fixtures/ts_slop/sample.ts"], "include_clean_files": "yes" }),
+        );
+        assert_eq!(bad_include["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_list_advertises_all_known_rule_ids_in_scan_slop_schema() {
+        let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+        let resp = handle_message(&req, &workspace_root()).unwrap();
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        let scan_slop = tools.iter().find(|t| t["name"] == "scan_slop").unwrap();
+        let rule_enum: Vec<&str> = scan_slop["inputSchema"]["properties"]["rules"]["items"]["enum"]
+            .as_array()
+            .expect("scan_slop rules.items.enum")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let expected: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
+        assert_eq!(rule_enum, expected);
+        assert!(rule_enum.contains(&"control/empty-catch"));
+        assert!(rule_enum.contains(&"control/redundant-else"));
+        assert!(
+            scan_slop["inputSchema"]["properties"]["include_clean_files"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("omits scanned files with zero reported findings")
+        );
     }
 }

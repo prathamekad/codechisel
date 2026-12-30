@@ -30,10 +30,12 @@ if (!user || !user.active || !hasAccess(user) || !isVisible(user)) return;
 return render(user);
 ```
 
+- **Empty `catch` / `except`:** Never silently swallow errors in an empty `catch (e) {}` or `except Exception: pass`. Handle, log, or rethrow the error, or add a comment explaining why ignoring it is intentional.
 - **No-op `try/catch`:** Omit `try { ... } catch (err) { throw err; }`, `try: ... except Exception: raise`, Java `catch (E e) { throw e; }`, and Kotlin `catch (e: E) { throw e }` unless catching adds context, cleans up resources, or handles the error.
   - **Python edge case:** Do NOT unwrap `except*` (changes `ExceptionGroup` semantics) or `except E as e: raise e` when traceback frame identity matters.
   - **JS/TS edge case:** Unwrapping `try` into surrounding scope can trigger `const` redeclaration, shadowing, braceless `if`, or ASI `[...]` / `(...)` hazards — always re-check carefully.
   - **Go and Rust:** Plain error propagation (`if err != nil { return err }`, `?`) is idiomatic, and CodeChisel never flags it.
+- **Redundant `else` after early exit:** Drop an `else` block wrapping multi-statement or nested logic after an `if` branch that unconditionally exits (`return`, `throw`, `raise`, `break`, or `continue`) and unindent its body to keep control flow flat. Leave `else if` chains, Go `if` initializers, expression-position `if/else` (Rust, Kotlin), and symmetric single-statement `else` branches alone.
 - **Empty `else`:** Never emit empty `else {}` or `else: pass`. (CodeChisel's auto-fixer intentionally skips removing `else {}` after braceless, semicolon-free `if` bodies to prevent JS ASI re-attachment and dangling-`else` bugs, and keeps any empty branch that holds or follows a comment.)
 
 ## Expressions & Abstractions

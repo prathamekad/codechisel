@@ -43,6 +43,11 @@ pub fn scan_json(language: &str, source: &str) -> Result<String, String> {
     let mut report = summary(language, &findings);
     report.insert("path".into(), json!(file));
     report.insert("parse_errors".into(), json!(parsed.parse_errors));
+    if parsed.parse_errors > 0
+        && let Some(err_span) = parsed.first_error
+    {
+        report.insert("parse_error_span".into(), json!(err_span));
+    }
     report.insert("findings".into(), json!(findings));
     Ok(Value::Object(report).to_string())
 }

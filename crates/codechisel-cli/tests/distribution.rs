@@ -356,6 +356,19 @@ fn composite_action_verifies_checksums_and_never_interpolates_inputs_into_script
     ] {
         assert!(run.contains(annotation), "{annotation}");
     }
+    assert!(run.contains("if .parse_error_span != null then"));
+    let skipped_span_line = run
+        .lines()
+        .find(|l| l.contains(".parse_error_span.start_line"))
+        .expect("action.yml missing .parse_error_span skipped-file annotation");
+    assert!(
+        skipped_span_line.contains(r"line=\(.parse_error_span.start_line)"),
+        "expected line= in skipped-file annotation: {skipped_span_line}"
+    );
+    assert!(
+        !skipped_span_line.contains("col="),
+        "skipped-file annotation must not emit raw byte col=: {skipped_span_line}"
+    );
     // Scanned source text must never be read as workflow commands.
     assert!(
         run.contains(r#"echo "::stop-commands::$token""#) && run.contains(r#"echo "::$token::""#)
