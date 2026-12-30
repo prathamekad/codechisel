@@ -6,9 +6,9 @@ use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::suppressions::is_suppression_comment;
 use crate::rules::{
     NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
-    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature, safe_fix,
-    single_use_return_temp, single_use_wrapper, span_covering, split_identifier_words,
-    starts_with_any_ignore_case, utility_map,
+    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature,
+    redundant_else, safe_fix, single_use_return_temp, single_use_wrapper, span_covering,
+    split_identifier_words, starts_with_any_ignore_case, utility_map,
 };
 use std::collections::{BTreeSet, HashMap};
 use tree_sitter::Node;
@@ -129,6 +129,9 @@ fn check_go(
             "if_statement" => {
                 if !is_else_if && !bools_rebound {
                     check_redundant_bool_if(file, source, node, findings);
+                }
+                if !is_else_if {
+                    check_redundant_else(file, node, findings);
                 }
                 check_empty_else(file, source, node, findings);
             }
@@ -369,6 +372,42 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
         node = inner;
     }
     node
+}
+
+/// Tier 2 Diagnostic: unnecessary `else` wrapping multi-statement or nested logic after an
+/// `if` branch that unconditionally exits. Skips `if` initializers (whose bindings remain in
+/// scope inside `else`), `else if` chains, empty `else {}`, and simple single-statement `else`.
+fn check_redundant_else(file: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if node.child_by_field_name("initializer").is_some() {
+        return;
+    }
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    if alt.kind() != "block" {
+        return;
+    }
+    let cons_stmts = block_statements(cons);
+    let exits = cons_stmts.last().is_some_and(|stmt| {
+        matches!(
+            stmt.kind(),
+            "return_statement" | "break_statement" | "continue_statement" | "goto_statement"
+        )
+    });
+    if !exits {
+        return;
+    }
+    let alt_stmts = block_statements(alt);
+    let non_trivial = alt_stmts.len() >= 2
+        || alt_stmts
+            .first()
+            .is_some_and(|stmt| GO_NESTING.nesting.contains(&stmt.kind()));
+    if non_trivial {
+        findings.push(redundant_else(file, alt));
+    }
 }
 
 /// Tier 1 Safe: drop an empty `else {}`. Go requires braces on every branch, so removing
@@ -1368,5 +1407,32 @@ func ApplyCoupon(total float64, code string, member bool, items int) float64 {
         let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
         assert_eq!(second.total_edits, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redundant_else_flags_nontrivial_blocks_after_exit_and_skips_initializers() {
+        let flagged = "package p\n\nfunc load(id string) string {\n\tif id == \"\" {\n\t\treturn \"\"\n\t} else {\n\t\tval := fetch(id)\n\t\treturn normalize(val)\n\t}\n}\n\nfunc nested(ok bool, x int) int {\n\tif !ok {\n\t\treturn 0\n\t} else {\n\t\tif x > 0 {\n\t\t\treturn x\n\t\t}\n\t}\n\treturn 1\n}\n\nfunc fetch(s string) string { return s }\nfunc normalize(s string) string { return s }\n";
+        let hits: Vec<_> = findings(flagged)
+            .into_iter()
+            .filter(|f| f.rule_id == "control/redundant-else")
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+
+        let clean_cases = [
+            // Symmetric single-statement else
+            "package p\n\nfunc max(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t} else {\n\t\treturn b\n\t}\n}\n",
+            // Initializer variable is scoped across else; dropping else would not compile.
+            "package p\n\nfunc lookup(m map[string]int, k string) int {\n\tif v, ok := m[k]; !ok {\n\t\treturn 0\n\t} else {\n\t\tscaled := v * 2\n\t\treturn scaled + 1\n\t}\n}\n",
+            // else-if chain
+            "package p\n\nfunc classify(x int) int {\n\tif x < 0 {\n\t\treturn -1\n\t} else if x == 0 {\n\t\treturn 0\n\t} else {\n\t\ty := x + 1\n\t\treturn y\n\t}\n}\n",
+            // Empty else is handled by syntax/empty-block, not redundant-else
+            "package p\n\nfunc empty(ok bool) {\n\tif !ok {\n\t\treturn\n\t} else {\n\t}\n}\n",
+        ];
+        for src in clean_cases {
+            assert!(
+                !rules(src).contains(&"control/redundant-else".to_string()),
+                "{src}"
+            );
+        }
     }
 }

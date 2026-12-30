@@ -5,8 +5,9 @@ use crate::lang::{
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
     NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
-    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature, safe_fix,
-    single_use_return_temp, single_use_wrapper, span_covering, utility_map,
+    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature,
+    redundant_else, safe_fix, single_use_return_temp, single_use_wrapper, span_covering,
+    utility_map,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -177,6 +178,9 @@ fn check_rust(
                 }
                 if !matches!(slot, Slot::ElseBranch { .. }) {
                     check_redundant_bool(file, source, node, slot, findings);
+                }
+                if matches!(slot, Slot::Statement { .. }) {
+                    check_redundant_else(file, node, slot, findings);
                 }
             }
             "block" => check_return_temp(file, source, node, findings),
@@ -445,6 +449,85 @@ fn starts_with_block_like(node: Node<'_>) -> bool {
         current = n.child(0).filter(|child| child.start_byte() == start);
     }
     false
+}
+
+fn is_rust_exit(item: Node<'_>) -> bool {
+    let expr = if item.kind() == "expression_statement" {
+        item.named_child(0)
+    } else {
+        Some(item)
+    };
+    expr.is_some_and(|e| {
+        matches!(
+            e.kind(),
+            "return_expression" | "break_expression" | "continue_expression"
+        )
+    })
+}
+
+fn ends_with_semicolon(node: Node<'_>) -> bool {
+    node.child(node.child_count().saturating_sub(1))
+        .is_some_and(|last| last.kind() == ";")
+}
+
+/// Tier 2 Diagnostic: unnecessary `else` wrapping multi-statement or nested logic after a
+/// statement-position `if` that unconditionally exits via `return`, `break`, or `continue`.
+/// Skips value-producing tail `if/else` expressions and unterminated `else` tails whose
+/// unwrapping would break Rust syntax or types.
+fn check_redundant_else(file: &str, node: Node<'_>, slot: Slot<'_>, findings: &mut Vec<Finding>) {
+    let Slot::Statement {
+        is_tail,
+        has_semicolon,
+        unit_block,
+        ..
+    } = slot
+    else {
+        return;
+    };
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    let [alt_block] = non_comment_named_children(alt, COMMENTS)[..] else {
+        return;
+    };
+    if alt_block.kind() != "block" {
+        return;
+    }
+    let cons_items = non_comment_named_children(cons, COMMENTS);
+    if !cons_items.last().is_some_and(|item| is_rust_exit(*item)) {
+        return;
+    }
+    let alt_items = non_comment_named_children(alt_block, COMMENTS);
+    let Some(&last_alt) = alt_items.last() else {
+        return;
+    };
+    let safe_to_unwrap = if !is_tail {
+        matches!(last_alt.kind(), "expression_statement" | "let_declaration")
+    } else if !has_semicolon && unit_block {
+        true
+    } else {
+        ends_with_semicolon(last_alt)
+            || last_alt.kind() == "let_declaration"
+            || is_rust_exit(last_alt)
+    };
+    if !safe_to_unwrap {
+        return;
+    }
+    let non_trivial = alt_items.len() >= 2
+        || alt_items.first().is_some_and(|item| {
+            let expr = if item.kind() == "expression_statement" {
+                item.named_child(0)
+            } else {
+                Some(*item)
+            };
+            expr.is_some_and(|e| RUST_NESTING.nesting.contains(&e.kind()))
+        });
+    if non_trivial {
+        findings.push(redundant_else(file, alt));
+    }
 }
 
 /// Tier 1 Safe: drop a comment-free `else {}` whose `if` chain stands in statement position.
@@ -1442,5 +1525,63 @@ pub fn restock_total(levels: &[u32], flags: &HashMap<String, bool>, sku: &str) -
         let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
         assert_eq!(second.total_edits, 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redundant_else_flags_statement_blocks_after_exit_and_skips_value_expressions() {
+        let flagged = "\
+fn load(id: Option<&str>) -> String {
+    if id.is_none() {
+        return String::new();
+    } else {
+        let raw = id.unwrap();
+        return raw.trim().to_string();
+    }
+}
+
+fn loop_nested(items: &[i32]) -> i32 {
+    let mut sum = 0;
+    for &x in items {
+        if x < 0 {
+            continue;
+        } else {
+            if x > 10 {
+                sum += x;
+            }
+        }
+    }
+    sum
+}
+";
+        let hits: Vec<_> = findings(flagged)
+            .into_iter()
+            .filter(|f| f.rule_id == "control/redundant-else")
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+
+        let clean_cases = [
+            // Symmetric single-statement else
+            "fn max(a: i32, b: i32) -> i32 {\n    if a > b {\n        return a;\n    } else {\n        return b;\n    }\n}\n",
+            // Expression-position `let x = if ... else ...` requires `else`
+            "fn pick(flag: bool) -> i32 {\n    let v = if flag {\n        return 0;\n    } else {\n        let a = 1;\n        a + 2\n    };\n    v\n}\n",
+            // else-if chain
+            "fn classify(x: i32) -> i32 {\n    if x < 0 {\n        return -1;\n    } else if x == 0 {\n        return 0;\n    } else {\n        let y = x + 1;\n        return y;\n    }\n}\n",
+            // Empty else is handled by syntax/empty-block
+            "fn empty(ok: bool) {\n    if !ok {\n        return;\n    } else {\n    }\n}\n",
+            // Value-producing tail `if/else` in function, closure, or block expression
+            "fn tail_val(a: bool) -> i32 {\n    if a { return 1; } else { let x = 2; x }\n}\n",
+            "fn closure_val() {\n    let _c = |a: bool| {\n        if a { return 1; } else { let x = 2; x }\n    };\n}\n",
+            "fn block_val(a: bool) -> i32 {\n    let v = { if a { return 1; } else { let x = 2; x } };\n    v\n}\n",
+            // Semicolon-terminated `if/else;` discarding an unterminated expression
+            "fn semi_discard(a: bool) {\n    if a { return; } else { let x = 2; compute(x) };\n}\n",
+            // Non-tail `if/else` whose `else` ends in an unterminated expression
+            "fn non_tail_unterminated(a: bool) {\n    if a { return; } else { let x = 2; side_effect(x) }\n    after();\n}\n",
+        ];
+        for src in clean_cases {
+            assert!(
+                !rules(src).contains(&"control/redundant-else".to_string()),
+                "{src}"
+            );
+        }
     }
 }

@@ -504,6 +504,17 @@ pub(crate) fn parroting_doc(file: &str, span: Span, fn_name: &str) -> Finding {
     )
 }
 
+pub(crate) fn empty_catch(file: &str, catch_node: Node<'_>) -> Finding {
+    diagnostic(
+        "control/empty-catch",
+        Severity::Medium,
+        file,
+        Span::from_node(catch_node),
+        "Empty catch block silently swallows errors without handling or comment.".to_string(),
+        "Silently discarding errors hides failures; log, handle, rethrow, or add a comment explaining why ignoring is intentional.",
+    )
+}
+
 pub(crate) fn noop_try_catch(file: &str, try_node: Node<'_>) -> Finding {
     diagnostic(
         "control/noop-try-catch",
@@ -513,6 +524,37 @@ pub(crate) fn noop_try_catch(file: &str, try_node: Node<'_>) -> Finding {
         "No-op try/catch only rethrows the caught error unchanged.".to_string(),
         "Catching an error solely to rethrow it adds nesting; unwrap manually after confirming scoping and surrounding control flow.",
     )
+}
+
+pub(crate) fn redundant_else(file: &str, else_node: Node<'_>) -> Finding {
+    diagnostic(
+        "control/redundant-else",
+        Severity::Low,
+        file,
+        Span::from_node(else_node),
+        "Unnecessary `else` block after an `if` branch that unconditionally exits.".to_string(),
+        "Because the `if` branch exits via return, throw, break, or continue, dropping the `else` wrapper flattens control flow.",
+    )
+}
+
+/// True when a comment starts on the remainder of the same line immediately after `end_byte`
+/// (for example `try { run(); } catch (e) {} // intentionally ignored`).
+pub(crate) fn has_same_line_trailing_comment(
+    source: &str,
+    end_byte: usize,
+    prefixes: &[&str],
+) -> bool {
+    let rest = source.get(end_byte..).unwrap_or_default();
+    let line = rest.split(['\n', '\r']).next().unwrap_or_default();
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    prefixes.iter().any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// True when a call callee is `fail` or `*.fail` (such as JUnit `Assert.fail`, `pytest.fail`,
+/// or `self.fail`), identifying an expected-exception test block whose empty `catch` is the pass path.
+pub(crate) fn is_fail_callee(callee: &str) -> bool {
+    let trimmed = callee.trim();
+    trimmed == "fail" || trimmed.ends_with(".fail")
 }
 
 /// Comment bodies that IDEs, linters, and formatters on the JVM read as instructions.

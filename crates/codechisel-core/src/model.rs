@@ -184,6 +184,35 @@ pub struct ScanReport {
     pub files: Vec<FileReport>,
 }
 
+impl ScanReport {
+    pub fn filter_findings(&mut self, tier: Option<Tier>, rules: &[String]) {
+        if tier.is_none() && rules.is_empty() {
+            return;
+        }
+        self.total_findings = 0;
+        self.safe_fixable = 0;
+        self.diagnostics = 0;
+        for file in &mut self.files {
+            file.findings.retain(|f| {
+                tier.is_none_or(|t| f.tier == t)
+                    && (rules.is_empty() || rules.iter().any(|r| r == &f.rule_id))
+            });
+            for f in &file.findings {
+                self.total_findings += 1;
+                match f.tier {
+                    Tier::Safe => self.safe_fixable += 1,
+                    Tier::Diagnostic => self.diagnostics += 1,
+                }
+            }
+        }
+    }
+
+    pub fn strip_clean_files(&mut self) {
+        self.files
+            .retain(|file| file.status != FileStatus::Scanned || !file.findings.is_empty());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ExportSignature {
     pub kind: String,
@@ -291,4 +320,101 @@ pub struct RepoConventions {
     pub js_semicolon_rate: Option<f64>,
     pub js_quote_style: Option<String>,
     pub existing_utils: Vec<UtilitySymbol>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_finding(rule_id: &str, tier: Tier) -> Finding {
+        Finding {
+            rule_id: rule_id.to_string(),
+            tier,
+            severity: Severity::Low,
+            file: "a.ts".to_string(),
+            span: Span {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 2,
+            },
+            message: "msg".to_string(),
+            rationale: "why".to_string(),
+            edit: None,
+        }
+    }
+
+    fn sample_report() -> ScanReport {
+        ScanReport {
+            tool_version: "1.0.0".to_string(),
+            root: ".".to_string(),
+            scope: "all".to_string(),
+            files_scanned: 2,
+            files_skipped: 1,
+            total_findings: 3,
+            safe_fixable: 2,
+            diagnostics: 1,
+            files: vec![
+                FileReport {
+                    path: "clean.ts".to_string(),
+                    language: Language::TypeScript,
+                    status: FileStatus::Scanned,
+                    parse_errors: 0,
+                    parse_error_span: None,
+                    findings: Vec::new(),
+                },
+                FileReport {
+                    path: "slop.ts".to_string(),
+                    language: Language::TypeScript,
+                    status: FileStatus::Scanned,
+                    parse_errors: 0,
+                    parse_error_span: None,
+                    findings: vec![
+                        sample_finding("expr/redundant-bool", Tier::Safe),
+                        sample_finding("comment/emoji-noise", Tier::Safe),
+                        sample_finding("control/noop-try-catch", Tier::Diagnostic),
+                    ],
+                },
+                FileReport {
+                    path: "broken.ts".to_string(),
+                    language: Language::TypeScript,
+                    status: FileStatus::SkippedParseError,
+                    parse_errors: 1,
+                    parse_error_span: None,
+                    findings: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn filter_findings_recomputes_counts_and_preserves_file_totals() {
+        let mut report = sample_report();
+        report.filter_findings(None, &[]);
+        assert_eq!(report.total_findings, 3);
+        assert_eq!(report.safe_fixable, 2);
+        assert_eq!(report.diagnostics, 1);
+
+        report.filter_findings(Some(Tier::Safe), &["expr/redundant-bool".to_string()]);
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.files_skipped, 1);
+        assert_eq!(report.total_findings, 1);
+        assert_eq!(report.safe_fixable, 1);
+        assert_eq!(report.diagnostics, 0);
+        assert_eq!(report.files[1].findings.len(), 1);
+        assert_eq!(report.files[1].findings[0].rule_id, "expr/redundant-bool");
+    }
+
+    #[test]
+    fn strip_clean_files_keeps_skipped_and_findings_and_preserves_counts() {
+        let mut report = sample_report();
+        report.strip_clean_files();
+        assert_eq!(report.files_scanned, 2);
+        assert_eq!(report.files_skipped, 1);
+        assert_eq!(report.total_findings, 3);
+        let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["slop.ts", "broken.ts"]);
+    }
 }

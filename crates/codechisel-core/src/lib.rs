@@ -22,7 +22,7 @@ use crate::diff::discover_targets_with_ignore;
 use crate::error::ChiselError;
 use crate::error::Result;
 use crate::lang::{extract_public_exports, parse_source};
-use crate::model::{CleanFileResult, Finding, Language, Tier};
+use crate::model::{CleanFileResult, Finding, Language, Span, Tier};
 #[cfg(feature = "native")]
 use crate::model::{
     CleanReport, FileReport, FileStatus, RepoConventions, ScanReport, ScanScope, VerifyResult,
@@ -523,6 +523,8 @@ pub fn analyze_source_snippet(
 pub struct SnippetCleanResult {
     pub language: Language,
     pub parse_errors: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parse_error_span: Option<Span>,
     pub findings: Vec<Finding>,
     /// Equals the input when no edit applies or a safety gate rejected the rewrite.
     pub cleaned: String,
@@ -554,6 +556,9 @@ pub fn clean_source_snippet(
     let mut result = SnippetCleanResult {
         language,
         parse_errors: baseline.parse_errors,
+        parse_error_span: (baseline.parse_errors > 0)
+            .then_some(baseline.first_error)
+            .flatten(),
         findings: Vec::new(),
         cleaned: source.to_string(),
         file: CleanFileResult {

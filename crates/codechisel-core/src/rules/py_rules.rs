@@ -1,8 +1,8 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use crate::rules::{
-    has_descendant_kind, is_parroting_docstring, nesting_threshold, normalize_symbol_name,
-    standalone_line_span,
+    empty_catch, has_descendant_kind, is_fail_callee, is_parroting_docstring, nesting_threshold,
+    normalize_symbol_name, redundant_else, standalone_line_span,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -28,10 +28,14 @@ pub fn check_py(
     while let Some((node, in_class, decorated)) = stack.pop() {
         let kind = node.kind();
         match kind {
-            "try_statement" => check_noop_try_except(file, source, node, findings),
+            "try_statement" => {
+                check_noop_try_except(file, source, node, findings);
+                check_empty_except(file, source, node, findings);
+            }
             "if_statement" => {
                 check_redundant_bool_if(file, source, node, findings);
                 check_empty_else_pass(file, source, node, findings);
+                check_redundant_else(file, node, findings);
             }
             "block" => check_single_use_return_temp(file, source, node, findings),
             "function_definition" => {
@@ -142,6 +146,138 @@ fn extract_except_alias(except_clause: Node<'_>, source: &str) -> Option<String>
         }
     }
     None
+}
+
+/// `pass` or `...` as the only statement of a block.
+fn is_placeholder_body(block: Node<'_>) -> bool {
+    let [stmt] = named_statements(block)[..] else {
+        return false;
+    };
+    match stmt.kind() {
+        "pass_statement" => true,
+        "expression_statement" => {
+            stmt.named_child_count() == 1
+                && stmt.named_child(0).is_some_and(|n| n.kind() == "ellipsis")
+        }
+        _ => false,
+    }
+}
+
+/// Visual column width using Python's 8-column tab stops (matching `tree-sitter-python`).
+fn leading_visual_indent(line: &str) -> usize {
+    let mut col = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col += 8 - (col % 8),
+            _ => break,
+        }
+    }
+    col
+}
+
+/// A trailing comment can sit outside the clause node: on the rest of its last line, or on
+/// the following lines while they stay indented deeper than the `except` keyword.
+fn has_trailing_comment(source: &str, clause: Node<'_>) -> bool {
+    let rest = source.get(clause.end_byte()..).unwrap_or_default();
+    let mut lines = rest.lines();
+    if lines
+        .next()
+        .is_some_and(|line| line.trim_start_matches([' ', '\t', ';']).starts_with('#'))
+    {
+        return true;
+    }
+    let line_start = source[..clause.start_byte()]
+        .rfind('\n')
+        .map_or(0, |i| i + 1);
+    let indent = leading_visual_indent(&source[line_start..clause.start_byte()]);
+    lines
+        .filter(|line| !line.trim().is_empty())
+        .take_while(|line| leading_visual_indent(line) > indent)
+        .any(|line| line.trim_start().starts_with('#'))
+}
+
+fn try_ends_with_fail(try_node: Node<'_>, source: &str) -> bool {
+    let Some(body) = try_node.child_by_field_name("body") else {
+        return false;
+    };
+    let stmts = named_statements(body);
+    let Some(last) = stmts.last().filter(|s| s.kind() == "expression_statement") else {
+        return false;
+    };
+    let Some(call) = last.named_child(0).filter(|n| n.kind() == "call") else {
+        return false;
+    };
+    call.child_by_field_name("function")
+        .is_some_and(|callee| is_fail_callee(node_text(callee, source)))
+}
+
+/// Tier 2 Diagnostic: `except ...: pass` / `except ...: ...` without any comment.
+/// Expected-exception test blocks ending in `fail(...)` / `pytest.fail(...)` are skipped.
+fn check_empty_except(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if try_ends_with_fail(node, source) {
+        return;
+    }
+    let mut cursor = node.walk();
+    let silent = node.named_children(&mut cursor).filter(|ch| {
+        ch.kind() == "except_clause" && !has_any_comment(*ch) && !has_trailing_comment(source, *ch)
+    });
+    for except in silent {
+        let mut ec = except.walk();
+        let body = except.named_children(&mut ec).find(|n| n.kind() == "block");
+        if body.is_some_and(is_placeholder_body) {
+            findings.push(empty_catch(file, except));
+        }
+    }
+}
+
+/// Statements after which control never reaches the next statement of the block.
+const EXIT_KINDS: &[&str] = &[
+    "return_statement",
+    "raise_statement",
+    "break_statement",
+    "continue_statement",
+];
+
+/// A lone nested construct still earns a flatter `else`; any other single statement
+/// reads as a symmetric two-way branch and is left alone. A lone `if` is absent on
+/// purpose: `else:` around a single `if` is a longhand `elif` chain.
+const CONTROL_KINDS: &[&str] = &[
+    "for_statement",
+    "while_statement",
+    "try_statement",
+    "with_statement",
+    "match_statement",
+];
+
+/// Tier 2 Diagnostic: `if c: ...; return` followed by an `else:` holding two or more
+/// statements or one nested loop/`try`/`with`/`match`. `elif` chains, including the
+/// longhand `else:` + lone `if`, are skipped.
+fn check_redundant_else(file: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut c = node.walk();
+    let clauses: Vec<Node<'_>> = node.named_children(&mut c).collect();
+    if clauses.iter().any(|ch| ch.kind() == "elif_clause") {
+        return;
+    }
+    let else_clause = clauses.iter().find(|ch| ch.kind() == "else_clause");
+    let (Some(&else_clause), Some(cons)) = (else_clause, node.child_by_field_name("consequence"))
+    else {
+        return;
+    };
+    let exits = named_statements(cons)
+        .last()
+        .is_some_and(|last| EXIT_KINDS.contains(&last.kind()));
+    let Some(body) = else_clause.child_by_field_name("body").filter(|_| exits) else {
+        return;
+    };
+    let nontrivial = match named_statements(body)[..] {
+        [] => false,
+        [only] => CONTROL_KINDS.contains(&only.kind()),
+        _ => true,
+    };
+    if nontrivial {
+        findings.push(redundant_else(file, else_clause));
+    }
 }
 
 /// Tier 1 Safe (when strictly `bool` and single-line) / Tier 2 Diagnostic (for rich comparisons):
@@ -705,6 +841,92 @@ mod tests {
         for (decorator, expected) in [("", true), ("@functools.cache\n", false)] {
             let src = format!("{decorator}def _load(x):\n    return read(x)\n\n\ny = _load(1)\n");
             assert_eq!(wrapper_reported(&src), expected, "{src}");
+        }
+    }
+
+    fn count(src: &str, rule: &str) -> usize {
+        let parsed = parse_source(src, Language::Python).unwrap();
+        assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+        analyze_source_snippet("app.py", src, Language::Python)
+            .unwrap()
+            .iter()
+            .filter(|f| f.rule_id == rule)
+            .count()
+    }
+
+    #[test]
+    fn empty_except_flags_only_silent_handlers() {
+        let wrap = |handlers: &str| {
+            format!("def f():\n    try:\n        run()\n{handlers}\n    return 1\n")
+        };
+        for (handlers, expected) in [
+            ("    except KeyError:\n        pass", 1),
+            ("    except (KeyError, ValueError) as e:\n        ...", 1),
+            (
+                "    except KeyError:\n        pass\n    except ValueError:\n        pass",
+                2,
+            ),
+            ("    except:\n        pass\n    finally:\n        pass", 1),
+            // `#` inside a string literal in the header is not a comment.
+            ("    except ERRORS[\"#404\"]:\n        pass", 1),
+            // PEP 654 `except*` without a comment also silently swallows errors.
+            ("    except* ValueError:\n        pass", 1),
+            ("    except* ValueError:  # expected\n        pass", 0),
+            // Comments document an intentional swallow.
+            ("    except KeyError:  # expected\n        pass", 0),
+            (
+                "    except KeyError:\n        # expected: optional key\n        pass",
+                0,
+            ),
+            ("    except KeyError:\n        pass  # expected", 0),
+            ("    except KeyError:\n        pass\n        # expected", 0),
+            // Mixed tabs and spaces use Python's 8-column tab stops.
+            ("    except KeyError:\n        pass\n\t# expected", 0),
+            ("    except KeyError: pass  # expected", 0),
+            // Real handling, re-raise, and `finally` are never flagged.
+            ("    except KeyError:\n        log()", 0),
+            ("    except KeyError:\n        log()\n        pass", 0),
+            ("    except KeyError:\n        raise", 0),
+            ("    finally:\n        pass", 0),
+        ] {
+            let src = wrap(handlers);
+            assert_eq!(count(&src, "control/empty-catch"), expected, "{src}");
+        }
+        let expected_err_test = "def test_raises():\n    try:\n        run()\n        pytest.fail(\"expected\")\n    except ValueError:\n        pass\n";
+        assert_eq!(count(expected_err_test, "control/empty-catch"), 0);
+    }
+
+    #[test]
+    fn redundant_else_flags_only_nontrivial_else_after_exit() {
+        let wrap = |body: &str| format!("def f(x, xs):\n{body}\n");
+        for flagged in [
+            "    if not x:\n        return None\n    else:\n        y = x * 2\n        return y + 1",
+            "    if x < 0:\n        raise ValueError(x)\n    else:\n        run(x)\n        run(x)",
+            "    for v in xs:\n        if v:\n            log(v)\n            continue\n        else:\n            run(v)\n            run(x)",
+            "    while x:\n        if x > 3:\n            break\n        else:\n            run(x)\n            x -= 1",
+            "    if not x:\n        return\n    else:\n        for v in xs:\n            run(v)",
+            "    if not x:\n        return\n    else:\n        with open(x) as fh:\n            run(fh)",
+            "    if not x:\n        return\n    else:\n        if xs:\n            run(x)\n        run(x)",
+        ] {
+            assert_eq!(
+                count(&wrap(flagged), "control/redundant-else"),
+                1,
+                "{flagged}"
+            );
+        }
+        for kept in [
+            "    if x:\n        return 1\n    else:\n        return 2",
+            "    if x:\n        return 1\n    else:\n        run(x)",
+            "    if x > 1:\n        return 1\n    elif x > 0:\n        run(x)\n        run(x)\n    else:\n        run(x)\n        run(x)",
+            "    if x:\n        return 1\n    else:\n        pass",
+            "    if x:\n        run(x)\n    else:\n        run(x)\n        run(x)",
+            "    if x:\n        if xs:\n            return\n    else:\n        run(x)\n        run(x)",
+            // `else:` around a lone `if` is a longhand `elif` chain.
+            "    if not x:\n        return\n    else:\n        if xs:\n            run(x)\n            run(x)",
+            // `for ... else` is not an `if`.
+            "    for v in xs:\n        return v\n    else:\n        run(x)\n        run(x)",
+        ] {
+            assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
         }
     }
 }

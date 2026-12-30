@@ -1,7 +1,8 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use crate::rules::{
-    has_descendant_kind, is_parroting_docstring, nesting_threshold, normalize_symbol_name,
+    empty_catch, has_descendant_kind, has_same_line_trailing_comment, is_fail_callee,
+    is_parroting_docstring, nesting_threshold, normalize_symbol_name, redundant_else,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -28,15 +29,19 @@ pub fn check_ts(
     while let Some((node, parent_kind, previous)) = stack.pop() {
         let kind = node.kind();
         match kind {
-            "try_statement" => check_noop_try_catch(file, source, node, findings),
+            "try_statement" => {
+                check_noop_try_catch(file, source, node, findings);
+                check_empty_catch(file, source, node, findings);
+            }
             "if_statement" if parent_kind != "else_clause" => {
                 check_redundant_bool_if(file, source, node, findings);
-                // Only a statement list prevents dangling-else re-attachment.
+                // Only a statement list prevents dangling-else re-attachment or escaping a braceless outer statement.
                 if matches!(
                     parent_kind,
                     "statement_block" | "program" | "switch_case" | "switch_default"
                 ) {
                     check_empty_else_block(file, source, node, findings);
+                    check_redundant_else(file, node, findings);
                 }
             }
             "statement_block" => check_single_use_return_temp(file, source, node, findings),
@@ -120,6 +125,106 @@ fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut
         rationale: "Catching an error solely to rethrow it adds nesting; unwrap manually after confirming block scoping and surrounding control flow.".to_string(),
         edit: None,
     });
+}
+
+fn try_ends_with_fail(try_node: Node<'_>, source: &str) -> bool {
+    let Some(body) = try_node.child_by_field_name("body") else {
+        return false;
+    };
+    let stmts = named_statements(body);
+    let Some(last) = stmts.last().filter(|s| s.kind() == "expression_statement") else {
+        return false;
+    };
+    let Some(call) = last
+        .named_child(0)
+        .filter(|n| n.kind() == "call_expression")
+    else {
+        return false;
+    };
+    call.child_by_field_name("function")
+        .is_some_and(|callee| is_fail_callee(node_text(callee, source)))
+}
+
+/// Tier 2 Diagnostic: `catch (e) {}` / `catch {}` with no statements and no comment.
+/// The `finally` block and `try { ... fail(...); } catch` expected-exception tests are skipped.
+fn check_empty_catch(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if try_ends_with_fail(node, source) {
+        return;
+    }
+    let Some(handler) = node.child_by_field_name("handler") else {
+        return;
+    };
+    let Some(body) = handler.child_by_field_name("body") else {
+        return;
+    };
+    if named_statements(body).is_empty()
+        && !has_any_comment(handler)
+        && !has_same_line_trailing_comment(source, handler.end_byte(), &["//", "/*"])
+    {
+        findings.push(empty_catch(file, handler));
+    }
+}
+
+/// Statements after which control never reaches the next statement of the block.
+const EXIT_KINDS: &[&str] = &[
+    "return_statement",
+    "throw_statement",
+    "break_statement",
+    "continue_statement",
+];
+
+/// A lone nested construct still earns a flatter `else`; any other single statement
+/// reads as a symmetric two-way branch and is left alone.
+const CONTROL_KINDS: &[&str] = &[
+    "if_statement",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "switch_statement",
+    "try_statement",
+];
+
+/// Statements of a braced block, or the braceless statement itself.
+fn branch_statements(branch: Node<'_>) -> Vec<Node<'_>> {
+    if branch.kind() == "statement_block" {
+        named_statements(branch)
+    } else {
+        vec![branch]
+    }
+}
+
+/// Tier 2 Diagnostic: `if (c) { ...; return; } else { <2+ statements or nested control> }`.
+/// Callers restrict to statement lists and skip `else if` members; chain heads and braceless
+/// `else` bodies are skipped here.
+fn check_redundant_else(file: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let (Some(cons), Some(alt_clause)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    let Some(alt_body) = named_statements(alt_clause)
+        .first()
+        .copied()
+        .filter(|b| b.kind() == "statement_block")
+    else {
+        return;
+    };
+    let exits = branch_statements(cons)
+        .last()
+        .is_some_and(|last| EXIT_KINDS.contains(&last.kind()));
+    if !exits {
+        return;
+    }
+    let nontrivial = match named_statements(alt_body)[..] {
+        [] => false,
+        [only] => CONTROL_KINDS.contains(&only.kind()),
+        _ => true,
+    };
+    if nontrivial {
+        findings.push(redundant_else(file, alt_clause));
+    }
 }
 
 /// Tier 1 Safe: Simplify `if (bool_expr) { return true; } else { return false; }`
@@ -718,6 +823,76 @@ mod tests {
             "send({\n    id: x,\n  })",
         ] {
             assert!(!flagged(logic), "{logic}");
+        }
+    }
+
+    fn count(src: &str, rule: &str) -> usize {
+        let parsed = parse_source(src, Language::TypeScript).unwrap();
+        assert_eq!(parsed.parse_errors, 0, "fixture must parse:\n{src}");
+        analyze_source_snippet("src/app.ts", src, Language::TypeScript)
+            .unwrap()
+            .iter()
+            .filter(|f| f.rule_id == rule)
+            .count()
+    }
+
+    #[test]
+    fn empty_catch_flags_only_silent_handlers() {
+        for flagged in [
+            "export function f() {\n  try {\n    run();\n  } catch (err) {\n  }\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch {}\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch (err) {} finally {\n    done();\n  }\n}\n",
+        ] {
+            assert_eq!(count(flagged, "control/empty-catch"), 1, "{flagged}");
+        }
+        for kept in [
+            "export function f() {\n  try {\n    run();\n  } catch (err) {\n    // expected: optional feature\n  }\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch { /* best effort */ }\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch (err) {} // intentionally ignored\n}\n",
+            "export function f() {\n  try {\n    run();\n    assert.fail(\"expected throw\");\n  } catch (err) {}\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch (err) {\n    log(err);\n  }\n}\n",
+            "export function f() {\n  try {\n    run();\n  } finally {\n  }\n}\n",
+            "export function f() {\n  try {\n    run();\n  } catch (err) {\n    throw err;\n  }\n}\n",
+        ] {
+            assert_eq!(count(kept, "control/empty-catch"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn redundant_else_flags_only_nontrivial_else_after_exit() {
+        let wrap =
+            |body: &str| format!("export function f(x: number, xs: number[]) {{\n{body}\n}}\n");
+        for flagged in [
+            "  if (!x) {\n    return null;\n  } else {\n    const y = x * 2;\n    return y + 1;\n  }",
+            "  if (x < 0) {\n    throw new Error(\"neg\");\n  } else {\n    run(x);\n    run(x);\n  }",
+            "  for (const v of xs) {\n    if (v) {\n      log(v);\n      continue;\n    } else {\n      run(v);\n      run(x);\n    }\n  }",
+            "  while (x) {\n    if (x > 3) break; else {\n      run(x);\n      x--;\n    }\n  }",
+            "  if (!x) {\n    return;\n  } else {\n    for (const v of xs) {\n      run(v);\n    }\n  }",
+            "  if (!x) {\n    return;\n  } else {\n    if (xs.length) {\n      run(x);\n    }\n  }",
+        ] {
+            assert_eq!(
+                count(&wrap(flagged), "control/redundant-else"),
+                1,
+                "{flagged}"
+            );
+        }
+        for kept in [
+            // Symmetric one-statement branches read as a two-way choice.
+            "  if (x) {\n    return 1;\n  } else {\n    return 2;\n  }",
+            "  if (x) return 1; else run(x);",
+            // `else if` chains.
+            "  if (x > 1) {\n    return 1;\n  } else if (x > 0) {\n    run(x);\n    run(x);\n  } else {\n    run(x);\n    run(x);\n  }",
+            // Empty `else` belongs to `syntax/empty-block`.
+            "  if (x) {\n    return 1;\n  } else {\n  }",
+            // The `if` branch does not exit.
+            "  if (x) {\n    run(x);\n  } else {\n    run(x);\n    run(x);\n  }",
+            "  if (x) {\n    if (xs.length) return;\n  } else {\n    run(x);\n    run(x);\n  }",
+            // Braceless outer control-flow statements would lose their scope if `else` were dropped.
+            "  for (const v of xs)\n    if (v < 0) {\n      continue;\n    } else {\n      run(v);\n      run(x);\n    }",
+            // Braceless `else` body is not a block.
+            "  if (!x) return; else for (const v of xs) { run(v); }",
+        ] {
+            assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
         }
     }
 }

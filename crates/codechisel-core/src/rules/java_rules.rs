@@ -1,9 +1,10 @@
 use crate::lang::{CommentSyntax, LanguageAdapter, field_text, node_text, signature_text_until};
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
-    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util,
-    has_descendant_kind, jvm_doc_prose, non_comment_named_children, noop_try_catch, parroting_doc,
-    parrots_signature, safe_fix, single_use_return_temp, span_covering, utility_map,
+    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util, empty_catch,
+    has_descendant_kind, has_same_line_trailing_comment, is_fail_callee, jvm_doc_prose,
+    non_comment_named_children, noop_try_catch, parroting_doc, parrots_signature, redundant_else,
+    safe_fix, single_use_return_temp, span_covering, utility_map,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -158,8 +159,15 @@ fn check_java(
                 if !matches!(slot, Slot::ElseBranch { .. }) {
                     check_redundant_bool_if(file, source, node, findings);
                 }
+                if matches!(slot, Slot::Statement) {
+                    check_redundant_else(file, node, findings);
+                }
             }
-            "try_statement" => check_noop_try_catch(file, source, node, findings),
+            "try_statement" => {
+                check_noop_try_catch(file, source, node, findings);
+                check_empty_catch(file, source, node, findings);
+            }
+            "try_with_resources_statement" => check_empty_catch(file, source, node, findings),
             "method_declaration" | "constructor_declaration" | "lambda_expression" => {
                 check_function(file, source, node, &util_map, findings);
             }
@@ -497,6 +505,105 @@ fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut
         });
     if rethrows_param {
         findings.push(noop_try_catch(file, node));
+    }
+}
+
+fn try_ends_with_fail(try_node: Node<'_>, source: &str) -> bool {
+    let Some(body) = try_node.child_by_field_name("body") else {
+        return false;
+    };
+    let stmts = non_comment_named_children(body, COMMENTS);
+    let Some(last) = stmts.last().filter(|s| s.kind() == "expression_statement") else {
+        return false;
+    };
+    let Some(call) = last
+        .named_child(0)
+        .filter(|n| n.kind() == "method_invocation")
+    else {
+        return false;
+    };
+    call.child_by_field_name("name")
+        .is_some_and(|name| is_fail_callee(node_text(name, source)))
+}
+
+/// Tier 2 Diagnostic: `catch (E e) {}` with no statements and no comment. `finally` blocks
+/// and `try { ... fail(...); } catch` expected-exception tests are never inspected.
+fn check_empty_catch(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if try_ends_with_fail(node, source) {
+        return;
+    }
+    let mut cursor = node.walk();
+    let silent = node.named_children(&mut cursor).filter(|clause| {
+        clause.kind() == "catch_clause"
+            && !has_descendant_kind(*clause, COMMENTS)
+            && !has_same_line_trailing_comment(source, clause.end_byte(), &["//", "/*"])
+            && clause
+                .child_by_field_name("body")
+                .is_some_and(|body| non_comment_named_children(body, COMMENTS).is_empty())
+    });
+    for catch in silent {
+        findings.push(empty_catch(file, catch));
+    }
+}
+
+/// Statements after which control never reaches the next statement of the block.
+const EXIT_KINDS: &[&str] = &[
+    "return_statement",
+    "throw_statement",
+    "break_statement",
+    "continue_statement",
+];
+
+/// A lone nested construct still earns a flatter `else`; any other single statement
+/// reads as a symmetric two-way branch and is left alone.
+const CONTROL_KINDS: &[&str] = &[
+    "if_statement",
+    "for_statement",
+    "enhanced_for_statement",
+    "while_statement",
+    "do_statement",
+    "switch_expression",
+    "switch_statement",
+    "try_statement",
+    "try_with_resources_statement",
+    "synchronized_statement",
+];
+
+/// Statements of a braced block, or the braceless statement itself.
+fn branch_statements(branch: Node<'_>) -> Vec<Node<'_>> {
+    if branch.kind() == "block" {
+        non_comment_named_children(branch, COMMENTS)
+    } else {
+        vec![branch]
+    }
+}
+
+/// Tier 2 Diagnostic: `if (c) { ...; return; } else { <2+ statements or nested control> }`.
+/// Callers restrict to statement lists and skip `else if` members; chain heads and braceless
+/// `else` bodies are skipped here.
+fn check_redundant_else(file: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return;
+    };
+    if alt.kind() != "block" {
+        return;
+    }
+    let exits = branch_statements(cons)
+        .last()
+        .is_some_and(|last| EXIT_KINDS.contains(&last.kind()));
+    if !exits {
+        return;
+    }
+    let nontrivial = match non_comment_named_children(alt, COMMENTS)[..] {
+        [] => false,
+        [only] => CONTROL_KINDS.contains(&only.kind()),
+        _ => true,
+    };
+    if nontrivial {
+        findings.push(redundant_else(file, alt));
     }
 }
 
@@ -879,6 +986,82 @@ public class A {
             found.iter().all(|f| f.edit.is_none()),
             "diagnostics never edit"
         );
+    }
+
+    fn count(src: &str, rule: &str) -> usize {
+        rules(src).iter().filter(|r| *r == rule).count()
+    }
+
+    #[test]
+    fn empty_catch_flags_only_silent_handlers() {
+        let wrap = |tail: &str| {
+            class(&format!(
+                "    void f() {{\n        try {{\n            run();\n        }}{tail}\n    }}\n    void run() {{}}\n    void log(Exception e) {{}}"
+            ))
+        };
+        for (tail, expected) in [
+            (" catch (Exception e) {\n        }", 1),
+            (
+                " catch (IllegalStateException e) {} catch (RuntimeException e) {}",
+                2,
+            ),
+            (" catch (Exception e) {\n        } finally {\n        }", 1),
+            (
+                " catch (Exception e) {\n            // expected: best effort\n        }",
+                0,
+            ),
+            (" catch (Exception ignored) { /* best effort */ }", 0),
+            (" catch (Exception e) {} // best effort", 0),
+            (" catch (Exception e) {\n            log(e);\n        }", 0),
+            (" finally {\n        }", 0),
+        ] {
+            let src = wrap(tail);
+            assert_eq!(count(&src, "control/empty-catch"), expected, "{src}");
+        }
+        let expected_err_test = class(
+            "    void testThrows() {\n        try {\n            run();\n            org.junit.Assert.fail(\"expected\");\n        } catch (IllegalStateException e) {\n        }\n    }\n    void run() {}",
+        );
+        assert_eq!(count(&expected_err_test, "control/empty-catch"), 0);
+        let resources = class(
+            "    void f(java.io.File p) {\n        try (var in = new java.io.FileInputStream(p)) {\n            in.read();\n        } catch (java.io.IOException e) {\n        }\n    }",
+        );
+        assert_eq!(count(&resources, "control/empty-catch"), 1, "{resources}");
+    }
+
+    #[test]
+    fn redundant_else_flags_only_nontrivial_else_after_exit() {
+        let wrap = |body: &str| {
+            class(&format!(
+                "    int f(int x, int[] xs) {{\n{body}\n        return 0;\n    }}\n    void run(int x) {{}}"
+            ))
+        };
+        for flagged in [
+            "        if (x == 0) {\n            return -1;\n        } else {\n            int y = x * 2;\n            run(y);\n        }",
+            "        if (x < 0) {\n            throw new IllegalArgumentException();\n        } else {\n            run(x);\n            run(x);\n        }",
+            "        for (int v : xs) {\n            if (v == 0) {\n                run(v);\n                continue;\n            } else {\n                run(v);\n                run(x);\n            }\n        }",
+            "        while (x > 0) {\n            if (x > 3) break; else {\n                run(x);\n                x--;\n            }\n        }",
+            "        if (x == 0) {\n            return 1;\n        } else {\n            for (int v : xs) {\n                run(v);\n            }\n        }",
+        ] {
+            assert_eq!(
+                count(&wrap(flagged), "control/redundant-else"),
+                1,
+                "{flagged}"
+            );
+        }
+        for kept in [
+            "        if (x > 0) {\n            return 1;\n        } else {\n            return 2;\n        }",
+            "        if (x > 0) return 1; else run(x);",
+            "        if (x > 1) {\n            return 1;\n        } else if (x > 0) {\n            run(x);\n            run(x);\n        } else {\n            run(x);\n            run(x);\n        }",
+            "        if (x > 0) {\n            return 1;\n        } else {\n        }",
+            "        if (x > 0) {\n            run(x);\n        } else {\n            run(x);\n            run(x);\n        }",
+            // Braceless outer control-flow statements cannot drop `else` without escaping scope.
+            "        if (x > 0)\n            if (x > 1) {\n                return 1;\n            } else {\n                run(x);\n                run(x);\n            }",
+            "        for (int v : xs)\n            if (v == 0) {\n                continue;\n            } else {\n                run(v);\n                run(x);\n            }",
+            // Braceless `else` body is not a block.
+            "        if (x == 0) return 1; else for (int v : xs) { run(v); }",
+        ] {
+            assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
+        }
     }
 
     #[test]

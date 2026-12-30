@@ -4,9 +4,10 @@ use crate::lang::{
 };
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
-    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util,
-    has_descendant_kind, jvm_doc_prose, non_comment_named_children, noop_try_catch, parroting_doc,
-    parrots_signature, safe_fix, single_use_return_temp, span_covering, utility_map,
+    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util, empty_catch,
+    has_descendant_kind, has_same_line_trailing_comment, is_fail_callee, jvm_doc_prose,
+    non_comment_named_children, noop_try_catch, parroting_doc, parrots_signature, redundant_else,
+    safe_fix, single_use_return_temp, span_covering, utility_map,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -55,6 +56,7 @@ const UNIT_BLOCK_PARENTS: &[&str] = &[
     "do_while_statement",
     "anonymous_initializer",
     "secondary_constructor",
+    "finally_block",
 ];
 
 const REDUNDANT_BOOL_RATIONALE: &str = "Comparison, logical, and type-check operators always yield a non-null `Boolean`, so returning the condition is identical to returning the literals, including after boxing.";
@@ -187,9 +189,16 @@ fn check_kotlin(
             if matches!(slot, Slot::Statement { .. }) {
                 check_redundant_bool_if(file, source, node, parts, findings);
             }
+            // Only a discarded `if` may lose its `else`; a value-producing one needs it.
+            if matches!(slot, Slot::Statement { value_unused: true }) {
+                check_redundant_else(file, source, parts, findings);
+            }
         }
         match kind {
-            "try_expression" => check_noop_try_catch(file, source, node, findings),
+            "try_expression" => {
+                check_noop_try_catch(file, source, node, findings);
+                check_empty_catch(file, source, node, findings);
+            }
             "function_declaration" => {
                 check_function(file, source, node, static_scope, &util_map, findings);
             }
@@ -207,15 +216,23 @@ fn check_kotlin(
             "class_declaration" | "object_literal" => false,
             _ => static_scope,
         };
+        let unit_context = match kind {
+            "if_expression" => slot.allows_empty_else_removal(),
+            "try_expression" | "when_expression" => {
+                matches!(slot, Slot::Statement { value_unused: true })
+            }
+            "catch_block" | "when_entry" => matches!(slot, Slot::UnitBlock),
+            _ => false,
+        };
         let children = non_comment_named_children(node, COMMENTS);
         let first = stack.len();
         for (idx, &child) in children.iter().enumerate() {
             let is_last = idx + 1 == children.len();
-            let child_slot = if parts
+            let is_else_if = parts
                 .as_ref()
                 .and_then(|p| p.alt)
-                .is_some_and(|alt| alt.id() == child.id())
-            {
+                .is_some_and(|alt| alt.id() == child.id() && child.kind() == "if_expression");
+            let child_slot = if is_else_if {
                 Slot::ElseBranch {
                     head_value_unused: slot.allows_empty_else_removal(),
                 }
@@ -223,7 +240,10 @@ fn check_kotlin(
                 Slot::Statement {
                     value_unused: !is_last || matches!(slot, Slot::UnitBlock),
                 }
-            } else if child.kind() == "block" && UNIT_BLOCK_PARENTS.contains(&kind) {
+            } else if (child.kind() == "block"
+                && (UNIT_BLOCK_PARENTS.contains(&kind) || unit_context))
+                || (unit_context && matches!(child.kind(), "catch_block" | "when_entry"))
+            {
                 Slot::UnitBlock
             } else {
                 Slot::Other
@@ -558,6 +578,101 @@ fn check_noop_try_catch(file: &str, source: &str, node: Node<'_>, findings: &mut
         });
     if rethrows_param {
         findings.push(noop_try_catch(file, node));
+    }
+}
+
+fn try_ends_with_fail(try_node: Node<'_>, source: &str) -> bool {
+    let Some(body) = child_of_kind(try_node, "block") else {
+        return false;
+    };
+    let stmts = non_comment_named_children(body, COMMENTS);
+    let Some(call) = stmts.last().filter(|s| s.kind() == "call_expression") else {
+        return false;
+    };
+    call.named_child(0)
+        .is_some_and(|callee| is_fail_callee(node_text(callee, source)))
+}
+
+/// Tier 2 Diagnostic: `catch (e: E) {}` with no statements and no comment. `finally`
+/// blocks and `try { ... fail(...) } catch` expected-exception tests are never inspected.
+fn check_empty_catch(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+    if try_ends_with_fail(node, source) {
+        return;
+    }
+    let mut cursor = node.walk();
+    let silent = node.named_children(&mut cursor).filter(|clause| {
+        clause.kind() == "catch_block"
+            && !has_descendant_kind(*clause, COMMENTS)
+            && !has_same_line_trailing_comment(source, clause.end_byte(), &["//", "/*"])
+            && child_of_kind(*clause, "block")
+                .is_some_and(|body| non_comment_named_children(body, COMMENTS).is_empty())
+    });
+    for catch in silent {
+        findings.push(empty_catch(file, catch));
+    }
+}
+
+/// A lone nested construct still earns a flatter `else`; any other single statement
+/// reads as a symmetric two-way branch and is left alone.
+const CONTROL_KINDS: &[&str] = &[
+    "if_expression",
+    "for_statement",
+    "while_statement",
+    "do_while_statement",
+    "when_expression",
+    "try_expression",
+];
+
+/// tree-sitter-kotlin-ng parses bare `break` and `continue` as identifiers.
+fn is_exit(stmt: Node<'_>, source: &str) -> bool {
+    match stmt.kind() {
+        "return_expression"
+        | "throw_expression"
+        | "jump_expression"
+        | "break_expression"
+        | "continue_expression" => true,
+        "identifier" => matches!(node_text(stmt, source), "break" | "continue"),
+        _ => false,
+    }
+}
+
+/// Statements of a braced block, or the braceless expression itself.
+fn branch_statements(branch: Node<'_>) -> Vec<Node<'_>> {
+    if branch.kind() == "block" {
+        non_comment_named_children(branch, COMMENTS)
+    } else {
+        vec![branch]
+    }
+}
+
+/// Tier 2 Diagnostic: `if (c) { ...; return } else { <2+ statements or nested control> }`
+/// where the `if` is a discarded statement. `else if` chains and braceless `else` bodies
+/// are skipped.
+fn check_redundant_else(
+    file: &str,
+    source: &str,
+    parts: &IfParts<'_>,
+    findings: &mut Vec<Finding>,
+) {
+    let (Some(cons), Some(alt)) = (parts.cons, parts.alt) else {
+        return;
+    };
+    if alt.kind() != "block" {
+        return;
+    }
+    let exits = branch_statements(cons)
+        .last()
+        .is_some_and(|last| is_exit(*last, source));
+    if !exits {
+        return;
+    }
+    let nontrivial = match non_comment_named_children(alt, COMMENTS)[..] {
+        [] => false,
+        [only] => CONTROL_KINDS.contains(&only.kind()),
+        _ => true,
+    };
+    if nontrivial {
+        findings.push(redundant_else(file, alt));
     }
 }
 
@@ -1047,6 +1162,107 @@ fun deep(xs: List<Int>): Int {
             found.iter().all(|f| f.edit.is_none()),
             "diagnostics never edit"
         );
+    }
+
+    fn count(src: &str, rule: &str) -> usize {
+        rules(src).iter().filter(|r| *r == rule).count()
+    }
+
+    #[test]
+    fn empty_catch_flags_only_silent_handlers() {
+        let wrap = |tail: &str| {
+            format!("fun f() {{\n    try {{\n        run()\n    }}{tail}\n}}\n\nfun run() {{}}\n")
+        };
+        for (tail, expected) in [
+            (" catch (e: Exception) {\n    }", 1),
+            (
+                " catch (e: IllegalStateException) {} catch (e: RuntimeException) {}",
+                2,
+            ),
+            (" catch (e: Exception) {\n    } finally {\n    }", 1),
+            (
+                " catch (e: Exception) {\n        // expected: best effort\n    }",
+                0,
+            ),
+            (" catch (ignored: Exception) { /* best effort */ }", 0),
+            (" catch (e: Exception) {} // best effort", 0),
+            (" catch (e: Exception) {\n        println(e)\n    }", 0),
+            (" finally {\n    }", 0),
+        ] {
+            let src = wrap(tail);
+            assert_eq!(count(&src, "control/empty-catch"), expected, "{src}");
+        }
+        for test_src in [
+            "fun testThrows() {\n    try {\n        run()\n        fail(\"expected\")\n    } catch (_: Exception) {}\n}\nfun run() {}\n",
+            "fun testQualifiedFail() {\n    try {\n        run()\n        org.junit.Assert.fail(\"expected\")\n    } catch (_: Exception) {}\n}\nfun run() {}\n",
+        ] {
+            assert_eq!(count(test_src, "control/empty-catch"), 0, "{test_src}");
+        }
+    }
+
+    #[test]
+    fn redundant_else_flags_only_nontrivial_statement_else_after_exit() {
+        let wrap = |body: &str| {
+            format!(
+                "fun f(x: Int, xs: List<Int>): Int {{\n{body}\n    return 0\n}}\n\nfun run(x: Int) {{}}\n"
+            )
+        };
+        for flagged in [
+            "    if (x == 0) {\n        return -1\n    } else {\n        val y = x * 2\n        run(y)\n    }",
+            "    if (x < 0) {\n        throw IllegalArgumentException()\n    } else {\n        run(x)\n        run(x)\n    }",
+            "    for (v in xs) {\n        if (v == 0) {\n            run(v)\n            continue\n        } else {\n            run(v)\n            run(x)\n        }\n    }",
+            "    for (v in xs) {\n        if (v > 3) break else {\n            run(v)\n            run(x)\n        }\n    }",
+            "    if (x == 0) {\n        return 1\n    } else {\n        for (v in xs) {\n            run(v)\n        }\n    }",
+            "    if (x == 0) {\n        return 1\n    } else {\n        when (x) {\n            1 -> run(x)\n        }\n    }",
+        ] {
+            assert_eq!(
+                count(&wrap(flagged), "control/redundant-else"),
+                1,
+                "{flagged}"
+            );
+        }
+        for kept in [
+            "    if (x > 0) {\n        return 1\n    } else {\n        return 2\n    }",
+            "    if (x > 0) return 1 else run(x)",
+            "    if (x > 1) {\n        return 1\n    } else if (x > 0) {\n        run(x)\n        run(x)\n    } else {\n        run(x)\n        run(x)\n    }",
+            "    if (x > 0) {\n        return 1\n    } else {\n    }",
+            "    if (x > 0) {\n        run(x)\n    } else {\n        run(x)\n        run(x)\n    }",
+            // The `if` produces a value, so its `else` is required.
+            "    val y = if (x > 0) {\n        return 1\n    } else {\n        run(x)\n        x * 2\n    }\n    run(y)",
+            // Tail of a lambda: the `if` is the lambda's result.
+            "    xs.forEach {\n        if (it > 0) return@forEach else {\n            run(it)\n            run(x)\n        }\n    }",
+            // Braceless `else` body is not a block.
+            "    if (x == 0) { return 1 } else for (v in xs) { run(v) }",
+        ] {
+            assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
+        }
+        // Nested `if/else` at the tail of `if`, `else`, `try`, `catch`, `finally`, and `when`
+        // inside a discarded (Unit) context is still flagged.
+        for nested_unit in [
+            "fun f(a: Boolean, b: Boolean) {\n    if (a) {\n        if (b) { return } else { run(1); run(2) }\n    }\n}\nfun run(x: Int) {}\n",
+            "fun f(a: Boolean, b: Boolean) {\n    if (a) {\n        run(1)\n    } else {\n        if (b) { return } else { run(1); run(2) }\n    }\n}\nfun run(x: Int) {}\n",
+            "fun f(a: Boolean) {\n    try {\n        if (a) { return } else { run(1); run(2) }\n    } catch (e: Exception) {\n        run(0)\n    }\n}\nfun run(x: Int) {}\n",
+            "fun f(a: Boolean) {\n    try {\n        run(0)\n    } catch (e: Exception) {\n        if (a) { return } else { run(1); run(2) }\n    }\n}\nfun run(x: Int) {}\n",
+            "fun f(a: Boolean) {\n    try {\n        run(0)\n    } finally {\n        if (a) { return } else { run(1); run(2) }\n    }\n}\nfun run(x: Int) {}\n",
+            "fun f(x: Int, b: Boolean) {\n    when (x) {\n        1 -> {\n            if (b) { return } else { run(1); run(2) }\n        }\n    }\n}\nfun run(x: Int) {}\n",
+        ] {
+            assert_eq!(
+                count(nested_unit, "control/redundant-else"),
+                1,
+                "{nested_unit}"
+            );
+        }
+        // Value-producing outer `if`/`try`/`when` keeps inner tail `if/else` untouched.
+        for nested_value in [
+            "fun f(a: Boolean, b: Boolean): Int {\n    val y = if (a) {\n        if (b) { return 1 } else { run(1); 2 }\n    } else {\n        3\n    }\n    return y\n}\nfun run(x: Int) {}\n",
+            "fun f(a: Boolean): Int {\n    val y = try {\n        if (a) { return 1 } else { run(1); 2 }\n    } catch (e: Exception) {\n        0\n    }\n    return y\n}\nfun run(x: Int) {}\n",
+        ] {
+            assert_eq!(
+                count(nested_value, "control/redundant-else"),
+                0,
+                "{nested_value}"
+            );
+        }
     }
 
     #[test]
