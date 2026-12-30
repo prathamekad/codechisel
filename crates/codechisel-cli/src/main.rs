@@ -7,14 +7,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use codechisel_core::config::{ChiselConfig, load_config};
 use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{
-    CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Tier,
+    CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Severity, Tier,
 };
+use codechisel_core::rules::catalog::{KNOWN_RULES, KnownRule, known_rule};
 use codechisel_core::{
     clean_repo_with_config, get_repo_conventions_with_config, scan_repo_with_config,
 };
 use codechisel_mcp::McpConfig;
 use hook::{HookFormat, run_hook};
 use stats::{StatsArgs, run_stats};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -72,6 +74,13 @@ enum Commands {
     },
     /// Show what past cleanups changed, from local history only.
     Stats(StatsArgs),
+    /// Explain a rule's rationale, safety guards, examples, and configuration (lists all rules when omitted).
+    Explain {
+        /// Rule ID to explain (e.g. `expr/redundant-bool`). Omit to list every rule.
+        rule_id: Option<String>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
     /// Start the local stdio Model Context Protocol (MCP) server.
     Mcp {
         /// Pin the server to this repository root (defaults to current directory when omitted;
@@ -273,6 +282,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Commands::Explain { rule_id, format } => run_explain(rule_id.as_deref(), format),
         Commands::Mcp {
             root,
             allow_exec,
@@ -316,6 +326,135 @@ fn run_conventions(root: &Path, config: &ChiselConfig, format: OutputFormat) -> 
     ExitCode::SUCCESS
 }
 
+fn run_explain(rule_id: Option<&str>, format: OutputFormat) -> ExitCode {
+    match rule_id {
+        None => match format {
+            OutputFormat::Json => {
+                println!("{}", serde_json::to_string_pretty(KNOWN_RULES).unwrap());
+                ExitCode::SUCCESS
+            }
+            OutputFormat::Text => {
+                print_rule_list();
+                ExitCode::SUCCESS
+            }
+        },
+        Some(id) => match known_rule(id) {
+            Some(rule) => {
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(rule).unwrap());
+                    }
+                    OutputFormat::Text => print_rule_explanation(rule),
+                }
+                ExitCode::SUCCESS
+            }
+            None => {
+                let known = KNOWN_RULES
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                eprintln!("error: unknown rule ID `{id}`\nKnown rules: {known}");
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+fn tier_label(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Safe => "Tier 1 (SAFE-FIX)",
+        Tier::Diagnostic => "Tier 2 (DIAGNOSTIC)",
+    }
+}
+
+fn severity_label(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Low => "low",
+        Severity::Medium => "medium",
+        Severity::High => "high",
+    }
+}
+
+fn print_rule_list() {
+    let max_id_len = KNOWN_RULES.iter().map(|r| r.id.len()).max().unwrap_or(0);
+    for (idx, tier) in [Tier::Safe, Tier::Diagnostic].into_iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        println!("{}:", tier_label(tier));
+        for rule in KNOWN_RULES.iter().filter(|r| r.tier == tier) {
+            println!(
+                "  {:<width$}  {}",
+                rule.id,
+                rule.summary,
+                width = max_id_len
+            );
+            println!(
+                "  {:<width$}  languages: {}",
+                "",
+                rule.languages.join(", "),
+                width = max_id_len
+            );
+        }
+    }
+    println!(
+        "\nRun `codechisel explain <rule-id>` for safety guards, examples, and suppression syntax."
+    );
+}
+
+fn print_rule_explanation(rule: &KnownRule) {
+    println!("{}", rule.id);
+    println!("  Tier:             {}", tier_label(rule.tier));
+    println!(
+        "  Default severity: {}",
+        severity_label(rule.default_severity)
+    );
+    println!("  Languages:        {}", rule.languages.join(", "));
+
+    println!("\nSummary & Why");
+    println!("  {}", rule.summary);
+    println!("  {}", rule.why);
+
+    println!("\nHelp / Action");
+    println!("  {}", rule.help);
+
+    println!("\nSafety guards");
+    println!("  {}", rule.safety_guards);
+
+    println!("\nExample");
+    println!("  Before:");
+    for line in rule.example_before.lines() {
+        println!("    {line}");
+    }
+    println!("  After:");
+    for line in rule.example_after.lines() {
+        println!("    {line}");
+    }
+
+    println!("\nConfigure in .codechisel.toml");
+    println!("  [rules]");
+    println!("  \"{}\" = \"off\"", rule.id);
+    if rule.tier == Tier::Safe {
+        // Commented out: a second live line for the same key is invalid TOML.
+        println!("  # or report without auto-fixing:");
+        println!("  # \"{}\" = \"diagnostic\"", rule.id);
+    }
+
+    println!("\nSuppress inline");
+    println!("  (place on or directly above the line reported by `codechisel scan`)");
+    println!(
+        "  On that line itself, use codechisel-ignore instead of codechisel-ignore-next-line."
+    );
+    println!("  // codechisel-ignore-next-line {} -- <reason>", rule.id);
+    if rule.languages.contains(&"python") {
+        println!(
+            "  # codechisel-ignore-next-line {} -- <reason>  (Python)",
+            rule.id
+        );
+    }
+}
+
 fn print_scan_report(report: &ScanReport) {
     println!(
         "codechisel v{} | scope: {} | scanned: {} | skipped: {}",
@@ -329,10 +468,21 @@ fn print_scan_report(report: &ScanReport) {
 
     for file in &report.files {
         if file.status != FileStatus::Scanned {
-            println!(
-                "\n{} [SKIPPED: {:?}, parse_errors={}]",
-                file.path, file.status, file.parse_errors
-            );
+            if let Some(ref err_span) = file.parse_error_span {
+                println!(
+                    "\n{} [SKIPPED: {:?}, parse_errors={}, first at line {}, col {}]",
+                    file.path,
+                    file.status,
+                    file.parse_errors,
+                    err_span.start_line,
+                    err_span.start_col
+                );
+            } else {
+                println!(
+                    "\n{} [SKIPPED: {:?}, parse_errors={}]",
+                    file.path, file.status, file.parse_errors
+                );
+            }
             continue;
         }
         if file.findings.is_empty() {
@@ -351,10 +501,35 @@ fn print_scan_report(report: &ScanReport) {
         }
     }
 
-    println!(
-        "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic).",
-        report.total_findings, report.safe_fixable, report.diagnostics
-    );
+    if report.files_skipped > 0 {
+        println!(
+            "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic); {} file(s) skipped.",
+            report.total_findings, report.safe_fixable, report.diagnostics, report.files_skipped
+        );
+    } else {
+        println!(
+            "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic).",
+            report.total_findings, report.safe_fixable, report.diagnostics
+        );
+    }
+    if report.total_findings > 0 {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for file in &report.files {
+            for f in &file.findings {
+                *counts.entry(f.rule_id.as_str()).or_insert(0) += 1;
+            }
+        }
+        if counts.len() > 1 {
+            let mut sorted: Vec<(&str, usize)> = counts.into_iter().collect();
+            sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let breakdown = sorted
+                .into_iter()
+                .map(|(rule, count)| format!("{rule} ({count})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("Rules: {breakdown}");
+        }
+    }
     if report.safe_fixable > 0 {
         println!(
             "Run `codechisel clean` to preview safe AST edits, or `codechisel clean --apply` to write them."

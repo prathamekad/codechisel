@@ -153,10 +153,10 @@ fn assert_physical_location(value: &Value, with_region: bool) {
     assert!(!uri.contains('\\'), "{uri}");
     assert!(!uri.starts_with('/') && !uri.starts_with("./"), "{uri}");
     assert!(!uri.contains(':') && !uri.contains(' '), "{uri}");
-    if !with_region {
+    // Optional regions are checked as strictly as required ones.
+    let Some(region) = value.get("region") else {
         return;
-    }
-    let region = &value["region"];
+    };
     assert_object(
         region,
         "region",
@@ -473,14 +473,16 @@ fn skipped_parse_errors_mark_execution_unsuccessful() {
         notes[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
         "broken.ts"
     );
+    let text = notes[0]["message"]["text"].as_str().unwrap();
+    assert!(text.contains("parse error"), "{}", notes[0]);
     assert!(
-        notes[0]["message"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("parse error"),
+        text.contains("line ") && text.contains("col "),
         "{}",
         notes[0]
     );
+    let region = &notes[0]["locations"][0]["physicalLocation"]["region"];
+    assert!(region["startLine"].as_u64().unwrap() >= 1, "{}", notes[0]);
+    assert!(region["startColumn"].as_u64().unwrap() >= 1, "{}", notes[0]);
     assert_eq!(uris(&log), BTreeSet::from(["ok.ts".to_string()]));
 
     // A parse error alone still fails the gate even though there are no results.
@@ -491,6 +493,23 @@ fn skipped_parse_errors_mark_execution_unsuccessful() {
     let log = sarif(&out);
     assert!(results(&log).is_empty());
     assert_eq!(run(&log)["invocations"][0]["executionSuccessful"], false);
+}
+
+#[test]
+fn parse_error_notification_text_and_region_count_utf16_columns() {
+    let repo = TempRepo::new("error-columns");
+    // The stray `)` is at byte column 24 but UTF-16 column 19.
+    repo.write("broken.ts", "const s = \"é€😀\"; )\n");
+    let log = sarif(&scan(repo.path(), &["--all"]));
+    let notes = run(&log)["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap();
+    assert_eq!(notes.len(), 1);
+    let text = notes[0]["message"]["text"].as_str().unwrap();
+    assert!(text.contains("first at line 1, col 19)"), "{text}");
+    let region = &notes[0]["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(region["startLine"], 1, "{}", notes[0]);
+    assert_eq!(region["startColumn"], 19, "{}", notes[0]);
 }
 
 #[test]

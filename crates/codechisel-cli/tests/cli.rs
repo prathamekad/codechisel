@@ -1,6 +1,9 @@
+use codechisel_core::config::ChiselConfig;
+use codechisel_core::model::Tier;
+use codechisel_core::rules::catalog::KNOWN_RULES;
 use serde_json::{Value, json};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn bin_path() -> PathBuf {
@@ -194,4 +197,214 @@ fn cli_hook_stop_detects_diff_slop_and_deduplicates() {
 
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&art);
+}
+
+#[test]
+fn cli_explain_lists_all_rules_in_text_and_json() {
+    let text_out = Command::new(bin_path()).args(["explain"]).output().unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout.contains("Tier 1 (SAFE-FIX)"));
+    assert!(stdout.contains("Tier 2 (DIAGNOSTIC)"));
+    assert!(stdout.contains("Run `codechisel explain <rule-id>`"));
+    for rule in KNOWN_RULES {
+        assert!(
+            stdout.contains(rule.id),
+            "explain text missing rule {}",
+            rule.id
+        );
+    }
+
+    let json_out = Command::new(bin_path())
+        .args(["explain", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let rules: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    let arr = rules.as_array().unwrap();
+    assert_eq!(arr.len(), KNOWN_RULES.len());
+    for (entry, expected) in arr.iter().zip(KNOWN_RULES.iter()) {
+        assert_eq!(entry["id"], expected.id);
+    }
+}
+
+#[test]
+fn cli_explain_safe_rule_in_text_and_json() {
+    let text_out = Command::new(bin_path())
+        .args(["explain", "expr/redundant-bool"])
+        .output()
+        .unwrap();
+    assert!(
+        text_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8(text_out.stdout).unwrap();
+    assert!(stdout.contains("expr/redundant-bool"));
+    assert!(stdout.contains("Tier 1 (SAFE-FIX)"));
+    assert!(stdout.contains("Safety guards"));
+    assert!(stdout.contains("Before:"));
+    assert!(stdout.contains("After:"));
+    assert!(stdout.contains(".codechisel.toml"));
+    assert!(stdout.contains("\"expr/redundant-bool\" = \"off\""));
+    assert!(stdout.contains("# \"expr/redundant-bool\" = \"diagnostic\""));
+    assert!(stdout.contains("(place on or directly above the line reported by `codechisel scan`)"));
+    assert!(stdout.contains("// codechisel-ignore-next-line expr/redundant-bool -- <reason>"));
+    assert!(stdout.contains("# codechisel-ignore-next-line expr/redundant-bool -- <reason>"));
+
+    let json_out = Command::new(bin_path())
+        .args(["explain", "expr/redundant-bool", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let rule: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(rule["id"], "expr/redundant-bool");
+    assert_eq!(rule["tier"], "safe");
+    assert!(rule["safety_guards"].as_str().unwrap().len() > 10);
+    assert!(rule["example_before"].as_str().unwrap().contains("return"));
+    assert!(rule["example_after"].as_str().unwrap().contains("return"));
+}
+
+#[test]
+fn cli_explain_diagnostic_rule_never_suggests_safe() {
+    let out = Command::new(bin_path())
+        .args(["explain", "complexity/deep-nesting"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Tier 2 (DIAGNOSTIC)"));
+    assert!(stdout.contains("\"complexity/deep-nesting\" = \"off\""));
+    let toml_section = stdout
+        .split("Configure in .codechisel.toml")
+        .nth(1)
+        .unwrap()
+        .split("Suppress inline")
+        .next()
+        .unwrap();
+    assert!(
+        !toml_section.contains("\"safe\""),
+        "Tier 2 rule must not suggest \"safe\": {toml_section}"
+    );
+}
+
+#[test]
+fn cli_explain_config_snippet_can_be_pasted_as_is() {
+    for rule in KNOWN_RULES {
+        let out = Command::new(bin_path())
+            .args(["explain", rule.id])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", rule.id);
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let snippet: String = stdout
+            .split_once("Configure in .codechisel.toml")
+            .unwrap()
+            .1
+            .split_once("Suppress inline")
+            .unwrap()
+            .0
+            .lines()
+            .map(|line| format!("{}\n", line.trim()))
+            .collect();
+
+        let config = ChiselConfig::from_toml_str(&snippet, Path::new(".codechisel.toml"))
+            .unwrap_or_else(|err| panic!("{}: {err}\n{snippet}", rule.id));
+        assert!(config.rule_mode(rule.id).is_some(), "{snippet}");
+
+        let alternative = format!("# \"{}\" = \"diagnostic\"", rule.id);
+        assert_eq!(
+            snippet.contains(&alternative),
+            rule.tier == Tier::Safe,
+            "{snippet}"
+        );
+        // Swapping the live line for the commented alternative is also valid.
+        if rule.tier == Tier::Safe {
+            let swapped = snippet
+                .replace(&format!("\"{}\" = \"off\"\n", rule.id), "")
+                .replace(&alternative, alternative.trim_start_matches("# "));
+            ChiselConfig::from_toml_str(&swapped, Path::new(".codechisel.toml"))
+                .unwrap_or_else(|err| panic!("{}: {err}\n{swapped}", rule.id));
+        }
+    }
+}
+
+#[test]
+fn cli_explain_unknown_rule_exits_one_with_known_rules_on_stderr() {
+    let out = Command::new(bin_path())
+        .args(["explain", "unknown/rule"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unknown/rule"));
+    assert!(stderr.contains("Known rules:"));
+    for rule in KNOWN_RULES {
+        assert!(
+            stderr.contains(rule.id),
+            "stderr missing known rule {}: {stderr}",
+            rule.id
+        );
+    }
+}
+
+#[test]
+fn cli_scan_text_footer_reports_skipped_files_and_rule_breakdown() {
+    let sample_out = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            workspace_root().to_str().unwrap(),
+            "fixtures/ts_slop/sample.ts",
+        ])
+        .output()
+        .unwrap();
+    assert!(sample_out.status.success());
+    let sample_stdout = String::from_utf8(sample_out.stdout).unwrap();
+    assert!(sample_stdout.contains("Summary: "));
+    assert!(sample_stdout.contains("Rules: "));
+
+    let id = std::process::id();
+    let dir = std::env::temp_dir().join(format!("codechisel-cli-footer-skip-{id}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("broken.ts"), "export function ( { @@@\n").unwrap();
+
+    let skip_out = Command::new(bin_path())
+        .args(["scan", "--root", dir.to_str().unwrap(), "broken.ts"])
+        .output()
+        .unwrap();
+    assert!(skip_out.status.success());
+    let skip_stdout = String::from_utf8(skip_out.stdout).unwrap();
+    assert!(
+        skip_stdout.contains("first at line 1, col "),
+        "expected parse error location in skipped line, got:\n{skip_stdout}"
+    );
+    assert!(
+        skip_stdout.contains("; 1 file(s) skipped."),
+        "expected skipped count in footer, got:\n{skip_stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

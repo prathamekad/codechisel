@@ -148,7 +148,7 @@ pub fn build_sarif(report: &ScanReport, root: &Path) -> SarifLog {
     let mut notifications = Vec::new();
     for file in &report.files {
         if file.status != FileStatus::Scanned {
-            notifications.push(skipped_notification(file));
+            notifications.push(skipped_notification(file, root));
             continue;
         }
         if file.findings.is_empty() {
@@ -241,12 +241,26 @@ fn rule_descriptors(report: &ScanReport) -> Vec<ReportingDescriptor> {
         .collect()
 }
 
-fn skipped_notification(file: &FileReport) -> Notification {
+fn skipped_notification(file: &FileReport, root: &Path) -> Notification {
+    // Only a parse failure has a position to point at.
+    let error_region = match (file.status, file.parse_error_span.as_ref()) {
+        (FileStatus::SkippedParseError, Some(span)) => {
+            let source = fs::read_to_string(root.join(&file.path)).ok();
+            Some(region(span, source.as_deref()))
+        }
+        _ => None,
+    };
     let text = match file.status {
-        FileStatus::SkippedParseError => format!(
-            "Skipped {}: {} syntax parse error(s); the file was not analyzed.",
-            file.path, file.parse_errors
-        ),
+        FileStatus::SkippedParseError => {
+            // Quote the region, not the byte span, so the text agrees with `startColumn`.
+            let first = error_region
+                .map(|r| format!(" (first at line {}, col {})", r.start_line, r.start_column))
+                .unwrap_or_default();
+            format!(
+                "Skipped {}: {} syntax parse error(s){first}; the file was not analyzed.",
+                file.path, file.parse_errors
+            )
+        }
         _ => format!("Skipped {}: the file could not be read.", file.path),
     };
     Notification {
@@ -257,7 +271,7 @@ fn skipped_notification(file: &FileReport) -> Notification {
                 artifact_location: ArtifactLocation {
                     uri: artifact_uri(&file.path),
                 },
-                region: None,
+                region: error_region,
             },
         }],
     }
@@ -297,11 +311,20 @@ pub fn artifact_uri(rel_path: &str) -> String {
 /// Spans hold 1-based byte columns; SARIF counts UTF-16 code units by default.
 fn region(span: &Span, source: Option<&str>) -> Region {
     let line = |number: usize| source.and_then(|s| s.lines().nth(number.saturating_sub(1)));
+    let start_line = span.start_line.max(1);
+    let start_column = utf16_column(line(span.start_line), span.start_col).max(1);
+    let end_line = span.end_line.max(start_line);
+    let end_column = utf16_column(line(span.end_line), span.end_col).max(1);
     Region {
-        start_line: span.start_line,
-        start_column: utf16_column(line(span.start_line), span.start_col),
-        end_line: span.end_line,
-        end_column: utf16_column(line(span.end_line), span.end_col),
+        start_line,
+        start_column,
+        end_line,
+        // A file edited after the scan can convert the two columns inconsistently.
+        end_column: if end_line == start_line {
+            end_column.max(start_column)
+        } else {
+            end_column
+        },
     }
 }
 

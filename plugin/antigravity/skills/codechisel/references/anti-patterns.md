@@ -7,7 +7,7 @@ Concise before/after patterns to prevent common AI-generated bloat in TypeScript
 - **Narration vs rationale:** Delete comments that restate the next line (`// Increment counter`, `# Initialize total to zero`). Keep comments explaining constraints, invariants, quirks, or external API limits (`// Timeout at 29s; API Gateway cuts off at 30s`).
 - **Dividers & emojis:** Omit decorative `// ======` / `# ------` banners and leading comment emojis (`🚀`, `✅`). Keep license boxes, ASCII tables, heading underlines, Sphinx-Gallery `####` separators, and paired `✅ Good` / `❌ Bad` comparisons.
 - **Doc comments:** Omit JSDoc, Python docstrings, GoDoc, Rust `///`, Javadoc, and KDoc that only repeat the function and parameter names (`Gets the user. @param userId the user id`). Write one when explaining contracts, units, raised exceptions, or non-obvious side effects.
-- **Tool directives are code:** Keep `//go:generate`, `//go:build`, `//nolint`, cgo preambles, Go example `// Output:` blocks, Rust `// SAFETY:` comments, `//noinspection`, `@formatter:off`, `// NOSONAR`, `//region`, and ktlint/detekt suppressions. CodeChisel never edits them.
+- **Tool directives are code:** Keep `//go:generate`, `//go:build`, `//nolint`, cgo preambles, Go example `// Output:` blocks, Rust `// SAFETY:` comments, `//noinspection`, `@formatter:off`, `// NOSONAR`, `//region`, ktlint/detekt suppressions, and `codechisel-ignore` / `codechisel-ignore-next-line`. CodeChisel never edits them.
 
 ## Control Flow
 

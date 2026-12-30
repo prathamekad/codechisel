@@ -118,6 +118,11 @@ codechisel conventions
 # 4. See what past cleanups changed
 codechisel stats
 codechisel stats --html --open
+
+# 5. Look up rules: rationale, safety guards, and before/after examples
+codechisel explain                       # list every rule
+codechisel explain expr/redundant-bool   # one rule
+codechisel explain expr/redundant-bool --format json   # the same, for tooling
 ```
 
 ---
@@ -148,6 +153,27 @@ utility_dirs = ["utils", "helpers", "common", "shared"]
 ```
 
 An invalid file (bad TOML, unknown key or rule ID, out-of-range value, or a diagnostic promoted to `"safe"`) stops the command with exit code 1 and names the file and key, and MCP tool calls return the same error. `codechisel hook` is the exception: it still prints `{}` so agents are never blocked.
+
+---
+
+## Inline Suppressions
+
+Silence a finding where it occurs with a comment in the file's own syntax, in all seven languages: `//`, a single-line `/* ... */`, or `#` in Python.
+
+```ts
+const user = loadUser(id); // codechisel-ignore
+
+// codechisel-ignore-next-line complexity/deep-nesting -- state machine
+function step(state: State) {
+  // ...
+}
+```
+
+- `codechisel-ignore` covers findings that start on the same line. `codechisel-ignore-next-line` covers findings that start on the very next line.
+- With no rule ID, every rule is suppressed. To narrow it, list one or more IDs separated by commas or spaces. `--` or `—` starts a rationale.
+- Stacked `codechisel-ignore-next-line` comments all apply to the same line, and they still reach it when stacked above another tool directive such as `eslint-disable-next-line`. On annotated Java and Kotlin methods, the directive also works on the method header below the annotation. Above Rust `#[...]` attributes, Python, TypeScript, or JVM `@...` decorators and annotations, or Go `//go:` directives, they also reach the declaration that follows. In Python, suppressing `docs/parroting-docstring` on or above the `def` line covers its docstring.
+
+**Safety:** directives are read only from parsed comments, never from string literals or `///` and `/** */` doc comments. An unknown rule ID suppresses nothing; it never widens to all rules. `clean` never deletes a suppression comment, and emoji stripping never changes a comment in a way that would turn it into one.
 
 ---
 
@@ -249,18 +275,20 @@ CodeChisel works **proactively while agents write code** as well as reactively o
 
 ## Rule Catalog
 
+Run `codechisel explain <rule-id>` for a rule's full safety guards and examples.
+
 ### Tier 1: Safe Auto-Fixable
 - `comment/divider-banner`: Decorative ASCII divider lines (`// ======`, `# ------`), preserving license boxes, tables, and heading underlines
 - `comment/emoji-noise`: Decorative emoji prefixes on comments (preserving paired `✅`/`❌` comparisons)
 - `comment/narration`: Standalone single-line boilerplate comments restating the next line of code
-- `expr/redundant-bool`: Single-line `if (<bool>) return true; else return false;` where the condition is provably boolean: TS/JS guaranteed booleans; Python strictly `not`/`is`/`in`/`True`/`False`; Go, Java, and Kotlin comparisons and logical operators; Rust comparison, logical, and literal conditions. Go, Java, and Kotlin also rewrite `if (<bool>) return true;` followed by `return false;`, and Rust rewrites `if c { true } else { false }` where its value is used.
+- `expr/redundant-bool`: Single-line `if (<bool>) return true; else return false;` where the condition is provably boolean: TS/JS guaranteed booleans; Python strictly `not`/`is`/`in`/`True`/`False`; Go, Java, and Kotlin comparisons and logical operators; Rust comparison, logical, and literal conditions. Go, Java, and Kotlin also rewrite `if (<bool>) return true;` followed by `return false;`, and Rust rewrites `if c { true } else { false }` where its value is used. `else if` chains are left alone, and so is the last rung of a multi-guard ladder such as `equals()`.
 - `syntax/empty-block`: Empty `else {}` (TS/JS, Go, Rust, Java, Kotlin; only where removal can never re-attach a dangling `else`, and never when a comment sits inside or before it) and `else: pass` (Python)
 
 ### Tier 2: Evidence-Backed Diagnostics
 - `control/noop-try-catch`: `try/catch` or `try/except` blocks that solely rethrow/re-raise (TS/JS, Java, Kotlin, and Python excluding `except*`)
 - `expr/redundant-bool`: Python only: rich-comparison (`>`, `==`, etc.) or multi-line redundant boolean `if/else`
-- `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family (Java and Kotlin share one)
-- `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once (TS/JS, Python, Go, Rust)
+- `duplication/reinvented-util`: Newly defined function duplicating an exported repo utility in the same language family (Java and Kotlin share one). Instance methods and `override`, `expect`, or `actual` declarations are never compared. Test files, test source sets (`src/*Test/`, `src/testFixtures/`), and generic names (`main`, `get`, `parse`, `equals`) are not indexed. Under the default `utility_dirs`, JVM `shared/` or `common/` module roots and Gradle source sets such as `commonMain/` do not by themselves mark a file as a utility, while utility packages such as `packages/utils/src/` and inner `utils/` folders are still indexed
+- `abstraction/single-use-wrapper`: Private thin pass-through wrapper used at most once (TS/JS, Python, Go, Rust). Forwards that span lines, chain or nest calls, or pass closures are skipped
 - `complexity/deep-nesting`: Control-flow nesting depth >= 4 (`[thresholds] deep_nesting`)
 - `docs/parroting-docstring`: JSDoc, Python docstring, GoDoc, Rust `///`, Javadoc, or KDoc merely echoing function and parameter names
 - `expr/single-use-return-temp`: Temporary assigned and immediately returned on the next line (TS/JS, Python, and Rust skip type-annotated ones)
