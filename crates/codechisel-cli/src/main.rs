@@ -55,6 +55,9 @@ enum Commands {
     Clean {
         #[command(flatten)]
         scope: ScopeArgs,
+        /// Only apply auto-fixes for this Tier 1 rule ID (repeatable).
+        #[arg(long = "rule", value_name = "RULE_ID")]
+        rules: Vec<String>,
         /// Write cleaned files to disk (without this flag, prints unified diff preview only).
         #[arg(long)]
         apply: bool,
@@ -249,19 +252,28 @@ fn main() -> ExitCode {
         }
         Commands::Clean {
             scope,
+            rules,
             apply,
             verify,
             verify_timeout,
             format,
         } => {
+            if let Err(err) = ChiselConfig::validate_safe_rule_ids(&rules) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             if !apply && verify.is_some() {
                 eprintln!(
                     "note: --verify only runs with --apply; dry-run preview does not execute shell commands"
                 );
             }
-            let Some(config) = load_cli_config(&scope.root, scope.config.as_deref()) else {
+            let Some(mut config) = load_cli_config(&scope.root, scope.config.as_deref()) else {
                 return ExitCode::FAILURE;
             };
+            if let Err(err) = config.restrict_safe_rules(&rules) {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             let timeout =
                 verify_timeout.map_or_else(|| config.verify_timeout(), Duration::from_secs);
             let scan_scope = resolve_scope(&scope);

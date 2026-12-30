@@ -1,9 +1,9 @@
-use codechisel_core::config::{KNOWN_RULES, known_rule};
+use codechisel_core::config::{KNOWN_RULES, known_rule, load_config};
 use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{ScanScope, Tier};
 use codechisel_core::{
-    TOOL_VERSION, clean_repo, clean_repo_with_timeout, get_repo_conventions, scan_repo,
-    verify_workspace, verify_workspace_with_timeout,
+    TOOL_VERSION, clean_repo_with_config, get_repo_conventions, scan_repo, verify_workspace,
+    verify_workspace_with_timeout,
 };
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
@@ -302,6 +302,11 @@ fn handle_tools_list(allow_exec: bool) -> Value {
         "Shell verification commands are disabled by default; start the server with `--allow-exec` to enable running test commands."
     };
     let known_rule_ids: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
+    let safe_rule_ids: Vec<&str> = KNOWN_RULES
+        .iter()
+        .filter(|r| r.tier == Tier::Safe)
+        .map(|r| r.id)
+        .collect();
 
     json!({
         "tools": [
@@ -323,7 +328,7 @@ fn handle_tools_list(allow_exec: bool) -> Value {
                         "base": { "type": "string", "description": "Optional git base ref (e.g. 'main') when scope is 'git_diff'." },
                         "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Explicit files or directories inside root (infers scope='paths' if scope is omitted)." },
                         "tier": { "type": "string", "enum": ["safe", "diagnostic"], "description": "Optional filter to report only Tier 1 ('safe') or Tier 2 ('diagnostic') findings." },
-                        "rules": { "type": "array", "items": { "type": "string", "enum": known_rule_ids }, "minItems": 1, "description": "Optional list of rule IDs to include (e.g. ['expr/redundant-bool'])." },
+                        "rules": { "type": "array", "items": { "type": "string", "enum": &known_rule_ids }, "minItems": 1, "description": "Optional list of rule IDs to include (e.g. ['expr/redundant-bool'])." },
                         "include_clean_files": { "type": "boolean", "default": false, "description": "When false (default), omits scanned files with zero reported findings from `files` to keep responses compact while keeping `files_scanned` exact." }
                     }
                 }
@@ -346,7 +351,8 @@ fn handle_tools_list(allow_exec: bool) -> Value {
                         "base": { "type": "string", "description": "Optional git base ref when scope is 'git_diff'." },
                         "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Explicit files or directories inside root (infers scope='paths' if scope is omitted)." },
                         "dry_run": { "type": "boolean", "default": true, "description": "When true, returns unified diffs without modifying files." },
-                        "verify_command": { "type": "string", "description": "Optional shell command run after applying edits (requires --allow-exec); non-zero exit triggers automatic rollback." }
+                        "verify_command": { "type": "string", "description": "Optional shell command run after applying edits (requires --allow-exec); non-zero exit triggers automatic rollback." },
+                        "rules": { "type": "array", "items": { "type": "string", "enum": &safe_rule_ids }, "minItems": 1, "description": "Optional list of Tier 1 safe rule IDs to apply (e.g. ['expr/redundant-bool'])." }
                     }
                 }
             },
@@ -385,6 +391,27 @@ fn handle_tools_list(allow_exec: bool) -> Value {
                         "base": { "type": "string" },
                         "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                         "command": { "type": "string", "description": "Optional shell test/typecheck command (requires --allow-exec)." }
+                    }
+                }
+            },
+            {
+                "name": "explain_rule",
+                "description": "Explain a CodeChisel rule's rationale, safety guards, examples, and supported languages. Omit rule_id to list every known rule.",
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "inputSchema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "rule_id": {
+                            "type": "string",
+                            "enum": &known_rule_ids,
+                            "description": "Optional rule ID to explain (e.g. 'expr/redundant-bool'). Omit to list all known rules."
+                        }
                     }
                 }
             }
@@ -447,51 +474,7 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
                 Err(err) => tool_error(&err.to_string()),
             })
         }
-        "clean_safe" => {
-            reject_unknown_keys(
-                &args,
-                &[
-                    "root",
-                    "scope",
-                    "base",
-                    "paths",
-                    "dry_run",
-                    "verify_command",
-                ],
-            )?;
-            let root = resolve_root(&args, config)?;
-            let scope = parse_scope(&args)?;
-            let dry_run = match args.get("dry_run") {
-                None => true,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => {
-                    return Err((
-                        -32602,
-                        "Invalid params: `dry_run` must be a boolean".to_string(),
-                    ));
-                }
-            };
-            let verify_cmd = parse_optional_string(&args, "verify_command")?;
-            if verify_cmd.is_some() && !config.allow_exec {
-                return Ok(tool_error(
-                    "Shell command execution via `verify_command` is disabled by default. Restart the MCP server with `--allow-exec` to enable running verification commands.",
-                ));
-            }
-            let apply = !dry_run;
-            let verify_cmd = verify_cmd.as_deref();
-            let report = match config.verify_timeout {
-                Some(timeout) => clean_repo_with_timeout(&root, &scope, apply, verify_cmd, timeout),
-                None => clean_repo(&root, &scope, apply, verify_cmd),
-            };
-            Ok(match report {
-                Ok(report) => {
-                    // History is best effort: the cleanup has already succeeded.
-                    let _ = record_clean(&root, RunSource::Mcp, &report);
-                    tool_json(&report)
-                }
-                Err(err) => tool_error(&err.to_string()),
-            })
-        }
+        "clean_safe" => handle_clean_safe(&args, config),
         "repo_conventions" => {
             reject_unknown_keys(&args, &["root"])?;
             let root = resolve_root(&args, config)?;
@@ -521,8 +504,99 @@ fn handle_tools_call(params: &Value, config: &McpConfig) -> Result<Value, (i32, 
                 Err(err) => tool_error(&err.to_string()),
             })
         }
+        "explain_rule" => handle_explain_rule(&args),
         _ => Err((-32602, format!("Unknown tool: {name}"))),
     }
+}
+
+fn handle_clean_safe(
+    args: &serde_json::Map<String, Value>,
+    config: &McpConfig,
+) -> Result<Value, (i32, String)> {
+    reject_unknown_keys(
+        args,
+        &[
+            "root",
+            "scope",
+            "base",
+            "paths",
+            "dry_run",
+            "verify_command",
+            "rules",
+        ],
+    )?;
+    let root = resolve_root(args, config)?;
+    let scope = parse_scope(args)?;
+    let rules = parse_optional_safe_rules(args)?;
+    let dry_run = match args.get("dry_run") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err((
+                -32602,
+                "Invalid params: `dry_run` must be a boolean".to_string(),
+            ));
+        }
+    };
+    let verify_cmd = parse_optional_string(args, "verify_command")?;
+    if verify_cmd.is_some() && !config.allow_exec {
+        return Ok(tool_error(
+            "Shell command execution via `verify_command` is disabled by default. Restart the MCP server with `--allow-exec` to enable running verification commands.",
+        ));
+    }
+    let mut file_config = match load_config(&root, None) {
+        Ok(cfg) => cfg,
+        Err(err) => return Ok(tool_error(&err.to_string())),
+    };
+    if !rules.is_empty() {
+        file_config
+            .restrict_safe_rules(&rules)
+            .map_err(|err| (-32602, format!("Invalid params: {err}")))?;
+    }
+    let timeout = config
+        .verify_timeout
+        .unwrap_or_else(|| file_config.verify_timeout());
+    let report = clean_repo_with_config(
+        &root,
+        &scope,
+        !dry_run,
+        verify_cmd.as_deref(),
+        timeout,
+        &file_config,
+    );
+    Ok(match report {
+        Ok(report) => {
+            // History is best effort: the cleanup has already succeeded.
+            let _ = record_clean(&root, RunSource::Mcp, &report);
+            tool_json(&report)
+        }
+        Err(err) => tool_error(&err.to_string()),
+    })
+}
+
+fn handle_explain_rule(args: &serde_json::Map<String, Value>) -> Result<Value, (i32, String)> {
+    reject_unknown_keys(args, &["rule_id"])?;
+    let Some(raw_id) = args.get("rule_id") else {
+        return Ok(tool_json(&KNOWN_RULES));
+    };
+    let Some(id) = raw_id.as_str() else {
+        return Err((
+            -32602,
+            "Invalid params: `rule_id` must be a string".to_string(),
+        ));
+    };
+    let Some(rule) = known_rule(id) else {
+        let known = KNOWN_RULES
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err((
+            -32602,
+            format!("Invalid params: unknown rule ID `{id}` (known rules: {known})"),
+        ));
+    };
+    Ok(tool_json(rule))
 }
 
 fn reject_unknown_keys(
@@ -574,7 +648,7 @@ fn parse_optional_tier(
     }
 }
 
-fn parse_optional_rules(
+fn parse_optional_rule_strings(
     args: &serde_json::Map<String, Value>,
 ) -> Result<Vec<String>, (i32, String)> {
     let Some(raw) = args.get("rules") else {
@@ -600,6 +674,16 @@ fn parse_optional_rules(
                 "Invalid params: every entry in `rules` must be a string".to_string(),
             ));
         };
+        rules.push(id.to_string());
+    }
+    Ok(rules)
+}
+
+fn parse_optional_rules(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, (i32, String)> {
+    let rules = parse_optional_rule_strings(args)?;
+    for id in &rules {
         if known_rule(id).is_none() {
             let known = KNOWN_RULES
                 .iter()
@@ -611,7 +695,40 @@ fn parse_optional_rules(
                 format!("Invalid params: unknown rule ID `{id}` (known rules: {known})"),
             ));
         }
-        rules.push(id.to_string());
+    }
+    Ok(rules)
+}
+
+fn parse_optional_safe_rules(
+    args: &serde_json::Map<String, Value>,
+) -> Result<Vec<String>, (i32, String)> {
+    let rules = parse_optional_rule_strings(args)?;
+    for id in &rules {
+        let Some(rule) = known_rule(id) else {
+            let known = KNOWN_RULES
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                -32602,
+                format!("Invalid params: unknown rule ID `{id}` (known rules: {known})"),
+            ));
+        };
+        if rule.tier != Tier::Safe {
+            let safe = KNOWN_RULES
+                .iter()
+                .filter(|r| r.tier == Tier::Safe)
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                -32602,
+                format!(
+                    "Invalid params: rule `{id}` is Tier 2 (DIAGNOSTIC) and cannot be auto-fixed by `clean_safe` (Tier 1 safe rules: {safe})"
+                ),
+            ));
+        }
     }
     Ok(rules)
 }
@@ -965,17 +1082,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn call_scan_slop(root: &Path, arguments: Value) -> Value {
+    fn call_tool(root: &Path, name: &str, arguments: Value) -> Value {
         let req = json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "scan_slop",
+                "name": name,
                 "arguments": arguments
             }
         });
         handle_message(&req, root).unwrap()
+    }
+
+    fn call_scan_slop(root: &Path, arguments: Value) -> Value {
+        call_tool(root, "scan_slop", arguments)
     }
 
     fn unwrap_tool_json(resp: &Value) -> Value {
@@ -1141,6 +1262,27 @@ mod tests {
         let req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
         let resp = handle_message(&req, &workspace_root()).unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
+        let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            tool_names,
+            vec![
+                "scan_slop",
+                "clean_safe",
+                "repo_conventions",
+                "verify_changes",
+                "explain_rule"
+            ]
+        );
+
+        let expected_all: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
+        let expected_safe: Vec<&str> = KNOWN_RULES
+            .iter()
+            .filter(|r| r.tier == Tier::Safe)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(expected_all.len(), 13);
+        assert_eq!(expected_safe.len(), 5);
+
         let scan_slop = tools.iter().find(|t| t["name"] == "scan_slop").unwrap();
         let rule_enum: Vec<&str> = scan_slop["inputSchema"]["properties"]["rules"]["items"]["enum"]
             .as_array()
@@ -1148,8 +1290,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        let expected: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
-        assert_eq!(rule_enum, expected);
+        assert_eq!(rule_enum, expected_all);
         assert!(rule_enum.contains(&"control/empty-catch"));
         assert!(rule_enum.contains(&"control/redundant-else"));
         assert!(
@@ -1158,5 +1299,193 @@ mod tests {
                 .unwrap()
                 .contains("omits scanned files with zero reported findings")
         );
+
+        let clean_safe = tools.iter().find(|t| t["name"] == "clean_safe").unwrap();
+        let clean_rule_enum: Vec<&str> = clean_safe["inputSchema"]["properties"]["rules"]["items"]
+            ["enum"]
+            .as_array()
+            .expect("clean_safe rules.items.enum")
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(clean_rule_enum, expected_safe);
+
+        let explain_rule = tools.iter().find(|t| t["name"] == "explain_rule").unwrap();
+        assert_eq!(explain_rule["annotations"]["readOnlyHint"], true);
+        assert_eq!(explain_rule["annotations"]["destructiveHint"], false);
+        assert_eq!(explain_rule["annotations"]["idempotentHint"], true);
+        assert_eq!(explain_rule["annotations"]["openWorldHint"], false);
+        let explain_rule_enum: Vec<&str> =
+            explain_rule["inputSchema"]["properties"]["rule_id"]["enum"]
+                .as_array()
+                .expect("explain_rule rule_id.enum")
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+        assert_eq!(explain_rule_enum, expected_all);
+    }
+
+    #[test]
+    fn explain_rule_lists_all_rules_explains_one_and_rejects_invalid_ids() {
+        let root = workspace_root();
+
+        let all = unwrap_tool_json(&call_tool(&root, "explain_rule", json!({})));
+        let all_arr = all.as_array().expect("KNOWN_RULES array");
+        assert_eq!(all_arr.len(), KNOWN_RULES.len());
+        assert_eq!(all_arr.len(), 13);
+
+        let one = unwrap_tool_json(&call_tool(
+            &root,
+            "explain_rule",
+            json!({ "rule_id": "expr/redundant-bool" }),
+        ));
+        assert_eq!(one["id"], "expr/redundant-bool");
+        assert_eq!(one["tier"], "safe");
+        assert!(!one["safety_guards"].as_str().unwrap().is_empty(), "{one}");
+        assert!(!one["example_before"].as_str().unwrap().is_empty(), "{one}");
+        assert!(!one["example_after"].as_str().unwrap().is_empty(), "{one}");
+
+        let unknown = call_tool(&root, "explain_rule", json!({ "rule_id": "bad/id" }));
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert!(
+            unknown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("bad/id")
+        );
+
+        let empty = call_tool(&root, "explain_rule", json!({ "rule_id": "" }));
+        assert_eq!(empty["error"]["code"], -32602);
+
+        let non_string = call_tool(&root, "explain_rule", json!({ "rule_id": 42 }));
+        assert_eq!(non_string["error"]["code"], -32602);
+
+        let extra_key = call_tool(&root, "explain_rule", json!({ "unknown": true }));
+        assert_eq!(extra_key["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn clean_safe_filters_rules_respects_config_and_rejects_invalid_params() {
+        let dir =
+            std::env::temp_dir().join(format!("codechisel-mcp-clean-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let source = concat!(
+            "// ==========================================\n",
+            "export function isAdult(age: number): boolean {\n",
+            "  if (age >= 18) {\n",
+            "    return true;\n",
+            "  } else {\n",
+            "    return false;\n",
+            "  }\n",
+            "}\n",
+        );
+        std::fs::write(dir.join("sample.ts"), source).unwrap();
+
+        let applied = unwrap_tool_json(&call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "dry_run": false,
+                "rules": ["comment/divider-banner"]
+            }),
+        ));
+        assert_eq!(applied["files_modified"], 1, "{applied}");
+        assert_eq!(applied["total_edits"], 1, "{applied}");
+        assert_eq!(applied["rule_counts"]["comment/divider-banner"], 1);
+        assert!(applied["rule_counts"].get("expr/redundant-bool").is_none());
+
+        let after_first = std::fs::read_to_string(dir.join("sample.ts")).unwrap();
+        assert!(!after_first.contains("=========="), "{after_first}");
+        assert!(after_first.contains("if (age >= 18)"), "{after_first}");
+
+        // Stricter .codechisel.toml policy (`diagnostic`) must still prevent auto-fix even when requested in `rules`.
+        std::fs::write(
+            dir.join(".codechisel.toml"),
+            "[rules]\n\"expr/redundant-bool\" = \"diagnostic\"\n",
+        )
+        .unwrap();
+        let downgraded = unwrap_tool_json(&call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "dry_run": false,
+                "rules": ["expr/redundant-bool"]
+            }),
+        ));
+        assert_eq!(downgraded["files_modified"], 0, "{downgraded}");
+        assert_eq!(downgraded["total_edits"], 0, "{downgraded}");
+        let after_downgrade = std::fs::read_to_string(dir.join("sample.ts")).unwrap();
+        assert_eq!(after_downgrade, after_first);
+
+        // Invalid `rules` must fail immediately with -32602 even before reading `.codechisel.toml`.
+        std::fs::write(dir.join(".codechisel.toml"), "not valid toml = [[[").unwrap();
+
+        let tier2 = call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "rules": ["control/empty-catch"]
+            }),
+        );
+        assert_eq!(tier2["error"]["code"], -32602);
+        assert!(
+            tier2["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("control/empty-catch")
+        );
+
+        let unknown = call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "rules": ["bad/id"]
+            }),
+        );
+        assert_eq!(unknown["error"]["code"], -32602);
+        assert!(
+            unknown["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("bad/id")
+        );
+
+        let empty = call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "rules": []
+            }),
+        );
+        assert_eq!(empty["error"]["code"], -32602);
+
+        let non_string_item = call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "rules": [123]
+            }),
+        );
+        assert_eq!(non_string_item["error"]["code"], -32602);
+
+        let non_array = call_tool(
+            &dir,
+            "clean_safe",
+            json!({
+                "paths": ["sample.ts"],
+                "rules": "comment/divider-banner"
+            }),
+        );
+        assert_eq!(non_array["error"]["code"], -32602);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

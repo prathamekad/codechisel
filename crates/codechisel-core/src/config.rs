@@ -178,6 +178,46 @@ impl ChiselConfig {
             Some(RuleMode::Safe) | None => true,
         });
     }
+
+    /// Validates that every rule ID in `ids` exists and is a Tier 1 safe-fixable rule.
+    pub fn validate_safe_rule_ids(ids: &[String]) -> std::result::Result<(), String> {
+        for id in ids {
+            let Some(rule) = known_rule(id) else {
+                let known: Vec<&str> = KNOWN_RULES.iter().map(|r| r.id).collect();
+                return Err(format!(
+                    "unknown rule ID `{id}`\nKnown rules: {}",
+                    known.join(", ")
+                ));
+            };
+            if rule.tier != Tier::Safe {
+                let safe_rules: Vec<&str> = KNOWN_RULES
+                    .iter()
+                    .filter(|r| r.tier == Tier::Safe)
+                    .map(|r| r.id)
+                    .collect();
+                return Err(format!(
+                    "rule `{id}` is Tier 2 (DIAGNOSTIC) and cannot be auto-fixed by `clean`\nTier 1 safe rules: {}",
+                    safe_rules.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Restricts auto-fixable rules to `allowed` while preserving stricter `.codechisel.toml`
+    /// policies (`off` or `diagnostic`) on any allowed rule.
+    pub fn restrict_safe_rules(&mut self, allowed: &[String]) -> std::result::Result<(), String> {
+        Self::validate_safe_rule_ids(allowed)?;
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        for rule in KNOWN_RULES.iter().filter(|r| r.tier == Tier::Safe) {
+            if !allowed.iter().any(|id| id == rule.id) {
+                self.rules.insert(rule.id.to_string(), RuleMode::Off);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Loads `explicit` when given (it must exist), else `<root>/.codechisel.toml` when present,
@@ -326,5 +366,38 @@ impl IgnoreMatcher {
             .map(|(idx, _)| &rel[..idx])
             .chain(std::iter::once(rel))
             .any(|candidate| self.set.is_match(candidate))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChiselConfig, RuleMode};
+
+    #[test]
+    fn restrict_safe_rules_keeps_stricter_config_modes_and_rejects_invalid_ids() {
+        let mut config = ChiselConfig::default();
+        config
+            .rules
+            .insert("expr/redundant-bool".to_string(), RuleMode::Diagnostic);
+        config
+            .restrict_safe_rules(&[
+                "expr/redundant-bool".to_string(),
+                "comment/divider-banner".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(
+            config.rule_mode("expr/redundant-bool"),
+            Some(RuleMode::Diagnostic)
+        );
+        assert_eq!(config.rule_mode("comment/divider-banner"), None);
+        assert_eq!(config.rule_mode("comment/narration"), Some(RuleMode::Off));
+        assert_eq!(config.rule_mode("comment/emoji-noise"), Some(RuleMode::Off));
+        assert_eq!(config.rule_mode("syntax/empty-block"), Some(RuleMode::Off));
+
+        let err =
+            ChiselConfig::validate_safe_rule_ids(&["control/empty-catch".to_string()]).unwrap_err();
+        assert!(err.contains("Tier 2 (DIAGNOSTIC)"), "{err}");
+        let err = ChiselConfig::validate_safe_rule_ids(&["unknown/rule".to_string()]).unwrap_err();
+        assert!(err.contains("unknown rule ID"), "{err}");
     }
 }

@@ -252,6 +252,21 @@ kbd {
   color: var(--accent);
 }
 
+.status-action {
+  margin-left: 4px;
+  padding: 2px 8px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: var(--diag-bg);
+  color: inherit;
+  font: 600 12px var(--mono);
+  cursor: pointer;
+}
+
+.status-action:hover {
+  text-decoration: underline;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 1fr 1fr;

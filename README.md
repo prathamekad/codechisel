@@ -112,6 +112,7 @@ codechisel scan --base main --fail-on-findings
 
 # 2. Preview Tier 1 safe AST edits as a unified diff (dry-run by default)
 codechisel clean
+codechisel clean --rule comment/divider-banner  # filter to specific Tier 1 rule ID(s)
 
 # Apply edits and automatically roll back if tests fail (default timeout: 30s)
 codechisel clean --apply --verify "npm test" --verify-timeout 60
@@ -187,7 +188,7 @@ function step(state: State) {
 codechisel scan --base origin/main --format sarif --fail-on-findings > codechisel.sarif
 ```
 
-The output is SARIF 2.1.0 with artifact URIs relative to `--root`, so run it from the repository root for Code Scanning. `--fail-on-findings` still exits with code 2 and writes the full log to stdout; skipped files set `executionSuccessful` to `false` and appear as tool notifications.
+The output is SARIF 2.1.0 with artifact URIs relative to `--root`, so run it from the repository root for Code Scanning. Rule descriptors include rich `fullDescription` and `help.markdown` with safety guards and examples. `--fail-on-findings` still exits with code 2 and writes the full log to stdout; skipped files set `executionSuccessful` to `false` and appear as tool notifications.
 
 ---
 
@@ -237,7 +238,8 @@ CodeChisel ships a built-in stdio MCP server inside the same binary, so no Node 
 | Primitive | Kind | What it does |
 | --- | --- | --- |
 | `scan_slop` | Tool | Read-only AST scan of git diff or explicit paths inside root (supports `tier`/`rules` filters; omits clean files by default with `include_clean_files: false`) |
-| `clean_safe` | Tool | Tier 1 deterministic AST cleanup (`dry_run: true` default) with syntax, export, and optional test verification |
+| `clean_safe` | Tool | Tier 1 deterministic AST cleanup (`dry_run: true` default; optional `rules` Tier 1 rule ID filter) with syntax, export, and optional test verification |
+| `explain_rule` | Tool | Return full rationale, safety guards, before/after examples, and metadata for one rule or all known rules |
 | `repo_conventions` | Tool | Profiles comment ratio, function size, JS style, and existing shared utilities |
 | `verify_changes` | Tool | Verifies AST parse health and optionally runs a verification command (requires `--allow-exec`) |
 | `deslop-diff` | Prompt | Guided 4-step workflow for coding agents to clean a diff safely |

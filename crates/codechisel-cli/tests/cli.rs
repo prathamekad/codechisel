@@ -734,3 +734,95 @@ fn cli_scan_empty_rule_exits_one_and_contradictory_tier_rule_exits_zero() {
     assert_eq!(report["safe_fixable"], 0);
     assert_eq!(report["diagnostics"], 0);
 }
+
+#[test]
+fn cli_clean_rule_filter_applies_only_selected_tier1_rules_and_respects_config() {
+    let dir =
+        std::env::temp_dir().join(format!("codechisel-cli-clean-rule-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.ts"),
+        "// ==========================================\nexport function isBig(x: number): boolean {\n  if (x > 10) {\n    return true;\n  } else {\n    return false;\n  }\n}\n",
+    )
+    .unwrap();
+
+    // Selecting only comment/divider-banner leaves expr/redundant-bool untouched.
+    let single = Command::new(bin_path())
+        .args([
+            "clean",
+            "--root",
+            dir.to_str().unwrap(),
+            "--all",
+            "--rule",
+            "comment/divider-banner",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        single.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let report: Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(report["total_edits"], 1);
+    let rule_counts = report["files"][0]["rule_counts"].as_object().unwrap();
+    assert_eq!(
+        rule_counts.get("comment/divider-banner"),
+        Some(&Value::from(1))
+    );
+    assert!(!rule_counts.contains_key("expr/redundant-bool"));
+
+    // Respects stricter `.codechisel.toml` (`diagnostic` or `off`) even when passed to `--rule`,
+    // while multiple `--rule` flags apply the remaining enabled Tier 1 rules.
+    std::fs::write(
+        dir.join(".codechisel.toml"),
+        "[rules]\n\"expr/redundant-bool\" = \"diagnostic\"\n\"comment/divider-banner\" = \"off\"\n",
+    )
+    .unwrap();
+    let downgraded = Command::new(bin_path())
+        .args([
+            "clean",
+            "--root",
+            dir.to_str().unwrap(),
+            "--all",
+            "--rule",
+            "expr/redundant-bool",
+            "--rule",
+            "comment/divider-banner",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(downgraded.status.success());
+    let report: Value = serde_json::from_slice(&downgraded.stdout).unwrap();
+    assert_eq!(report["total_edits"], 0);
+
+    // Tier 2 and unknown rule IDs exit 1 with empty stdout and a clear stderr error.
+    for (rule_id, expected) in [
+        ("control/empty-catch", "Tier 2 (DIAGNOSTIC)"),
+        ("not/a-rule", "unknown rule ID"),
+        ("", "unknown rule ID"),
+    ] {
+        let bad = Command::new(bin_path())
+            .args([
+                "clean",
+                "--root",
+                dir.to_str().unwrap(),
+                "--all",
+                "--rule",
+                rule_id,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(1), "rule={rule_id}");
+        assert!(bad.stdout.is_empty(), "rule={rule_id}");
+        let stderr = String::from_utf8(bad.stderr).unwrap();
+        assert!(stderr.contains(expected), "rule={rule_id}, stderr={stderr}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

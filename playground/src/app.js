@@ -2,6 +2,7 @@ import { loadEngine } from './engine.js';
 import { SAMPLES } from './samples.js';
 import { setupTabs } from './setup.js';
 import {
+  formatParseErrorStatus,
   formatStats,
   renderBackdrop,
   renderCode,
@@ -72,10 +73,25 @@ function loadSample(id) {
   analyze();
 }
 
-function setStatus(message, kind = '') {
-  el.status.textContent = message;
+function setStatus(message, kind = '', action = null) {
+  if (!message) {
+    el.status.replaceChildren();
+    el.status.dataset.kind = kind;
+    el.status.hidden = true;
+    return;
+  }
+  const nodes = [document.createTextNode(message)];
+  if (action) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'status-action';
+    button.textContent = action.label;
+    button.addEventListener('click', action.onClick);
+    nodes.push(document.createTextNode(' '), button);
+  }
+  el.status.replaceChildren(...nodes);
   el.status.dataset.kind = kind;
-  el.status.hidden = message === '';
+  el.status.hidden = false;
 }
 
 function analyze() {
@@ -117,8 +133,12 @@ function analyze() {
     el.diff.textContent = 'No Tier 1 edits apply to this code.';
   }
 
-  if (result.parse_errors > 0) {
-    setStatus(`${result.parse_errors} syntax error(s). CodeChisel fails closed and leaves code it cannot parse untouched.`, 'warn');
+  const parseError = formatParseErrorStatus(result);
+  if (parseError) {
+    const action = parseError.jumpLine !== null
+      ? { label: parseError.jumpLabel, onClick: () => jumpToLine(parseError.jumpLine) }
+      : null;
+    setStatus(parseError.text, 'warn', action);
   } else if (result.skipped_reason) {
     setStatus(`Rewrite rejected: ${result.skipped_reason}`, 'warn');
   } else {

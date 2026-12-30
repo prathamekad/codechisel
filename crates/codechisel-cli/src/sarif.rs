@@ -3,7 +3,7 @@
 //! same tree produces byte-identical output on every OS.
 
 use codechisel_core::TOOL_VERSION;
-use codechisel_core::config::known_rule;
+use codechisel_core::config::{KnownRule, known_rule};
 use codechisel_core::diff::normalize_rel_path;
 use codechisel_core::model::{FileReport, FileStatus, Finding, ScanReport, Severity, Span, Tier};
 use serde::Serialize;
@@ -53,6 +53,8 @@ pub struct Driver {
 pub struct ReportingDescriptor {
     pub id: String,
     pub short_description: Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_description: Option<Message>,
     pub help: Message,
     pub default_configuration: Configuration,
     pub properties: RuleProperties,
@@ -61,6 +63,17 @@ pub struct ReportingDescriptor {
 #[derive(Debug, Serialize)]
 pub struct Message {
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markdown: Option<String>,
+}
+
+impl Message {
+    fn text(text: String) -> Self {
+        Self {
+            text,
+            markdown: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -161,9 +174,7 @@ pub fn build_sarif(report: &ScanReport, root: &Path) -> SarifLog {
                 rule_id: finding.rule_id.clone(),
                 rule_index: rule_index[finding.rule_id.as_str()],
                 level: level(finding.severity),
-                message: Message {
-                    text: finding.message.clone(),
-                },
+                message: Message::text(finding.message.clone()),
                 locations: vec![Location {
                     physical_location: PhysicalLocation {
                         artifact_location: ArtifactLocation { uri: uri.clone() },
@@ -217,9 +228,20 @@ fn rule_descriptors(report: &ScanReport) -> Vec<ReportingDescriptor> {
                 .max_by_key(|s| severity_rank(*s))
                 .unwrap_or(Severity::Low);
             // Unregistered IDs still get a descriptor so `ruleIndex` stays valid.
-            let (summary, help) = match known_rule(id) {
-                Some(rule) => (rule.summary.to_string(), rule.help.to_string()),
-                None => (findings[0].message.clone(), findings[0].rationale.clone()),
+            let (short_description, full_description, help) = match known_rule(id) {
+                Some(rule) => (
+                    Message::text(rule.summary.to_string()),
+                    Some(Message::text(rule.why.to_string())),
+                    Message {
+                        text: rule.help.to_string(),
+                        markdown: Some(rule_help_markdown(rule)),
+                    },
+                ),
+                None => (
+                    Message::text(findings[0].message.clone()),
+                    None,
+                    Message::text(findings[0].rationale.clone()),
+                ),
             };
             let tier_tag = match tier {
                 Tier::Safe => "tier-1-safe",
@@ -227,8 +249,9 @@ fn rule_descriptors(report: &ScanReport) -> Vec<ReportingDescriptor> {
             };
             ReportingDescriptor {
                 id: id.to_string(),
-                short_description: Message { text: summary },
-                help: Message { text: help },
+                short_description,
+                full_description,
+                help,
                 default_configuration: Configuration {
                     level: level(severity),
                 },
@@ -239,6 +262,28 @@ fn rule_descriptors(report: &ScanReport) -> Vec<ReportingDescriptor> {
             }
         })
         .collect()
+}
+
+fn rule_help_markdown(rule: &KnownRule) -> String {
+    let mut md = String::new();
+    let _ = writeln!(md, "{}\n", rule.help);
+    let _ = writeln!(md, "**Why:** {}\n", rule.why);
+    let _ = writeln!(md, "**Safety guards:** {}\n", rule.safety_guards);
+    let _ = writeln!(md, "**Before:**\n```ts\n{}\n```\n", rule.example_before);
+    let _ = writeln!(md, "**After:**\n```ts\n{}\n```\n", rule.example_after);
+    let _ = write!(
+        md,
+        "**Suppress inline:** `// codechisel-ignore-next-line {} -- <reason>`",
+        rule.id
+    );
+    if rule.languages.contains(&"python") {
+        let _ = write!(
+            md,
+            " (Python: `# codechisel-ignore-next-line {} -- <reason>`)",
+            rule.id
+        );
+    }
+    md
 }
 
 fn skipped_notification(file: &FileReport, root: &Path) -> Notification {
@@ -265,7 +310,7 @@ fn skipped_notification(file: &FileReport, root: &Path) -> Notification {
     };
     Notification {
         level: "error",
-        message: Message { text },
+        message: Message::text(text),
         locations: vec![Location {
             physical_location: PhysicalLocation {
                 artifact_location: ArtifactLocation {
@@ -367,5 +412,89 @@ mod tests {
         assert_eq!(utf16_column(Some(line), line.len() + 2), 14);
         assert_eq!(utf16_column(Some(line), 5), 5, "inside a character");
         assert_eq!(utf16_column(None, 7), 7);
+    }
+
+    #[test]
+    fn unknown_rule_fallback_omits_full_description_and_markdown() {
+        let report = ScanReport {
+            tool_version: TOOL_VERSION.to_string(),
+            root: ".".to_string(),
+            scope: "all".to_string(),
+            files_scanned: 1,
+            files_skipped: 0,
+            total_findings: 1,
+            safe_fixable: 0,
+            diagnostics: 1,
+            files: vec![FileReport {
+                path: "src/app.ts".to_string(),
+                language: codechisel_core::model::Language::TypeScript,
+                status: FileStatus::Scanned,
+                parse_errors: 0,
+                parse_error_span: None,
+                findings: vec![Finding {
+                    rule_id: "custom/unregistered".to_string(),
+                    tier: Tier::Diagnostic,
+                    severity: Severity::Low,
+                    file: "src/app.ts".to_string(),
+                    span: Span {
+                        start_byte: 0,
+                        end_byte: 5,
+                        start_line: 1,
+                        start_col: 1,
+                        end_line: 1,
+                        end_col: 6,
+                    },
+                    message: "Custom finding message".to_string(),
+                    rationale: "Custom rationale".to_string(),
+                    edit: None,
+                }],
+            }],
+        };
+
+        let descriptors = rule_descriptors(&report);
+        assert_eq!(descriptors.len(), 1);
+        let descriptor = &descriptors[0];
+        assert_eq!(descriptor.id, "custom/unregistered");
+        assert_eq!(descriptor.short_description.text, "Custom finding message");
+        assert!(descriptor.full_description.is_none());
+        assert_eq!(descriptor.help.text, "Custom rationale");
+        assert!(descriptor.help.markdown.is_none());
+
+        let json = serde_json::to_value(descriptor).unwrap();
+        assert!(json.get("fullDescription").is_none());
+        assert!(json["help"].get("markdown").is_none());
+    }
+
+    #[test]
+    fn rule_help_markdown_handles_python_and_non_python_rules() {
+        let known = known_rule("expr/redundant-bool").unwrap();
+        let md = rule_help_markdown(known);
+        assert!(!md.contains('\r'));
+        assert!(md.starts_with(known.help));
+        assert!(md.contains(&format!("**Why:** {}", known.why)));
+        assert!(md.contains(&format!("**Safety guards:** {}", known.safety_guards)));
+        assert!(md.contains(&format!(
+            "**Before:**\n```ts\n{}\n```",
+            known.example_before
+        )));
+        assert!(md.contains(&format!("**After:**\n```ts\n{}\n```", known.example_after)));
+        assert!(md.contains("// codechisel-ignore-next-line expr/redundant-bool -- <reason>"));
+        assert!(md.contains("# codechisel-ignore-next-line expr/redundant-bool -- <reason>"));
+
+        let ts_only = KnownRule {
+            id: "test/ts-only",
+            tier: Tier::Diagnostic,
+            default_severity: Severity::Low,
+            languages: &["typescript"],
+            summary: "Summary.",
+            help: "Help text.",
+            why: "Why text.",
+            safety_guards: "Guard text.",
+            example_before: "const a = 1;",
+            example_after: "const b = 1;",
+        };
+        let ts_md = rule_help_markdown(&ts_only);
+        assert!(ts_md.contains("// codechisel-ignore-next-line test/ts-only -- <reason>"));
+        assert!(!ts_md.contains("# codechisel-ignore-next-line"));
     }
 }

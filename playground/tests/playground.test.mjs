@@ -8,7 +8,7 @@ import { buildPlayground } from '../scripts/build.mjs';
 import { assertBrowserOnlyImports } from '../scripts/wasm-imports.mjs';
 import { SAMPLES } from '../src/samples.js';
 import { setupTabs } from '../src/setup.js';
-import { escapeHtml, formatStats, groupFindings, lineTiers, renderDiff, renderFindingList, renderGutter } from '../src/view.js';
+import { escapeHtml, formatParseErrorStatus, formatStats, groupFindings, lineTiers, renderDiff, renderFindingList, renderGutter } from '../src/view.js';
 
 const playground = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srcDir = path.join(playground, 'src');
@@ -57,6 +57,56 @@ test('renderers escape engine output and mark tiers per line', () => {
   assert.deepEqual(stats, { Findings: '3', 'Safe-fix': '2', Diagnostic: '1', Lines: '−4', Bytes: '−120', Time: '1.2 ms' });
 });
 
+test('parse error status formats parse_error_span and falls back when absent', () => {
+  assert.equal(formatParseErrorStatus({ parse_errors: 0 }), null);
+  assert.equal(formatParseErrorStatus({}), null);
+
+  assert.deepEqual(
+    formatParseErrorStatus({
+      parse_errors: 2,
+      parse_error_span: { start_line: 14, start_col: 7, end_line: 14, end_col: 12 },
+    }),
+    {
+      text: '2 syntax error(s) (first at line 14, col 7). CodeChisel fails closed and leaves code it cannot parse untouched.',
+      jumpLine: 14,
+      jumpLabel: 'Jump to line 14',
+    },
+  );
+
+  assert.deepEqual(
+    formatParseErrorStatus({ parse_errors: 1 }),
+    {
+      text: '1 syntax error(s). CodeChisel fails closed and leaves code it cannot parse untouched.',
+      jumpLine: null,
+      jumpLabel: null,
+    },
+  );
+
+  assert.deepEqual(
+    formatParseErrorStatus({
+      parse_errors: 3,
+      parse_error_span: { start_line: 0, start_col: 1 },
+    }),
+    {
+      text: '3 syntax error(s). CodeChisel fails closed and leaves code it cannot parse untouched.',
+      jumpLine: null,
+      jumpLabel: null,
+    },
+  );
+
+  assert.deepEqual(
+    formatParseErrorStatus({
+      parse_errors: 1,
+      parse_error_span: { start_line: 5 },
+    }),
+    {
+      text: '1 syntax error(s). CodeChisel fails closed and leaves code it cannot parse untouched.',
+      jumpLine: null,
+      jumpLabel: null,
+    },
+  );
+});
+
 test('samples cover all seven languages and a clean negative control', () => {
   const slop = SAMPLES.filter((s) => !/negative control/i.test(s.label));
   assert.deepEqual(slop.map((s) => path.extname(s.file)).sort(), Object.keys(SAMPLE_LANGUAGES).sort());
@@ -67,6 +117,13 @@ test('samples cover all seven languages and a clean negative control', () => {
   for (const ext of Object.keys(SAMPLE_LANGUAGES)) {
     assert.ok(hint.split(/,? (?:or )?/).includes(ext), `unsupported-language hint omits ${ext}`);
   }
+
+  const tsSample = SAMPLES.find((s) => s.id === 'ts-handler');
+  assert.ok(tsSample);
+  assert.match(tsSample.source, /catch \(err\) \{\s*\}/, 'ts-handler should showcase silent empty catch');
+  assert.match(tsSample.source, /catch \(err\) \{\s*\/\/[^\n]+/, 'ts-handler should contrast commented catch');
+  assert.match(tsSample.source, /if \(!id\) \{\s*return null;\s*\} else \{/, 'ts-handler should showcase redundant else');
+  assert.match(tsSample.source, /\/\/ codechisel-ignore-next-line control\/noop-try-catch -- /, 'ts-handler should showcase inline suppression');
 });
 
 test('the site makes no external requests and pins snippets to the engine version', () => {
@@ -139,6 +196,12 @@ test('the WASM engine cleans every sample in under 10 ms and leaves the control 
     assert.equal(rescan.parse_errors, 0, `${sample.id}: clean broke the syntax`);
     assert.equal(rescan.safe_fixable, 0, `${sample.id}: clean is not idempotent`);
     assert.equal(JSON.parse(clean(sample.file, result.cleaned)).cleaned, result.cleaned, `${sample.id}: second clean changed the output`);
+    if (sample.id === 'ts-handler') {
+      const ruleCount = (id) => result.findings.filter((f) => f.rule_id === id).length;
+      assert.equal(ruleCount('control/empty-catch'), 1, 'ts-handler: silent catch flagged, commented catch kept');
+      assert.equal(ruleCount('control/redundant-else'), 1, 'ts-handler: redundant else flagged');
+      assert.equal(ruleCount('control/noop-try-catch'), 1, 'ts-handler: one noop-try-catch suppressed, one active');
+    }
 
     const timings = Array.from({ length: 30 }, () => {
       const started = performance.now();

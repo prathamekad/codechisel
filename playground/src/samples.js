@@ -30,6 +30,28 @@ export function canEdit(userId: string, ownerId: string): boolean {
   }
 }
 
+export async function loadProfile(id: string | null) {
+  if (!id) {
+    return null;
+  } else {
+    const user = await db.users.find(id);
+    return user;
+  }
+}
+
+export function readCachedUser(id: string) {
+  try {
+    return db.cache.get(id);
+  } catch (err) {
+  }
+  try {
+    return db.backup.get(id);
+  } catch (err) {
+    // Backup cache miss intentionally falls through to null.
+  }
+  return null;
+}
+
 export async function updateEmail(id: string, email: string) {
   try {
     // Validate the email before saving
@@ -38,6 +60,15 @@ export async function updateEmail(id: string, email: string) {
     } else {
     }
     return await db.users.update(id, { email });
+  } catch (err) {
+    throw err;
+  }
+}
+
+export function formatDisplayName(name: string) {
+  // codechisel-ignore-next-line control/noop-try-catch -- preserve boundary for tracing
+  try {
+    return name.trim();
   } catch (err) {
     throw err;
   }

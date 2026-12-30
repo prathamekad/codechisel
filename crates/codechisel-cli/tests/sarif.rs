@@ -1,3 +1,4 @@
+use codechisel_core::config::known_rule;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -133,6 +134,15 @@ fn assert_object(value: &Value, what: &str, required: &[&str], optional: &[&str]
 fn assert_message(value: &Value, what: &str) {
     assert_object(value, what, &["text"], &["markdown", "id", "arguments"]);
     assert!(!value["text"].as_str().unwrap().is_empty(), "{what}");
+    if let Some(markdown) = value.get("markdown") {
+        assert!(
+            !markdown
+                .as_str()
+                .unwrap_or_else(|| panic!("{what}.markdown must be a string: {markdown}"))
+                .is_empty(),
+            "{what}.markdown must be non-empty"
+        );
+    }
 }
 
 fn assert_physical_location(value: &Value, with_region: bool) {
@@ -224,9 +234,12 @@ fn assert_sarif_shape(log: &Value) {
                 "defaultConfiguration",
                 "properties",
             ],
-            &[],
+            &["fullDescription"],
         );
         assert_message(&rule["shortDescription"], "shortDescription");
+        if let Some(full_description) = rule.get("fullDescription") {
+            assert_message(full_description, "fullDescription");
+        }
         assert_message(&rule["help"], "help");
         assert_object(
             &rule["defaultConfiguration"],
@@ -554,6 +567,71 @@ fn output_is_deterministic_and_honors_config() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains(".codechisel.toml"), "{stderr}");
     assert!(stderr.contains("complexity/deep-nesting"), "{stderr}");
+}
+
+#[test]
+fn known_rules_emit_rich_descriptions_and_markdown_help() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let first = scan(&root, &["fixtures/ts_slop/sample.ts"]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let second = scan(&root, &["fixtures/ts_slop/sample.ts"]);
+    assert_eq!(
+        first.stdout, second.stdout,
+        "rich SARIF output must remain byte-identical across runs"
+    );
+
+    let log = sarif(&first);
+    let rules = run(&log)["tool"]["driver"]["rules"].as_array().unwrap();
+    assert!(!rules.is_empty());
+
+    for descriptor in rules {
+        let id = descriptor["id"].as_str().unwrap();
+        let known = known_rule(id).unwrap_or_else(|| panic!("expected known rule `{id}`"));
+
+        assert_eq!(descriptor["shortDescription"]["text"], known.summary);
+        assert_eq!(descriptor["fullDescription"]["text"], known.why);
+        assert!(descriptor["fullDescription"].get("markdown").is_none());
+        assert_eq!(descriptor["help"]["text"], known.help);
+
+        let markdown = descriptor["help"]["markdown"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{id} is missing help.markdown"));
+        assert!(!markdown.contains('\r'), "{id} markdown must use LF");
+        assert!(markdown.contains(known.help), "{id} missing help");
+        assert!(
+            markdown.contains(&format!("**Why:** {}", known.why)),
+            "{id} missing why"
+        );
+        assert!(
+            markdown.contains(&format!("**Safety guards:** {}", known.safety_guards)),
+            "{id} missing safety guards"
+        );
+        assert!(
+            markdown.contains(&format!(
+                "**Before:**\n```ts\n{}\n```",
+                known.example_before
+            )),
+            "{id} missing Before block"
+        );
+        assert!(
+            markdown.contains(&format!("**After:**\n```ts\n{}\n```", known.example_after)),
+            "{id} missing After block"
+        );
+        assert!(
+            markdown.contains(&format!("// codechisel-ignore-next-line {id} -- <reason>")),
+            "{id} missing JS/TS suppression hint"
+        );
+        if known.languages.contains(&"python") {
+            assert!(
+                markdown.contains(&format!("# codechisel-ignore-next-line {id} -- <reason>")),
+                "{id} missing Python suppression hint"
+            );
+        }
+    }
 }
 
 #[test]

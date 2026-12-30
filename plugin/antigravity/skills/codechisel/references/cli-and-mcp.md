@@ -6,7 +6,8 @@
 | --- | --- | --- |
 | `repo_conventions` | Profiles quote style, semicolon rate, comment density, avg function size, and `existing_utils` | Read-only |
 | `scan_slop` | AST scan for Tier 1 (`safe`) and Tier 2 (`diagnostic`) findings | Read-only; defaults to `scope: "git_diff"`; omits clean zero-finding files by default (`include_clean_files: false`) and accepts optional `tier` and `rules` filters |
-| `clean_safe` | Deterministic Tier 1 AST edits with syntax + export signature guards | Defaults to `dry_run: true`; `verify_command` requires `--allow-exec` |
+| `clean_safe` | Deterministic Tier 1 AST edits with syntax + export signature guards | Defaults to `dry_run: true`; accepts optional `rules` (Tier 1 rule IDs); `verify_command` requires `--allow-exec` |
+| `explain_rule` | Get safety guards, examples, and rule metadata without shelling out | Read-only; supports one rule or all known rules |
 | `verify_changes` | AST syntax health check across scoped files | Optional `command` requires `--allow-exec` |
 
 **MCP startup flags:**
@@ -38,6 +39,7 @@ codechisel scan --base main --format sarif > codechisel.sarif   # SARIF 2.1.0 fo
 
 # Preview (dry-run default) and apply Tier 1 safe edits
 codechisel clean
+codechisel clean --rule <rule-id>                # repeatable; filter Tier 1 rule IDs
 codechisel clean --apply --verify "npm test" --verify-timeout 60
 codechisel clean --base main --apply
 

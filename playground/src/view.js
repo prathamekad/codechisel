@@ -131,6 +131,28 @@ export function renderFindingList(findings) {
     .join('\n');
 }
 
+export function formatParseErrorStatus(result) {
+  const count = result?.parse_errors ?? 0;
+  if (count <= 0) {
+    return null;
+  }
+  const span = result.parse_error_span;
+  const line = Number.isInteger(span?.start_line) && span.start_line > 0 ? span.start_line : null;
+  const col = Number.isInteger(span?.start_col) && span.start_col > 0 ? span.start_col : null;
+  if (line !== null && col !== null) {
+    return {
+      text: `${count} syntax error(s) (first at line ${line}, col ${col}). CodeChisel fails closed and leaves code it cannot parse untouched.`,
+      jumpLine: line,
+      jumpLabel: `Jump to line ${line}`,
+    };
+  }
+  return {
+    text: `${count} syntax error(s). CodeChisel fails closed and leaves code it cannot parse untouched.`,
+    jumpLine: null,
+    jumpLabel: null,
+  };
+}
+
 export function formatStats(result, elapsedMs, safeClean) {
   const signed = (n) => (n > 0 ? `−${n}` : n < 0 ? `+${-n}` : '0');
   return [
