@@ -906,7 +906,7 @@ fn handle_prompts_get(params: &Value) -> Result<Value, (i32, String)> {
         "Clean AI-generated bloat from the current diff without altering core logic or public contracts:\n\
          1. Call `scan_slop` {scope_hint} to identify Tier 1 (safe auto-fixable) and Tier 2 (structural diagnostic) findings.\n\
          2. Call `clean_safe` {scope_hint} with `dry_run: true` to review the deterministic Tier 1 diff, then apply with `dry_run: false`.\n\
-         3. Call `repo_conventions` and address any high-signal Tier 2 diagnostics (empty catch/except, no-op try/catch, redundant else, reinvented utilities, deep nesting, single-use wrappers, parroting docstrings) in the repository's own style—without changing runtime behavior or public exports.\n\
+         3. Call `repo_conventions` and address any high-signal Tier 2 diagnostics (empty catch/except, identical branches, no-op try/catch, redundant else, unreachable code, reinvented utilities, deep nesting, single-use wrappers, parroting docstrings) in the repository's own style—without changing runtime behavior or public exports.\n\
          4. Call `verify_changes` (and run the project's test/typecheck suite) to confirm zero regressions."
     );
 
@@ -1280,8 +1280,8 @@ mod tests {
             .filter(|r| r.tier == Tier::Safe)
             .map(|r| r.id)
             .collect();
-        assert_eq!(expected_all.len(), 13);
-        assert_eq!(expected_safe.len(), 5);
+        assert_eq!(expected_all.len(), 17);
+        assert_eq!(expected_safe.len(), 7);
 
         let scan_slop = tools.iter().find(|t| t["name"] == "scan_slop").unwrap();
         let rule_enum: Vec<&str> = scan_slop["inputSchema"]["properties"]["rules"]["items"]["enum"]
@@ -1332,7 +1332,7 @@ mod tests {
         let all = unwrap_tool_json(&call_tool(&root, "explain_rule", json!({})));
         let all_arr = all.as_array().expect("KNOWN_RULES array");
         assert_eq!(all_arr.len(), KNOWN_RULES.len());
-        assert_eq!(all_arr.len(), 13);
+        assert_eq!(all_arr.len(), 17);
 
         let one = unwrap_tool_json(&call_tool(
             &root,

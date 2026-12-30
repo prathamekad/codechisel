@@ -19,6 +19,8 @@ const WRAPPER_LANGUAGES: &[&str] = &["typescript", "javascript", "python", "go",
 
 const TRY_CATCH_LANGUAGES: &[&str] = &["typescript", "javascript", "python", "java", "kotlin"];
 
+const PYTHON_ONLY: &[&str] = &["python"];
+
 /// Canonical registry entry for a rule ID the engine can emit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct KnownRule {
@@ -109,6 +111,18 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         example_after: "export function parseSafe(raw: string) {\n  try {\n    return JSON.parse(raw);\n  } catch {\n    // Malformed user input falls back to null.\n  }\n  return null;\n}",
     },
     KnownRule {
+        id: "control/identical-branches",
+        tier: Tier::Diagnostic,
+        default_severity: Severity::Medium,
+        languages: ALL_LANGUAGES,
+        summary: "if and else branches execute identical code.",
+        help: "Collapse the duplicate branches or fix the copy-paste bug if one branch was meant to differ.",
+        why: "When both arms of an `if`/`else` perform the exact same statements, the branch is either dead AI scaffolding or a copy-paste defect.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten) because the condition may have side effects or one branch may be an accidental copy-paste bug. Skips `else if` / `elif` chains, empty branches, and branches containing comments; compares AST leaf tokens rather than raw text so string literals and node kinds stay exact.",
+        example_before: "export function applyDiscount(isVip: boolean, price: number) {\n  if (isVip) {\n    return price * 0.9;\n  } else {\n    return price * 0.9;\n  }\n}",
+        example_after: "export function applyDiscount(isVip: boolean, price: number) {\n  return isVip ? price * 0.8 : price * 0.9;\n}",
+    },
+    KnownRule {
         id: "control/noop-try-catch",
         tier: Tier::Diagnostic,
         default_severity: Severity::Medium,
@@ -133,6 +147,18 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         example_after: "export function loadUser(id: string | null) {\n  if (!id) {\n    return null;\n  }\n  const record = db.find(id);\n  return normalize(record);\n}",
     },
     KnownRule {
+        id: "control/unreachable-code",
+        tier: Tier::Diagnostic,
+        default_severity: Severity::Medium,
+        languages: ALL_LANGUAGES,
+        summary: "Statement immediately follows an unconditional exit in the same block.",
+        help: "Remove the dead statement or fix the misplaced early return/throw/break/continue.",
+        why: "Statements directly after `return`, `throw`/`raise`, `break`, or `continue` in the same block can never run and typically remain after incomplete AI edits.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Reports once per unreachable block tail and skips hoisted declarations (TS/JS functions/types), Rust block items, Java/Kotlin local type declarations, Go `goto` labels, empty statements, and standalone Python `pass` (handled by `syntax/redundant-pass`).",
+        example_before: "export function parsePort(raw: string) {\n  return Number(raw);\n  const fallback = 8080;\n}",
+        example_after: "export function parsePort(raw: string) {\n  return Number(raw);\n}",
+    },
+    KnownRule {
         id: "docs/parroting-docstring",
         tier: Tier::Diagnostic,
         default_severity: Severity::Low,
@@ -155,6 +181,18 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Matches only within the same language family (Java and Kotlin share one). Test files and test source sets (`src/*Test/`, `src/testFixtures/`) are left out of the utility index, and Rust also skips `#[cfg(test)]` code. Instance methods, `@Override`/`override`/`expect`/`actual` declarations, and generic entrypoint/CRUD verbs are skipped. Under the default `utility_dirs`, JVM module roots (`shared/` or `common/` before `src/`) and Gradle source sets (`commonMain/`, `jvmSharedMain/`) do not mark a file as a utility unless an inner path matches `utility_dirs`, while explicit `utils` packages such as `packages/utils/src/` are still indexed.",
         example_before: "// src/features/report.ts (while src/utils/dates.ts exports formatDate)\nfunction formatDate(d: Date) { return d.toISOString(); }",
         example_after: "import { formatDate } from '../utils/dates';",
+    },
+    KnownRule {
+        id: "expr/bool-literal-compare",
+        tier: Tier::Safe,
+        default_severity: Severity::Low,
+        languages: ALL_LANGUAGES,
+        summary: "Provably boolean expression is redundantly compared against true or false.",
+        help: "Safe auto-fix: `codechisel clean --apply` simplifies the redundant literal comparison.",
+        why: "Comparing an expression that is already boolean against `true` or `false` (such as `(a > b) === true` or `(x is Foo) == false`) adds noise without changing the result.",
+        safety_guards: "Only rewrites single-line, comment-free comparisons where the other operand is statically guaranteed to be a non-null boolean (never arbitrary identifiers, calls, Kotlin `Boolean?`, Java boxed `Boolean`, Go `any`/named bools, Rust `PartialEq<bool>` types, TS union/truthy values, or Python chained/rich comparisons), preserving operator precedence.",
+        example_before: "export function isAdult(age: number): boolean {\n  return (age >= 18) === true;\n}",
+        example_after: "export function isAdult(age: number): boolean {\n  return age >= 18;\n}",
     },
     KnownRule {
         id: "expr/redundant-bool",
@@ -192,6 +230,18 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         example_before: "if (isInvalid(x)) {\n  throw new Error('invalid');\n} else {\n}",
         example_after: "if (isInvalid(x)) {\n  throw new Error('invalid');\n}",
     },
+    KnownRule {
+        id: "syntax/redundant-pass",
+        tier: Tier::Safe,
+        default_severity: Severity::Low,
+        languages: PYTHON_ONLY,
+        summary: "Redundant Python `pass` statement in a block that already has other statements.",
+        help: "Safe auto-fix: `codechisel clean --apply` deletes the redundant `pass` line.",
+        why: "LLMs often leave placeholder `pass` lines behind after filling in a Python function, branch, or class body.",
+        safety_guards: "Python only. Only deletes a standalone, comment-free `pass` line when the enclosing block contains at least one other non-`pass` statement, so blocks can never become empty and inline comments on `pass` are preserved.",
+        example_before: "def greet(name: str) -> str:\n    msg = f'hi {name}'\n    pass\n    return msg",
+        example_after: "def greet(name: str) -> str:\n    msg = f'hi {name}'\n    return msg",
+    },
 ];
 
 pub fn known_rule(id: &str) -> Option<&'static KnownRule> {
@@ -226,26 +276,24 @@ mod tests {
 
     #[test]
     fn catalog_examples_parse_and_reproduce_their_rule() {
-        let language = Language::TypeScript;
         let utils = [UtilitySymbol {
             name: "formatDate".to_string(),
             normalized_name: "format_date".to_string(),
             file: "src/utils/dates.ts".to_string(),
             line: 1,
-            language,
+            language: Language::TypeScript,
         }];
         for rule in KNOWN_RULES {
+            let (language, path) = if rule.languages == ["python"] {
+                (Language::Python, "src/features/report.py")
+            } else {
+                (Language::TypeScript, "src/features/report.ts")
+            };
             for (source, should_fire) in [(rule.example_before, true), (rule.example_after, false)]
             {
                 let parsed = parse_source(source, language).unwrap();
                 assert_eq!(parsed.parse_errors, 0, "{}:\n{source}", rule.id);
-                let findings = analyze_tree(
-                    "src/features/report.ts",
-                    source,
-                    &parsed.tree,
-                    language,
-                    &utils,
-                );
+                let findings = analyze_tree(path, source, &parsed.tree, language, &utils);
                 assert_eq!(
                     findings.iter().any(|f| f.rule_id == rule.id),
                     should_fire,

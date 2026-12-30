@@ -4,10 +4,12 @@ use crate::lang::{
 };
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
-    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util, empty_catch,
-    has_descendant_kind, has_same_line_trailing_comment, is_fail_callee, jvm_doc_prose,
+    JVM_DIRECTIVE_PREFIXES, NestingKinds, bool_literal_compare, check_deep_nesting,
+    check_reinvented_util, empty_catch, has_descendant_kind, has_same_line_trailing_comment,
+    identical_branches, is_fail_callee, jvm_doc_prose, nodes_structurally_equal,
     non_comment_named_children, noop_try_catch, parroting_doc, parrots_signature, redundant_else,
-    safe_fix, single_use_return_temp, span_covering, utility_map,
+    safe_fix, single_use_return_temp, span_covering, unreachable_code, utility_map,
+    would_merge_adjacent_token,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -60,6 +62,15 @@ const UNIT_BLOCK_PARENTS: &[&str] = &[
 ];
 
 const REDUNDANT_BOOL_RATIONALE: &str = "Comparison, logical, and type-check operators always yield a non-null `Boolean`, so returning the condition is identical to returning the literals, including after boxing.";
+
+const BOOL_LITERAL_COMPARE_RATIONALE: &str = "Comparison, logical, and type-check operators always yield a non-null `Boolean`, so comparing against `true` or `false` is redundant.";
+
+const UNREACHABLE_SKIP_KINDS: &[&str] = &[
+    "function_declaration",
+    "class_declaration",
+    "object_declaration",
+    "type_alias",
+];
 
 pub struct KotlinAdapter;
 
@@ -178,23 +189,28 @@ fn check_kotlin(
 ) {
     let util_map = utility_map(existing_utils, file);
     // The flag tells functions callable without an instance from class members.
-    let mut stack = vec![(root, Slot::Other, true)];
-    while let Some((node, slot, static_scope)) = stack.pop() {
+    let mut stack = vec![(root, "", Slot::Other, true)];
+    while let Some((node, parent_kind, slot, static_scope)) = stack.pop() {
         let kind = node.kind();
         let parts = (kind == "if_expression").then(|| if_parts(node)).flatten();
         if let Some(parts) = &parts {
             if slot.allows_empty_else_removal() {
                 check_empty_else(file, source, parts, findings);
             }
+            let identical = !matches!(slot, Slot::ElseBranch { .. })
+                && check_identical_branches(file, source, node, parts, findings);
             if matches!(slot, Slot::Statement { .. }) {
                 check_redundant_bool_if(file, source, node, parts, findings);
             }
             // Only a discarded `if` may lose its `else`; a value-producing one needs it.
-            if matches!(slot, Slot::Statement { value_unused: true }) {
+            if matches!(slot, Slot::Statement { value_unused: true }) && !identical {
                 check_redundant_else(file, source, parts, findings);
             }
         }
         match kind {
+            "binary_expression" => {
+                check_bool_literal_compare(file, source, node, parent_kind, findings);
+            }
             "try_expression" => {
                 check_noop_try_catch(file, source, node, findings);
                 check_empty_catch(file, source, node, findings);
@@ -203,6 +219,9 @@ fn check_kotlin(
                 check_function(file, source, node, static_scope, &util_map, findings);
             }
             _ => {}
+        }
+        if matches!(kind, "block" | "lambda_literal") {
+            check_unreachable_code(file, source, node, findings);
         }
         if STATEMENT_LISTS.contains(&kind) {
             check_statement_pairs(file, source, node, findings);
@@ -248,7 +267,7 @@ fn check_kotlin(
             } else {
                 Slot::Other
             };
-            stack.push((child, child_slot, child_static_scope));
+            stack.push((child, kind, child_slot, child_static_scope));
         }
         stack[first..].reverse();
     }
@@ -344,6 +363,119 @@ fn is_provable_bool(cond: Node<'_>, source: &str) -> bool {
         "unary_expression" => operator_of(node) == Some("!"),
         _ => is_bool_literal(node, source).is_some(),
     }
+}
+
+/// Strictly boolean expression in arbitrary expression context. Unlike `if (!x)`, where
+/// Kotlin requires the condition to be non-null `Boolean`, a standalone `!box` can invoke an
+/// overloaded `operator fun not()` returning `Boolean?` or `Any`, so `!` only passes when its
+/// operand is itself strictly `Boolean`.
+fn is_strictly_bool(root: Node<'_>, source: &str) -> bool {
+    let operator_of = |n: Node<'_>| {
+        n.child_by_field_name("operator")
+            .map(|op| node_text(op, source))
+    };
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        match node.kind() {
+            "is_expression" => {}
+            // tree-sitter-kotlin-ng parses the generic call `read<Boolean>("k")` as
+            // `(read < Boolean) > ("k")`.
+            "binary_expression"
+                if operator_of(node) == Some(">")
+                    && node.child_by_field_name("left").is_some_and(|left| {
+                        left.kind() == "binary_expression" && operator_of(left) == Some("<")
+                    }) =>
+            {
+                return false;
+            }
+            "binary_expression" => {
+                if !matches!(
+                    operator_of(node),
+                    Some("==" | "!=" | "===" | "!==" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+                ) {
+                    return false;
+                }
+            }
+            "unary_expression" if operator_of(node) == Some("!") => {
+                let Some(arg) = node.child_by_field_name("argument") else {
+                    return false;
+                };
+                stack.push(arg);
+            }
+            _ if is_bool_literal(node, source).is_some() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Tier 1 Safe: simplify `(a > b) == true` / `(a > b) != false` when the non-literal
+/// operand is provably a non-null `Boolean`. Skips `===`/`!==`, bare identifiers/properties/calls
+/// (idiomatic `flag == true` for `Boolean?`), overloaded `!box`, and generic calls parsed as
+/// `a < b > c`.
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row || has_descendant_kind(node, COMMENTS) {
+        return;
+    }
+    let (Some(left), Some(op_node), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("operator"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let op = node_text(op_node, source);
+    if !matches!(op, "==" | "!=") {
+        return;
+    }
+    let (lit_val, other) = match (
+        is_bool_literal(left, source),
+        is_bool_literal(right, source),
+    ) {
+        (Some(_), Some(_)) => return,
+        (Some(val), None) => (val, right),
+        (None, Some(val)) => (val, left),
+        (None, None) => return,
+    };
+    let inner = unwrap_parens(other);
+    if is_bool_literal(inner, source).is_some() || !is_strictly_bool(inner, source) {
+        return;
+    }
+    let keep_positive = (op == "==" && lit_val) || (op == "!=" && !lit_val);
+    let inner_text = node_text(inner, source).trim();
+    let mut replacement = if !keep_positive {
+        format!("!({inner_text})")
+    } else if matches!(
+        parent_kind,
+        "parenthesized_expression"
+            | "return_expression"
+            | "function_body"
+            | "property_declaration"
+            | "assignment"
+            | "value_argument"
+            | "if_expression"
+            | "while_statement"
+    ) {
+        inner_text.to_string()
+    } else {
+        format!("({inner_text})")
+    };
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        BOOL_LITERAL_COMPARE_RATIONALE,
+    ));
 }
 
 /// `return true` without a label, so it leaves the same function as `return <cond>`.
@@ -643,6 +775,48 @@ fn branch_statements(branch: Node<'_>) -> Vec<Node<'_>> {
     } else {
         vec![branch]
     }
+}
+
+/// Tier 2 Diagnostic: report the first unreachable executable statement directly after an
+/// unconditional exit in a block or lambda literal.
+fn check_unreachable_code(file: &str, source: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut exited = false;
+    for stmt in non_comment_named_children(list, COMMENTS) {
+        if exited && !UNREACHABLE_SKIP_KINDS.contains(&stmt.kind()) {
+            findings.push(unreachable_code(file, stmt));
+            return;
+        }
+        if is_exit(stmt, source) {
+            exited = true;
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: standalone two-way `if`/`else` whose branches execute identical code.
+/// Skips `else if` chains, empty branches, and branches containing comments.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parts: &IfParts<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let (Some(cons), Some(alt)) = (parts.cons, parts.alt) else {
+        return false;
+    };
+    if alt.kind() == "if_expression" {
+        return false;
+    }
+    let cons_stmts = branch_statements(cons);
+    let alt_stmts = branch_statements(alt);
+    if !nodes_structurally_equal(&cons_stmts, &alt_stmts, source, COMMENTS)
+        || has_descendant_kind(cons, COMMENTS)
+        || has_descendant_kind(alt, COMMENTS)
+    {
+        return false;
+    }
+    findings.push(identical_branches(file, node));
+    true
 }
 
 /// Tier 2 Diagnostic: `if (c) { ...; return } else { <2+ statements or nested control> }`
@@ -1324,5 +1498,196 @@ private class Internal {
         }
         let slug = exports.iter().find(|e| e.name == "slugify").unwrap();
         assert_eq!(slug.signature, "fun slugify(s: String): String");
+    }
+
+    #[test]
+    fn bool_literal_compare_rewrites_provable_booleans_and_preserves_precedence() {
+        let src = "\
+fun a(x: Int, y: Int): Boolean {
+    return (x > y) == true
+}
+
+fun b(x: Any): Boolean {
+    return (x is String) == false
+}
+
+fun c(a: Int): Boolean {
+    return false != (a > 0)
+}
+
+fun d(c: Boolean, a: Boolean, b: Boolean): Boolean {
+    val r = c && (a || b) == true
+    return r
+}
+
+fun e(x: Int, y: Int) {
+    var flag = (x > y) == true
+    flag = true == (x > y)
+    if ((x > y) == true) {
+        take((x > y) != true)
+    }
+    while ((x > y) == true) {
+        take(flag)
+    }
+}
+
+fun take(v: Boolean) {}
+";
+        let out = cleaned(src);
+        assert!(out.contains("    return x > y\n}"), "{out}");
+        assert!(out.contains("    return !(x is String)\n}"), "{out}");
+        assert!(out.contains("    return a > 0\n}"), "{out}");
+        assert!(out.contains("    val r = c && (a || b)\n"), "{out}");
+        assert!(out.contains("    var flag = x > y\n"), "{out}");
+        assert!(out.contains("    flag = x > y\n"), "{out}");
+        assert!(out.contains("    if (x > y) {\n"), "{out}");
+        assert!(out.contains("        take(!(x > y))\n"), "{out}");
+        assert!(out.contains("    while (x > y) {\n"), "{out}");
+        assert_eq!(
+            count(&out, "expr/bool-literal-compare"),
+            0,
+            "second pass must be clean:\n{out}"
+        );
+    }
+
+    #[test]
+    fn bool_literal_compare_skips_nullable_reference_eq_generic_calls_and_comments() {
+        let cases = [
+            // Idiomatic nullable `Boolean?` checks must never be rewritten.
+            "fun f(flag: Boolean?): Boolean = flag == true\n",
+            "fun f(flag: Boolean?): Boolean = false != flag\n",
+            "fun f(o: Box): Boolean = o.flag == true\nclass Box(val flag: Boolean?)\n",
+            "fun f(): Boolean = check() == false\nfun check(): Boolean? = null\n",
+            // Reference equality `===` / `!==` must never be touched.
+            "fun f(a: Int, b: Int): Boolean = (a > b) === true\n",
+            "fun f(a: Int, b: Int): Boolean = (a > b) !== false\n",
+            // Generic calls parsed as `(read < Boolean) > ("k")` by tree-sitter-kotlin-ng.
+            "fun f(): Boolean = read<Boolean>(\"k\") == true\n",
+            // Commented or multiline comparisons are skipped.
+            "fun f(a: Int, b: Int): Boolean = (a > b) /* keep */ == true\n",
+            "fun f(a: Int, b: Int): Boolean {\n    return (a > b)\n        == true\n}\n",
+        ];
+        for src in cases {
+            assert_eq!(count(src, "expr/bool-literal-compare"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn unreachable_code_reports_once_per_tail_and_skips_local_decls() {
+        let wrap = |body: &str| {
+            format!("fun f(x: Int, xs: List<Int>): Int {{\n{body}\n}}\n\nfun run(x: Int) {{}}\n")
+        };
+        for flagged in [
+            "    return 1\n    run(x)\n    run(x + 1)",
+            "    throw IllegalStateException()\n    val y = 1\n    return y",
+            "    for (v in xs) {\n        break\n        run(v)\n        run(x)\n    }\n    return 0",
+            "    for (v in xs) {\n        continue\n        run(v)\n    }\n    return 0",
+            "    xs.forEach {\n        return@forEach\n        run(it)\n        run(x)\n    }\n    return 0",
+            "    return 1\n    fun local() {}\n    run(x)",
+        ] {
+            let src = wrap(flagged);
+            assert_eq!(count(&src, "control/unreachable-code"), 1, "{src}");
+        }
+
+        for kept in [
+            "    return 1\n    fun local() {}\n    class Local\n    object Obj\n    typealias Alias = Int",
+            "    if (x > 0) {\n        return 1\n    }\n    return 0",
+        ] {
+            let src = wrap(kept);
+            assert_eq!(count(&src, "control/unreachable-code"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn identical_branches_flags_standalone_if_else_without_redundant_else_overlap() {
+        let wrap = |body: &str| {
+            format!(
+                "fun f(a: Boolean, b: Boolean, x: Int): Int {{\n{body}\n    return 0\n}}\n\nfun run(x: Int) {{}}\n"
+            )
+        };
+
+        let identical_basic = wrap(
+            "    if (a) {\n        run(x)\n        return 1\n    } else {\n        run(x)\n        return 1\n    }",
+        );
+        assert_eq!(
+            count(&identical_basic, "control/identical-branches"),
+            1,
+            "{identical_basic}"
+        );
+        assert_eq!(
+            count(&identical_basic, "control/redundant-else"),
+            0,
+            "identical-branches must suppress redundant-else:\n{identical_basic}"
+        );
+
+        let identical_expr = wrap("    val v = if (a) 1 else 1\n    run(v)");
+        assert_eq!(
+            count(&identical_expr, "control/identical-branches"),
+            1,
+            "{identical_expr}"
+        );
+
+        for kept in [
+            // `else if` chain head and members are skipped.
+            "    if (a) {\n        return 1\n    } else if (b) {\n        return 2\n    } else {\n        return 2\n    }",
+            // Commented branches are skipped.
+            "    if (a) {\n        // keep separate\n        return 1\n    } else {\n        return 1\n    }",
+            "    if (a) {\n        return 1\n    } else {\n        /* keep */\n        return 1\n    }",
+            // Empty branches are skipped.
+            "    if (a) {\n    } else {\n    }",
+            // Different branches are skipped (including distinct char/string literals).
+            "    if (a) {\n        return 1\n    } else {\n        return 2\n    }",
+            "    val sep = if (a) '&' else '?'\n    if (sep == '&') run(1)",
+            "    val pad = if (a) \" \" else \"  \"\n    if (pad.isEmpty()) run(1)",
+        ] {
+            let src = wrap(kept);
+            assert_eq!(count(&src, "control/identical-branches"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn bool_literal_compare_preserves_token_boundary_on_return() {
+        let src = "fun f(a: Int, b: Int): Boolean {\n    return(a > b) == true\n}\n";
+        let out = cleaned(src);
+        assert!(out.contains("    return(a > b)\n}"), "{out}");
+        assert_eq!(count(&out, "expr/bool-literal-compare"), 0, "{out}");
+    }
+
+    #[test]
+    fn bool_literal_compare_handles_overloaded_not_and_strictly_bool_not() {
+        let overloaded = "\
+class Box { operator fun not(): Boolean? = null }
+fun f(box: Box) {
+    val x = (!box) == true
+    val y = (!box) == false
+}
+";
+        assert_eq!(
+            count(overloaded, "expr/bool-literal-compare"),
+            0,
+            "{overloaded}"
+        );
+
+        let strictly_bool = "\
+fun f(a: Int, b: Int): Boolean = (!(a > b)) == true
+fun g(a: Int, b: Int): Boolean {
+    val z = (!(a > b)) == true
+    return z
+}
+";
+        let out = cleaned(strictly_bool);
+        assert!(out.contains("= !(a > b)\n"), "{out}");
+        assert!(out.contains("    val z = !(a > b)\n"), "{out}");
+        assert_eq!(count(&out, "expr/bool-literal-compare"), 0, "{out}");
+    }
+
+    #[test]
+    fn bool_literal_compare_skips_literal_vs_literal() {
+        for src in [
+            "fun f(): Boolean = true == true\n",
+            "fun f(): Boolean = false == false\n",
+        ] {
+            assert_eq!(count(src, "expr/bool-literal-compare"), 0, "{src}");
+        }
     }
 }

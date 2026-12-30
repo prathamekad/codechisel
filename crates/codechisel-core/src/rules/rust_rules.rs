@@ -4,10 +4,11 @@ use crate::lang::{
 };
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
-    NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
-    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature,
-    redundant_else, safe_fix, single_use_return_temp, single_use_wrapper, span_covering,
-    utility_map,
+    NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util,
+    count_identifiers, has_descendant_kind, identical_branches, nodes_structurally_equal,
+    non_comment_named_children, parroting_doc, parrots_signature, redundant_else, safe_fix,
+    single_use_return_temp, single_use_wrapper, span_covering, unreachable_code, utility_map,
+    would_merge_adjacent_token,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -168,22 +169,31 @@ fn check_rust(
     };
     ctx.check_items(root, findings);
 
-    let mut stack = vec![(root, Slot::Other)];
-    while let Some((node, slot)) = stack.pop() {
+    let mut stack = vec![(root, Slot::Other, "")];
+    while let Some((node, slot, parent_kind)) = stack.pop() {
         let kind = node.kind();
         match kind {
             "if_expression" => {
                 if slot.allows_empty_else_removal() {
                     check_empty_else(file, source, node, findings);
                 }
-                if !matches!(slot, Slot::ElseBranch { .. }) {
+                let is_else_branch = matches!(slot, Slot::ElseBranch { .. });
+                if !is_else_branch {
                     check_redundant_bool(file, source, node, slot, findings);
                 }
-                if matches!(slot, Slot::Statement { .. }) {
+                let identical =
+                    !is_else_branch && check_identical_branches(file, source, node, findings);
+                if matches!(slot, Slot::Statement { .. }) && !identical {
                     check_redundant_else(file, node, slot, findings);
                 }
             }
-            "block" => check_return_temp(file, source, node, findings),
+            "binary_expression" => {
+                check_bool_literal_compare(file, source, node, parent_kind, findings);
+            }
+            "block" => {
+                check_return_temp(file, source, node, findings);
+                check_unreachable_code(file, node, findings);
+            }
             "function_item" | "closure_expression" => {
                 if let Some(body) = node.child_by_field_name("body") {
                     let name =
@@ -197,7 +207,11 @@ fn check_rust(
         let children = non_comment_named_children(node, COMMENTS);
         let first = stack.len();
         for &child in &children {
-            stack.push((child, child_slot(node, slot, child, &children, source)));
+            stack.push((
+                child,
+                child_slot(node, slot, child, &children, source),
+                kind,
+            ));
         }
         stack[first..].reverse();
     }
@@ -449,6 +463,202 @@ fn starts_with_block_like(node: Node<'_>) -> bool {
         current = n.child(0).filter(|child| child.start_byte() == start);
     }
     false
+}
+
+/// Rust items (and outer attributes preceding them) declared inside a block are in scope
+/// anywhere in the block, so they are never unreachable even when written after an early `return`.
+const NON_EXEC_BLOCK_ITEMS: &[&str] = &[
+    "attribute_item",
+    "function_item",
+    "struct_item",
+    "union_item",
+    "enum_item",
+    "impl_item",
+    "trait_item",
+    "type_item",
+    "const_item",
+    "static_item",
+    "use_declaration",
+    "mod_item",
+    "macro_definition",
+    "extern_crate_declaration",
+    "foreign_mod_item",
+    "empty_statement",
+];
+
+/// Tier 2 Diagnostic: executable statement immediately following an unconditional exit
+/// (`return`, `break`, `continue`) inside the same Rust block.
+fn check_unreachable_code(file: &str, block: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut exited = false;
+    for item in non_comment_named_children(block, COMMENTS) {
+        if exited {
+            if NON_EXEC_BLOCK_ITEMS.contains(&item.kind()) {
+                continue;
+            }
+            findings.push(unreachable_code(file, item));
+            return;
+        }
+        if is_rust_exit(item) {
+            exited = true;
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: standalone `if`/`else` whose branches execute identical code.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return false;
+    };
+    let [alt_block] = non_comment_named_children(alt, COMMENTS)[..] else {
+        return false;
+    };
+    if cons.kind() != "block" || alt_block.kind() != "block" {
+        return false;
+    }
+    let cons_items = non_comment_named_children(cons, COMMENTS);
+    if cons_items.iter().all(|s| s.kind() == "empty_statement") {
+        return false;
+    }
+    let alt_items = non_comment_named_children(alt_block, COMMENTS);
+    if nodes_structurally_equal(&cons_items, &alt_items, source, COMMENTS)
+        && !has_descendant_kind(cons, COMMENTS)
+        && !has_descendant_kind(alt_block, COMMENTS)
+    {
+        findings.push(identical_branches(file, node));
+        return true;
+    }
+    false
+}
+
+/// Strictly boolean expression in arbitrary expression context (unlike `if !x`, `!x` on an
+/// integer or custom `Not` impl is not guaranteed `bool`, so `!` only passes when its operand
+/// is itself strictly `bool`).
+fn is_strictly_bool(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        match node.kind() {
+            "boolean_literal" => {}
+            "binary_expression" => {
+                let op = node
+                    .child_by_field_name("operator")
+                    .map(|o| node_text(o, source));
+                if !matches!(
+                    op,
+                    Some("==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||")
+                ) {
+                    return false;
+                }
+            }
+            "unary_expression" if node.child(0).is_some_and(|op| node_text(op, source) == "!") => {
+                let Some(operand) = node.child_by_field_name("value") else {
+                    return false;
+                };
+                stack.push(operand);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// True when `root` contains a `struct_expression` outside nested parens/blocks/closures,
+/// which is forbidden unparenthesized inside `if` / `while` conditions in Rust.
+fn has_unparenthesized_struct_literal(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "struct_expression" => return true,
+            "parenthesized_expression" | "block" | "closure_expression" => continue,
+            _ => stack.extend(node.named_children(&mut cursor)),
+        }
+    }
+    false
+}
+
+/// Tier 1 Safe: simplify `<strict-bool> == true` / `!= false` / `== false` / `!= true`.
+/// Skips arbitrary identifiers/calls (which could implement `PartialEq<bool>`).
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row || has_descendant_kind(node, COMMENTS) {
+        return;
+    }
+    let Some(op) = node
+        .child_by_field_name("operator")
+        .map(|o| node_text(o, source))
+        .filter(|op| matches!(*op, "==" | "!="))
+    else {
+        return;
+    };
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let (other, lit_val) = match (left.kind(), right.kind()) {
+        ("boolean_literal", "boolean_literal") => return,
+        ("boolean_literal", _) => (right, node_text(left, source) == "true"),
+        (_, "boolean_literal") => (left, node_text(right, source) == "true"),
+        _ => return,
+    };
+    let inner = unwrap_parens(other);
+    if !is_strictly_bool(inner, source) {
+        return;
+    }
+    let inner_text = node_text(inner, source).trim();
+    if inner_text.contains(['\n', '\r']) {
+        return;
+    }
+    let keep_positive = matches!((op, lit_val), ("==", true) | ("!=", false));
+    let struct_in_header = matches!(parent_kind, "if_expression" | "while_expression")
+        && has_unparenthesized_struct_literal(inner);
+    let block_at_stmt_start =
+        matches!(parent_kind, "expression_statement" | "block") && starts_with_block_like(inner);
+    let safe_bare = !struct_in_header
+        && !block_at_stmt_start
+        && matches!(
+            parent_kind,
+            "parenthesized_expression"
+                | "return_expression"
+                | "let_declaration"
+                | "assignment_expression"
+                | "arguments"
+                | "if_expression"
+                | "while_expression"
+                | "expression_statement"
+                | "block"
+        );
+    let mut replacement = if !keep_positive {
+        format!("!({inner_text})")
+    } else if safe_bare {
+        inner_text.to_string()
+    } else {
+        format!("({inner_text})")
+    };
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        "The expression is already a `bool`; comparing it to `true`/`false` is redundant.",
+    ));
 }
 
 fn is_rust_exit(item: Node<'_>) -> bool {
@@ -1583,5 +1793,115 @@ fn loop_nested(items: &[i32]) -> i32 {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn wave_c_rust_unreachable_identical_branches_and_bool_literal_compare() {
+        let unreachable_src = "\
+fn f(x: i32) -> i32 {
+    return x;
+    let dead = x + 1;
+    dead
+}
+
+fn with_item(x: i32) -> i32 {
+    return helper(x);
+    #[inline]
+    fn helper(v: i32) -> i32 { v + 1 }
+    union U { a: u32, b: f32 }
+}
+";
+        let hits: Vec<_> = findings(unreachable_src)
+            .into_iter()
+            .filter(|f| f.rule_id == "control/unreachable-code")
+            .collect();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].span.start_line, 3);
+
+        let identical_src = "\
+fn f(ok: bool, x: i32) -> i32 {
+    if ok {
+        let y = x * 2;
+        return y;
+    } else {
+        let y = x * 2;
+        return y;
+    }
+}
+
+fn commented(ok: bool, x: i32) -> i32 {
+    if ok {
+        // branch a
+        x
+    } else {
+        x
+    }
+}
+
+fn empty_stmts(ok: bool) {
+    if ok {
+        ;
+    } else {
+        ;
+    }
+}
+";
+        let id_hits = rules(identical_src);
+        assert_eq!(
+            id_hits
+                .iter()
+                .filter(|r| *r == "control/identical-branches")
+                .count(),
+            1,
+            "{id_hits:?}"
+        );
+        assert!(!id_hits.contains(&"control/redundant-else".to_string()));
+
+        let dir = temp_repo("bool-cmp");
+        let cmp_src = "\
+#[derive(PartialEq)]
+struct Foo {}
+
+fn f(a: i32, b: i32, c: bool, flag: bool, bits: u32, x: Foo) -> bool {
+    if (a > b) == true {
+        return (a < b) == false;
+    }
+    if (x == Foo {}) == true {
+        return(a > b) == true;
+    }
+    ({ 1 } == 1) == true;
+    if flag == true || true == true || (!bits == 0) == false {
+        return c && (a > 0 || b > 0) == true;
+    }
+    false != (a == b)
+}
+";
+        fs::write(dir.join("cmp.rs"), cmp_src).unwrap();
+        let first = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(first.total_edits, 8, "{:?}", first.files);
+        assert_eq!(
+            fs::read_to_string(dir.join("cmp.rs")).unwrap(),
+            "\
+#[derive(PartialEq)]
+struct Foo {}
+
+fn f(a: i32, b: i32, c: bool, flag: bool, bits: u32, x: Foo) -> bool {
+    if a > b {
+        return !(a < b);
+    }
+    if (x == Foo {}) {
+        return(a > b);
+    }
+    ({ 1 } == 1);
+    if flag == true || true == true || !(!bits == 0) {
+        return c && (a > 0 || b > 0);
+    }
+    a == b
+}
+"
+        );
+        let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.total_edits, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

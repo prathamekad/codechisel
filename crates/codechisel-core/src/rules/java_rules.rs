@@ -1,10 +1,12 @@
 use crate::lang::{CommentSyntax, LanguageAdapter, field_text, node_text, signature_text_until};
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::{
-    JVM_DIRECTIVE_PREFIXES, NestingKinds, check_deep_nesting, check_reinvented_util, empty_catch,
-    has_descendant_kind, has_same_line_trailing_comment, is_fail_callee, jvm_doc_prose,
+    JVM_DIRECTIVE_PREFIXES, NestingKinds, bool_literal_compare, check_deep_nesting,
+    check_reinvented_util, empty_catch, has_descendant_kind, has_same_line_trailing_comment,
+    identical_branches, is_fail_callee, jvm_doc_prose, nodes_structurally_equal,
     non_comment_named_children, noop_try_catch, parroting_doc, parrots_signature, redundant_else,
-    safe_fix, single_use_return_temp, span_covering, utility_map,
+    safe_fix, single_use_return_temp, span_covering, unreachable_code, utility_map,
+    would_merge_adjacent_token,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -54,6 +56,16 @@ const TYPE_DECLARATIONS: &[&str] = &[
 ];
 
 const REDUNDANT_BOOL_RATIONALE: &str = "Comparison, logical, and `instanceof` operators always yield a primitive `boolean`, so returning the condition is identical to returning the literals, including after autoboxing.";
+
+const BOOL_LITERAL_COMPARE_RATIONALE: &str = "Comparison, logical, and `instanceof` operators always yield a primitive `boolean`, so comparing against `true` or `false` is redundant.";
+
+const UNREACHABLE_SKIP_KINDS: &[&str] = &[
+    "empty_statement",
+    "class_declaration",
+    "interface_declaration",
+    "record_declaration",
+    "enum_declaration",
+];
 
 pub struct JavaAdapter;
 
@@ -147,21 +159,26 @@ fn check_java(
     findings: &mut Vec<Finding>,
 ) {
     let util_map = utility_map(existing_utils, file);
-    let mut stack = vec![(root, Slot::Other)];
+    let mut stack = vec![(root, "", Slot::Other)];
     let mut cursor = root.walk();
-    while let Some((node, slot)) = stack.pop() {
+    while let Some((node, parent_kind, slot)) = stack.pop() {
         let kind = node.kind();
         match kind {
             "if_statement" => {
                 if slot.allows_empty_else_removal() {
                     check_empty_else(file, source, node, findings);
                 }
+                let identical = !matches!(slot, Slot::ElseBranch { .. })
+                    && check_identical_branches(file, source, node, findings);
                 if !matches!(slot, Slot::ElseBranch { .. }) {
                     check_redundant_bool_if(file, source, node, findings);
                 }
-                if matches!(slot, Slot::Statement) {
+                if matches!(slot, Slot::Statement) && !identical {
                     check_redundant_else(file, node, findings);
                 }
+            }
+            "binary_expression" => {
+                check_bool_literal_compare(file, source, node, parent_kind, findings);
             }
             "try_statement" => {
                 check_noop_try_catch(file, source, node, findings);
@@ -172,6 +189,12 @@ fn check_java(
                 check_function(file, source, node, &util_map, findings);
             }
             _ => {}
+        }
+        if matches!(
+            kind,
+            "block" | "constructor_body" | "switch_block_statement_group"
+        ) {
+            check_unreachable_code(file, node, findings);
         }
         if STATEMENT_LISTS.contains(&kind) {
             check_statement_pairs(file, source, node, findings);
@@ -197,7 +220,7 @@ fn check_java(
             } else {
                 Slot::Other
             };
-            stack.push((child, child_slot));
+            stack.push((child, kind, child_slot));
         }
         stack[first..].reverse();
     }
@@ -245,11 +268,36 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
+/// Java 16+ pattern-matching `instanceof` (`x instanceof String s`, `x instanceof Point(int a, int b)`)
+/// introduces flow-scoped pattern variables whose visibility changes when wrapped in `!`,
+/// stripped of `== true`, or moved out of an `if` condition.
+fn is_pattern_instanceof(node: Node<'_>) -> bool {
+    node.kind() == "instanceof_expression"
+        && (node.named_child_count() != 2
+            || node.child_by_field_name("name").is_some()
+            || node.child_by_field_name("pattern").is_some())
+}
+
+fn has_pattern_instanceof(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        if is_pattern_instanceof(node) {
+            return true;
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
 /// Only operators whose result is always a primitive `boolean` qualify. A bare `Boolean`
 /// variable or call could be null or a distinct boxed instance, which `return flag;`
 /// would pass through to a `Boolean`/`Object` return type unchanged.
 fn is_provable_bool(cond: Node<'_>, source: &str) -> bool {
     let node = unwrap_parens(cond);
+    if has_pattern_instanceof(node) {
+        return false;
+    }
     let operator = || {
         node.child_by_field_name("operator")
             .map(|op| node_text(op, source))
@@ -265,15 +313,79 @@ fn is_provable_bool(cond: Node<'_>, source: &str) -> bool {
     }
 }
 
-fn return_bool(stmt: Node<'_>) -> Option<bool> {
-    if stmt.kind() != "return_statement" || stmt.named_child_count() != 1 {
-        return None;
-    }
-    match stmt.named_child(0)?.kind() {
+fn bool_literal(node: Node<'_>) -> Option<bool> {
+    match node.kind() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
     }
+}
+
+fn return_bool(stmt: Node<'_>) -> Option<bool> {
+    if stmt.kind() != "return_statement" || stmt.named_child_count() != 1 {
+        return None;
+    }
+    bool_literal(stmt.named_child(0)?)
+}
+
+/// Tier 1 Safe: simplify `(a > b) == true` / `(a > b) != false` when the non-literal
+/// operand is provably a primitive `boolean`. Preserves operator precedence via parent context.
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row || has_descendant_kind(node, COMMENTS) {
+        return;
+    }
+    let (Some(left), Some(op_node), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("operator"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let op = node_text(op_node, source);
+    if !matches!(op, "==" | "!=") {
+        return;
+    }
+    let (lit_val, other) = match (bool_literal(left), bool_literal(right)) {
+        (Some(_), Some(_)) => return,
+        (Some(val), None) => (val, right),
+        (None, Some(val)) => (val, left),
+        (None, None) => return,
+    };
+    let inner = unwrap_parens(other);
+    if bool_literal(inner).is_some() || !is_provable_bool(inner, source) {
+        return;
+    }
+    let keep_positive = (op == "==" && lit_val) || (op == "!=" && !lit_val);
+    let inner_text = node_text(inner, source).trim();
+    let mut replacement = if !keep_positive {
+        format!("!({inner_text})")
+    } else if matches!(
+        parent_kind,
+        "parenthesized_expression"
+            | "return_statement"
+            | "variable_declarator"
+            | "assignment_expression"
+            | "argument_list"
+    ) {
+        inner_text.to_string()
+    } else {
+        format!("({inner_text})")
+    };
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        BOOL_LITERAL_COMPARE_RATIONALE,
+    ));
 }
 
 /// `return true;` alone or as the only statement of a block.
@@ -552,6 +664,7 @@ const EXIT_KINDS: &[&str] = &[
     "throw_statement",
     "break_statement",
     "continue_statement",
+    "yield_statement",
 ];
 
 /// A lone nested construct still earns a flatter `else`; any other single statement
@@ -576,6 +689,56 @@ fn branch_statements(branch: Node<'_>) -> Vec<Node<'_>> {
     } else {
         vec![branch]
     }
+}
+
+/// Tier 2 Diagnostic: report the first unreachable executable statement directly after an
+/// unconditional exit in a block or switch statement group.
+fn check_unreachable_code(file: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut exited = false;
+    for stmt in non_comment_named_children(list, COMMENTS) {
+        let kind = stmt.kind();
+        if kind == "switch_label" {
+            exited = false;
+        } else if exited && !UNREACHABLE_SKIP_KINDS.contains(&kind) {
+            findings.push(unreachable_code(file, stmt));
+            return;
+        } else if EXIT_KINDS.contains(&kind) {
+            exited = true;
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: standalone two-way `if`/`else` whose branches execute identical code.
+/// Skips `else if` chains, empty branches, and branches containing comments.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return false;
+    };
+    if alt.kind() == "if_statement"
+        || cons.kind() == "empty_statement"
+        || alt.kind() == "empty_statement"
+    {
+        return false;
+    }
+    let cons_stmts = branch_statements(cons);
+    let alt_stmts = branch_statements(alt);
+    if cons_stmts.iter().all(|s| s.kind() == "empty_statement")
+        || !nodes_structurally_equal(&cons_stmts, &alt_stmts, source, COMMENTS)
+        || has_descendant_kind(cons, COMMENTS)
+        || has_descendant_kind(alt, COMMENTS)
+    {
+        return false;
+    }
+    findings.push(identical_branches(file, node));
+    true
 }
 
 /// Tier 2 Diagnostic: `if (c) { ...; return; } else { <2+ statements or nested control> }`.
@@ -1112,5 +1275,169 @@ class Internal { public void exposed() { } }
             exports,
             extract_public_exports(&edited, &reparsed.tree, Language::Java)
         );
+    }
+
+    #[test]
+    fn bool_literal_compare_rewrites_provable_booleans_and_preserves_precedence() {
+        let src = class(
+            "    boolean a(int x, int y) {\n        return (x > y) == true;\n    }\n    boolean b(int x, int y) {\n        return (x > y) == false;\n    }\n    boolean c(Object x) {\n        return false != (x instanceof String);\n    }\n    boolean d(boolean c, boolean a, boolean b) {\n        boolean r = c && (a || b) == true;\n        return r;\n    }\n    void e(int x, int y) {\n        boolean flag = (x > y) == true;\n        flag = true == (x > y);\n        if ((x > y) == true) {\n            take((x > y) != true);\n        }\n        take(flag);\n    }\n    void take(boolean v) {}",
+        );
+        let out = cleaned(&src);
+        assert!(out.contains("        return x > y;\n    }"), "{out}");
+        assert!(out.contains("        return !(x > y);\n    }"), "{out}");
+        assert!(
+            out.contains("        return x instanceof String;\n    }"),
+            "{out}"
+        );
+        assert!(
+            out.contains("        boolean r = c && (a || b);\n"),
+            "{out}"
+        );
+        assert!(out.contains("        boolean flag = x > y;\n"), "{out}");
+        assert!(out.contains("        flag = x > y;\n"), "{out}");
+        assert!(out.contains("        if (x > y) {\n"), "{out}");
+        assert!(out.contains("            take(!(x > y));\n"), "{out}");
+        assert_eq!(
+            count(&out, "expr/bool-literal-compare"),
+            0,
+            "second pass must be clean:\n{out}"
+        );
+    }
+
+    #[test]
+    fn bool_literal_compare_skips_unprovable_commented_and_multiline() {
+        let cases = [
+            // Boxed `Boolean` may be null or affect overload / `var` inference.
+            "    boolean f(Boolean flag) { return flag == true; }",
+            "    boolean f(Boolean flag) { return false != flag; }",
+            "    boolean f(A other) { return other.flag == true; }\n    Boolean flag;",
+            "    boolean f(java.util.List<String> xs) { return xs.isEmpty() == false; }",
+            "    boolean f(int a, int b) {\n        return (a > b) /* keep */ == true;\n    }",
+            "    boolean f(int a, int b) {\n        return (a > b)\n            == true;\n    }",
+        ];
+        for body in cases {
+            let src = class(body);
+            assert_eq!(count(&src, "expr/bool-literal-compare"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn unreachable_code_reports_once_per_tail_and_skips_decls_and_switch_labels() {
+        let wrap = |body: &str| {
+            class(&format!(
+                "    int f(int x, int[] xs) {{\n{body}\n    }}\n    void run(int x) {{}}"
+            ))
+        };
+        for flagged in [
+            "        return 1;\n        run(x);\n        run(x + 1);",
+            "        throw new IllegalStateException();\n        int y = 1;\n        return y;",
+            "        for (int v : xs) {\n            break;\n            run(v);\n            run(x);\n        }\n        return 0;",
+            "        for (int v : xs) {\n            continue;\n            run(v);\n        }\n        return 0;",
+            "        switch (x) {\n            case 1:\n                return 1;\n                run(x);\n            case 2:\n                return 2;\n            default:\n                return 0;\n        }",
+            "        return 1;\n        class Local {}\n        run(x);",
+        ] {
+            let src = wrap(flagged);
+            assert_eq!(count(&src, "control/unreachable-code"), 1, "{src}");
+        }
+
+        for kept in [
+            "        return 1;\n        ;",
+            "        return 1;\n        class Local {}\n        interface I {}\n        record R(int a) {}\n        enum E { A }",
+            "        switch (x) {\n            case 1:\n                return 1;\n            case 2:\n                break;\n            default:\n                return 0;\n        }\n        return 0;",
+        ] {
+            let src = wrap(kept);
+            assert_eq!(count(&src, "control/unreachable-code"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn identical_branches_flags_standalone_if_else_without_redundant_else_overlap() {
+        let wrap = |body: &str| {
+            class(&format!(
+                "    int f(boolean a, boolean b, int x) {{\n{body}\n        return 0;\n    }}\n    void run(int x) {{}}"
+            ))
+        };
+
+        let identical_basic = wrap(
+            "        if (a) {\n            run(x);\n            return 1;\n        } else {\n            run(x);\n            return 1;\n        }",
+        );
+        assert_eq!(
+            count(&identical_basic, "control/identical-branches"),
+            1,
+            "{identical_basic}"
+        );
+        assert_eq!(
+            count(&identical_basic, "control/redundant-else"),
+            0,
+            "identical-branches must suppress redundant-else:\n{identical_basic}"
+        );
+
+        let identical_braceless = wrap("        if (a) return 1; else return 1;");
+        assert_eq!(
+            count(&identical_braceless, "control/identical-branches"),
+            1,
+            "{identical_braceless}"
+        );
+
+        for kept in [
+            // `else if` chain head and members are skipped.
+            "        if (a) {\n            return 1;\n        } else if (b) {\n            return 2;\n        } else {\n            return 2;\n        }",
+            // Commented branches are skipped.
+            "        if (a) {\n            // keep separate\n            return 1;\n        } else {\n            return 1;\n        }",
+            "        if (a) {\n            return 1;\n        } else {\n            /* keep */\n            return 1;\n        }",
+            // Empty branches are skipped.
+            "        if (a) {\n        } else {\n        }",
+            // Different branches are skipped.
+            "        if (a) {\n            return 1;\n        } else {\n            return 2;\n        }",
+        ] {
+            let src = wrap(kept);
+            assert_eq!(count(&src, "control/identical-branches"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn bool_literal_compare_preserves_token_boundary_on_return() {
+        let src = class("    boolean f(int a, int b) {\n        return(a > b) == true;\n    }");
+        let out = cleaned(&src);
+        assert!(out.contains("        return(a > b);\n    }"), "{out}");
+        assert_eq!(count(&out, "expr/bool-literal-compare"), 0, "{out}");
+    }
+
+    #[test]
+    fn bool_literal_compare_skips_pattern_instanceof_and_literal_vs_literal() {
+        let cases = [
+            "    boolean f(Object x) {\n        if ((x instanceof String s) == true) {\n            String s = \"other\";\n            return s.isEmpty();\n        }\n        return false;\n    }",
+            "    boolean f(Object x) {\n        if (((x instanceof String s) && s.length() > 0) == true) {\n            return true;\n        }\n        return false;\n    }",
+            "    record Point(int a, int b) {}\n    boolean f(Object x) {\n        return (x instanceof Point(int a, int b)) == true;\n    }",
+            "    boolean f() { return true == true; }",
+            "    boolean f() { return false == false; }",
+        ];
+        for body in cases {
+            let src = class(body);
+            assert_eq!(count(&src, "expr/bool-literal-compare"), 0, "{src}");
+        }
+    }
+
+    #[test]
+    fn unreachable_code_flags_constructor_body_and_switch_yield() {
+        let ctor = class(
+            "    A(int x) {\n        return;\n        run(x);\n    }\n    void run(int x) {}",
+        );
+        assert_eq!(count(&ctor, "control/unreachable-code"), 1, "{ctor}");
+
+        let switch_yield = class(
+            "    int f(int x) {\n        return switch (x) {\n            case 1 -> {\n                yield 1;\n                run(x);\n            }\n            default -> 0;\n        };\n    }\n    void run(int x) {}",
+        );
+        assert_eq!(
+            count(&switch_yield, "control/unreachable-code"),
+            1,
+            "{switch_yield}"
+        );
+    }
+
+    #[test]
+    fn identical_branches_skips_all_empty_statement_blocks() {
+        let src = class("    void f(boolean ok) {\n        if (ok) { ; } else { ; }\n    }");
+        assert_eq!(count(&src, "control/identical-branches"), 0, "{src}");
     }
 }

@@ -539,6 +539,149 @@ pub(crate) fn redundant_else(file: &str, else_node: Node<'_>) -> Finding {
     )
 }
 
+pub(crate) fn unreachable_code(file: &str, stmt_node: Node<'_>) -> Finding {
+    diagnostic(
+        "control/unreachable-code",
+        Severity::Medium,
+        file,
+        Span::from_node(stmt_node),
+        "Unreachable statement immediately follows an unconditional exit.".to_string(),
+        "Code directly after `return`, `throw`/`raise`, `break`, or `continue` in the same block never executes and is usually leftover refactor residue.",
+    )
+}
+
+pub(crate) fn identical_branches(file: &str, if_node: Node<'_>) -> Finding {
+    diagnostic(
+        "control/identical-branches",
+        Severity::Medium,
+        file,
+        Span::from_node(if_node),
+        "`if` and `else` branches execute identical code.".to_string(),
+        "Identical branches either make the condition dead scaffolding or hide a copy-paste bug.",
+    )
+}
+
+pub(crate) fn bool_literal_compare(
+    file: &str,
+    node: Node<'_>,
+    replacement: String,
+    rationale: &str,
+) -> Finding {
+    safe_fix(
+        "expr/bool-literal-compare",
+        file,
+        Span::from_node(node),
+        (node.start_byte(), node.end_byte()),
+        replacement.clone(),
+        format!("Simplify redundant boolean literal comparison to `{replacement}`."),
+        rationale,
+    )
+}
+
+/// True when replacing `node` with `replacement` would glue an adjacent identifier/keyword
+/// before `node.start_byte()` or after `node.end_byte()` onto `replacement` (for example
+/// `return(a > b) == true` -> `returna > b`, or `True == (x is None)and y` -> `x is Noneand y`).
+pub(crate) fn would_merge_adjacent_token(source: &str, node: Node<'_>, replacement: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    let merges_before = source
+        .get(..node.start_byte())
+        .and_then(|s| s.chars().next_back())
+        .zip(replacement.chars().next())
+        .is_some_and(|(prev, first)| is_word(prev) && is_word(first));
+    let merges_after = replacement
+        .chars()
+        .next_back()
+        .zip(source.get(node.end_byte()..).and_then(|s| s.chars().next()))
+        .is_some_and(|(last, next)| is_word(last) && is_word(next));
+    merges_before || merges_after
+}
+
+fn is_atomic_text_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "character_literal"
+            | "char_literal"
+            | "string"
+            | "string_literal"
+            | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "multiline_string_literal"
+            | "template_string"
+            | "regex"
+            | "regex_pattern"
+    )
+}
+
+fn has_non_whitespace_gap(parent: Node<'_>, children: &[Node<'_>], source: &str) -> bool {
+    let mut pos = parent.start_byte();
+    for child in children {
+        if let Some(gap) = source.get(pos..child.start_byte())
+            && !gap.trim().is_empty()
+        {
+            return true;
+        }
+        pos = child.end_byte();
+    }
+    source
+        .get(pos..parent.end_byte())
+        .is_some_and(|tail| !tail.trim().is_empty())
+}
+
+/// True when `a` and `b` are non-empty statement slices with identical AST structure and
+/// leaf tokens (ignoring comments and whitespace/formatting while preserving interior block
+/// boundaries, statement boundaries, string/char literals, and node kinds). Iterative and
+/// short-circuiting so mismatches fail immediately without allocating full token streams.
+pub(crate) fn nodes_structurally_equal(
+    a: &[Node<'_>],
+    b: &[Node<'_>],
+    source: &str,
+    comments: &[&str],
+) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    let mut stack_a: Vec<Node<'_>> = a.iter().copied().rev().collect();
+    let mut stack_b: Vec<Node<'_>> = b.iter().copied().rev().collect();
+    while let (Some(na), Some(nb)) = (stack_a.pop(), stack_b.pop()) {
+        if na.kind() != nb.kind() {
+            return false;
+        }
+        if is_atomic_text_node(na.kind()) {
+            if node_text(na, source) != node_text(nb, source) {
+                return false;
+            }
+            continue;
+        }
+        let mut ca = na.walk();
+        let children_a: Vec<Node<'_>> = na
+            .children(&mut ca)
+            .filter(|c| !comments.contains(&c.kind()))
+            .collect();
+        let mut cb = nb.walk();
+        let children_b: Vec<Node<'_>> = nb
+            .children(&mut cb)
+            .filter(|c| !comments.contains(&c.kind()))
+            .collect();
+        if children_a.len() != children_b.len() {
+            return false;
+        }
+        if children_a.is_empty()
+            || has_non_whitespace_gap(na, &children_a, source)
+            || has_non_whitespace_gap(nb, &children_b, source)
+        {
+            if node_text(na, source) != node_text(nb, source) {
+                return false;
+            }
+            if children_a.is_empty() {
+                continue;
+            }
+        }
+        stack_a.extend(children_a.into_iter().rev());
+        stack_b.extend(children_b.into_iter().rev());
+    }
+    stack_a.is_empty() && stack_b.is_empty()
+}
+
 /// True when a comment starts on the remainder of the same line immediately after `end_byte`
 /// (for example `try { run(); } catch (e) {} // intentionally ignored`).
 pub(crate) fn has_same_line_trailing_comment(

@@ -1,8 +1,9 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use crate::rules::{
-    empty_catch, has_descendant_kind, is_fail_callee, is_parroting_docstring, nesting_threshold,
-    normalize_symbol_name, redundant_else, standalone_line_span,
+    bool_literal_compare, empty_catch, has_descendant_kind, identical_branches, is_fail_callee,
+    is_parroting_docstring, nesting_threshold, nodes_structurally_equal, normalize_symbol_name,
+    redundant_else, safe_fix, standalone_line_span, unreachable_code, would_merge_adjacent_token,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -23,9 +24,9 @@ pub fn check_py(
         .collect();
 
     // Iterative pre-order walk so deeply nested ASTs never overflow the stack.
-    let mut stack = vec![(root, false, false)];
+    let mut stack = vec![(root, "", false, false)];
     let mut cursor = root.walk();
-    while let Some((node, in_class, decorated)) = stack.pop() {
+    while let Some((node, parent_kind, in_class, decorated)) = stack.pop() {
         let kind = node.kind();
         match kind {
             "try_statement" => {
@@ -35,9 +36,18 @@ pub fn check_py(
             "if_statement" => {
                 check_redundant_bool_if(file, source, node, findings);
                 check_empty_else_pass(file, source, node, findings);
-                check_redundant_else(file, node, findings);
+                if !check_identical_branches(file, source, node, findings) {
+                    check_redundant_else(file, node, findings);
+                }
             }
-            "block" => check_single_use_return_temp(file, source, node, findings),
+            "block" => {
+                check_redundant_pass(file, source, node, findings);
+                check_unreachable_code(file, node, findings);
+                check_single_use_return_temp(file, source, node, findings);
+            }
+            "comparison_operator" => {
+                check_bool_literal_compare(file, source, node, parent_kind, findings);
+            }
             "function_definition" => {
                 check_deep_nesting(file, source, node, findings);
                 check_parroting_py_docstring(file, source, node, findings);
@@ -62,7 +72,7 @@ pub fn check_py(
         let first = stack.len();
         stack.extend(
             node.named_children(&mut cursor)
-                .map(|ch| (ch, child_in_class, child_decorated)),
+                .map(|ch| (ch, kind, child_in_class, child_decorated)),
         );
         stack[first..].reverse();
     }
@@ -238,6 +248,202 @@ const EXIT_KINDS: &[&str] = &[
     "break_statement",
     "continue_statement",
 ];
+
+/// Tier 1 Safe: Remove standalone `pass` lines in blocks that already have at least one
+/// other non-`pass` statement. Preserves sole `pass` blocks, inline comments, and
+/// semicolon-joined statements.
+fn check_redundant_pass(file: &str, source: &str, block: Node<'_>, findings: &mut Vec<Finding>) {
+    let stmts = named_statements(block);
+    if stmts.len() < 2 || !stmts.iter().any(|s| s.kind() != "pass_statement") {
+        return;
+    }
+    for stmt in stmts {
+        if stmt.kind() != "pass_statement" {
+            continue;
+        }
+        let Some((line_start, line_end)) =
+            standalone_line_span(source, stmt.start_byte(), stmt.end_byte())
+        else {
+            continue;
+        };
+        let prev_line_continues = source
+            .get(..line_start)
+            .and_then(|before| before.strip_suffix('\n'))
+            .map(|before| before.strip_suffix('\r').unwrap_or(before))
+            .is_some_and(|before| before.ends_with('\\'));
+        if prev_line_continues {
+            continue;
+        }
+        findings.push(safe_fix(
+            "syntax/redundant-pass",
+            file,
+            Span::from_node(stmt),
+            (line_start, line_end),
+            String::new(),
+            "Remove redundant `pass` statement.".to_string(),
+            "A `pass` statement in a block with other executable statements has no runtime effect.",
+        ));
+    }
+}
+
+/// Tier 2 Diagnostic: Report the first unreachable executable statement after an
+/// unconditional exit (`return`, `raise`, `break`, `continue`) inside a Python block.
+/// Skips `pass_statement` so `return x\npass` is owned solely by `syntax/redundant-pass`.
+fn check_unreachable_code(file: &str, block: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut exited = false;
+    for stmt in named_statements(block) {
+        if !exited {
+            exited = EXIT_KINDS.contains(&stmt.kind());
+            continue;
+        }
+        if stmt.kind() == "pass_statement" {
+            continue;
+        }
+        findings.push(unreachable_code(file, stmt));
+        return;
+    }
+}
+
+/// Tier 2 Diagnostic: Report standalone two-way `if`/`else` whose branches execute identical code.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let mut c = node.walk();
+    let clauses: Vec<Node<'_>> = node.named_children(&mut c).collect();
+    if clauses.iter().any(|ch| ch.kind() == "elif_clause") {
+        return false;
+    }
+    let Some(&else_clause) = clauses.iter().find(|ch| ch.kind() == "else_clause") else {
+        return false;
+    };
+    let (Some(cons), Some(alt_body)) = (
+        node.child_by_field_name("consequence"),
+        else_clause.child_by_field_name("body"),
+    ) else {
+        return false;
+    };
+    let cons_stmts = named_statements(cons);
+    let alt_stmts = named_statements(alt_body);
+    if cons_stmts.is_empty()
+        || cons_stmts.iter().all(|s| s.kind() == "pass_statement")
+        || !nodes_structurally_equal(&cons_stmts, &alt_stmts, source, &["comment"])
+    {
+        return false;
+    }
+    let has_branch_comment = clauses.iter().any(|ch| ch.kind() == "comment")
+        || has_any_comment(cons)
+        || has_any_comment(else_clause)
+        || has_trailing_comment(source, else_clause);
+    if has_branch_comment {
+        return false;
+    }
+    findings.push(identical_branches(file, node));
+    true
+}
+
+fn bool_literal_value(node: Node<'_>) -> Option<bool> {
+    match unwrap_parens(node).kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Tier 1 Safe: Simplify non-chained comparisons of provably boolean Python expressions
+/// against `True` or `False` while preserving operator precedence.
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row || has_any_comment(node) {
+        return;
+    }
+    let mut operands = Vec::new();
+    let mut ops = Vec::new();
+    let mut cursor = node.walk();
+    for ch in node.children(&mut cursor) {
+        if ch.is_named() {
+            operands.push(ch);
+        } else {
+            ops.push(node_text(ch, source).trim());
+        }
+    }
+    if operands.len() != 2 {
+        return;
+    }
+    let op = match ops.as_slice() {
+        ["=="] => "==",
+        ["!="] => "!=",
+        ["is"] => "is",
+        ["is not"] | ["is", "not"] => "is not",
+        _ => return,
+    };
+    let (other, lit_val) = match (
+        bool_literal_value(operands[0]),
+        bool_literal_value(operands[1]),
+    ) {
+        (Some(v), None) => (operands[1], v),
+        (None, Some(v)) => (operands[0], v),
+        (Some(_), Some(_)) | (None, None) => return,
+    };
+    let inner = unwrap_parens(other);
+    if !is_provably_py_bool(inner, source) {
+        return;
+    }
+
+    let keep_positive = matches!(
+        (op, lit_val),
+        ("==" | "is", true) | ("!=" | "is not", false)
+    );
+    let inner_text = node_text(inner, source).trim();
+    let mut replacement = format_py_bool_replacement(inner, inner_text, keep_positive, parent_kind);
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        "The compared expression is guaranteed by Python semantics to evaluate to a strict `bool`; comparing it to `True` or `False` is redundant.",
+    ));
+}
+
+fn format_py_bool_replacement(
+    inner: Node<'_>,
+    inner_text: &str,
+    keep_positive: bool,
+    parent_kind: &str,
+) -> String {
+    let bare_context = matches!(
+        parent_kind,
+        "parenthesized_expression"
+            | "return_statement"
+            | "assignment"
+            | "if_statement"
+            | "elif_clause"
+            | "while_statement"
+            | "argument_list"
+            | "expression_statement"
+    );
+    if keep_positive {
+        return if bare_context || matches!(inner.kind(), "true" | "false") {
+            inner_text.to_string()
+        } else {
+            format!("({inner_text})")
+        };
+    }
+    if bare_context {
+        format!("not ({inner_text})")
+    } else {
+        format!("(not ({inner_text}))")
+    }
+}
 
 /// A lone nested construct still earns a flatter `else`; any other single statement
 /// reads as a symmetric two-way branch and is left alone. A lone `if` is absent on
@@ -804,9 +1010,9 @@ fn is_comparison_expr(node: Node<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::analyze_source_snippet;
     use crate::lang::parse_source;
     use crate::model::Language;
+    use crate::{analyze_source_snippet, clean_source_snippet};
 
     #[test]
     fn only_thin_forwarding_wrappers_are_reported() {
@@ -927,6 +1133,181 @@ mod tests {
             "    for v in xs:\n        return v\n    else:\n        run(x)\n        run(x)",
         ] {
             assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn redundant_pass_removes_only_safe_standalone_lines_and_is_idempotent() {
+        for (before, expected_after) in [
+            (
+                "def greet(name: str) -> str:\n    msg = f'hi {name}'\n    pass\n    return msg\n",
+                "def greet(name: str) -> str:\n    msg = f'hi {name}'\n    return msg\n",
+            ),
+            (
+                "def f(x):\n    pass\n    y = x + 1\n    pass\n    return y\n",
+                "def f(x):\n    y = x + 1\n    return y\n",
+            ),
+            ("class C:\n    x = 1\n    pass\n", "class C:\n    x = 1\n"),
+        ] {
+            let res = clean_source_snippet("app.py", before, Language::Python).unwrap();
+            assert!(
+                res.findings
+                    .iter()
+                    .any(|f| f.rule_id == "syntax/redundant-pass"),
+                "expected finding for:\n{before}"
+            );
+            assert_eq!(res.cleaned, expected_after, "before:\n{before}");
+            let second = clean_source_snippet("app.py", &res.cleaned, Language::Python).unwrap();
+            assert_eq!(second.cleaned, expected_after, "not idempotent:\n{before}");
+            assert_eq!(
+                count(&res.cleaned, "syntax/redundant-pass"),
+                0,
+                "remaining finding after clean:\n{}",
+                res.cleaned
+            );
+        }
+
+        // Negative controls: sole pass, all-pass block, inline comments, semicolon-joined lines.
+        for kept in [
+            "def f():\n    pass\n",
+            "class C:\n    pass\n",
+            "def f(x):\n    if x:\n        work()\n    else:\n        pass\n",
+            "def f():\n    try:\n        work()\n    except ValueError:\n        pass\n",
+            "def f():\n    pass\n    pass\n",
+            "def f():\n    work()\n    pass  # keep me\n",
+            "def f(c):\n    if c: pass; work()\n",
+            "def f():\n    pass; x = 1\n",
+            // Backslash line continuation immediately preceding `pass` must not be broken.
+            "def f():\n    x = 1\n    \\\n    pass\ny = 2\n",
+        ] {
+            assert_eq!(count(kept, "syntax/redundant-pass"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn unreachable_code_flags_once_per_block_and_skips_pass() {
+        for (src, expected) in [
+            ("def f(x):\n    return x\n    y = 1\n    z = 2\n", 1),
+            ("def f(x):\n    raise ValueError(x)\n    log(x)\n", 1),
+            (
+                "def f(xs):\n    for x in xs:\n        if x > 0:\n            break\n            log(x)\n        continue\n        log(x)\n",
+                2,
+            ),
+            // `pass` after return is skipped so `syntax/redundant-pass` owns it, while a following stmt still fires.
+            ("def f():\n    return 1\n    pass\n    x = 2\n", 1),
+            ("def f():\n    return 1\n    pass\n", 0),
+            // Module-level statements are not checked.
+            ("x = 1\ny = 2\n", 0),
+        ] {
+            assert_eq!(count(src, "control/unreachable-code"), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn identical_branches_skips_elif_comments_and_suppresses_redundant_else() {
+        for flagged in [
+            "def f(vip, price):\n    if vip:\n        return price * 0.9\n    else:\n        return price * 0.9\n",
+            "def f(ok, x):\n    if ok:\n        y = x + 1\n        return y\n    else:\n        y = x + 1\n        return y\n",
+            "def f(ok):\n    if ok:\n        return True\n    else:\n        return True\n",
+        ] {
+            assert_eq!(count(flagged, "control/identical-branches"), 1, "{flagged}");
+            assert_eq!(count(flagged, "control/redundant-else"), 0, "{flagged}");
+        }
+        for kept in [
+            "def f(vip, price):\n    if vip:\n        return price * 0.8\n    else:\n        return price * 0.9\n",
+            "def f(a, b):\n    if a:\n        return 1\n    elif b:\n        return 1\n    else:\n        return 1\n",
+            "def f(ok):\n    if ok:\n        # primary\n        return 1\n    else:\n        return 1\n",
+            "def f(ok):\n    if ok:\n        return 1  # branch a\n    else:\n        return 1\n",
+            "def f(ok):\n    if ok:\n        return 1\n    else:\n        return 1  # branch b\n",
+            "def f(ok):\n    if ok:\n        pass\n    else:\n        pass\n",
+            // Distinct indentation changes which `if` owns `bar()`.
+            "def f(cond, outer, a):\n    if cond:\n        if outer:\n            if a:\n                foo()\n            bar()\n    else:\n        if outer:\n            if a:\n                foo()\n                bar()\n",
+        ] {
+            assert_eq!(count(kept, "control/identical-branches"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn bool_literal_compare_rewrites_provable_bools_only_and_is_idempotent() {
+        for (before, expected_after) in [
+            (
+                "def f(x):\n    return (x is None) == True\n",
+                "def f(x):\n    return x is None\n",
+            ),
+            (
+                "def f(x):\n    return (x is None) == False\n",
+                "def f(x):\n    return not (x is None)\n",
+            ),
+            (
+                "def f(x, items):\n    return (x in items) is not False\n",
+                "def f(x, items):\n    return x in items\n",
+            ),
+            (
+                "def f(x):\n    return False != (not x)\n",
+                "def f(x):\n    return not x\n",
+            ),
+            (
+                "def f(x):\n    if (x is not None) is False:\n        return 1\n",
+                "def f(x):\n    if not (x is not None):\n        return 1\n",
+            ),
+            // Precedence preservation inside `and`.
+            (
+                "def f(c, x, y):\n    return c and (x is None or y is None) == True\n",
+                "def f(c, x, y):\n    return c and (x is None or y is None)\n",
+            ),
+            (
+                "def f(c, x, y):\n    return c and (x is None or y is None) == False\n",
+                "def f(c, x, y):\n    return c and (not (x is None or y is None))\n",
+            ),
+            // Token-merging guards around adjacent keywords.
+            (
+                "def f(x):\n    return(x is None) == True\n",
+                "def f(x):\n    return(x is None)\n",
+            ),
+            (
+                "def f(x):\n    return(x is None) == False\n",
+                "def f(x):\n    return(not (x is None))\n",
+            ),
+            (
+                "def f(x, y):\n    return True == (x is None)and y\n",
+                "def f(x, y):\n    return (x is None)and y\n",
+            ),
+            (
+                "def f(x):\n    if(x is None) == True:\n        return 1\n",
+                "def f(x):\n    if(x is None):\n        return 1\n",
+            ),
+        ] {
+            let res = clean_source_snippet("app.py", before, Language::Python).unwrap();
+            assert!(
+                res.findings
+                    .iter()
+                    .any(|f| f.rule_id == "expr/bool-literal-compare"),
+                "expected finding for:\n{before}"
+            );
+            assert_eq!(res.cleaned, expected_after, "before:\n{before}");
+            let second = clean_source_snippet("app.py", &res.cleaned, Language::Python).unwrap();
+            assert_eq!(second.cleaned, expected_after, "not idempotent:\n{before}");
+            assert_eq!(
+                count(&res.cleaned, "expr/bool-literal-compare"),
+                0,
+                "remaining finding after clean:\n{}",
+                res.cleaned
+            );
+        }
+
+        // Negative controls: chained comparisons, rich comparisons, literal-vs-literal, identifiers, calls, comments, multiline.
+        for kept in [
+            "def f(a, b):\n    return a == b == True\n",
+            "def f(x):\n    return x is None == True\n",
+            "def f():\n    return True == True\n",
+            "def f():\n    return False == False\n",
+            "def f(a, b):\n    return (a > b) == True\n",
+            "def f(a, b):\n    return (a == b) == False\n",
+            "def f(flag):\n    return flag == True\n",
+            "def f(x):\n    return is_valid(x) is True\n",
+            "def f(x):\n    return (\n        x is None\n    ) == True\n",
+        ] {
+            assert_eq!(count(kept, "expr/bool-literal-compare"), 0, "{kept}");
         }
     }
 }

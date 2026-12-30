@@ -277,23 +277,37 @@ fn rule_descriptors(report: &ScanReport) -> Vec<ReportingDescriptor> {
 }
 
 fn rule_help_markdown(rule: &KnownRule) -> String {
+    let python_only = rule.languages == ["python"];
+    let fence = if python_only { "py" } else { "ts" };
     let mut md = String::new();
     let _ = writeln!(md, "{}\n", rule.help);
     let _ = writeln!(md, "**Why:** {}\n", rule.why);
     let _ = writeln!(md, "**Safety guards:** {}\n", rule.safety_guards);
-    let _ = writeln!(md, "**Before:**\n```ts\n{}\n```\n", rule.example_before);
-    let _ = writeln!(md, "**After:**\n```ts\n{}\n```\n", rule.example_after);
-    let _ = write!(
+    let _ = writeln!(
         md,
-        "**Suppress inline:** `// codechisel-ignore-next-line {} -- <reason>`",
-        rule.id
+        "**Before:**\n```{fence}\n{}\n```\n",
+        rule.example_before
     );
-    if rule.languages.contains(&"python") {
+    let _ = writeln!(md, "**After:**\n```{fence}\n{}\n```\n", rule.example_after);
+    if python_only {
         let _ = write!(
             md,
-            " (Python: `# codechisel-ignore-next-line {} -- <reason>`)",
+            "**Suppress inline:** `# codechisel-ignore-next-line {} -- <reason>`",
             rule.id
         );
+    } else {
+        let _ = write!(
+            md,
+            "**Suppress inline:** `// codechisel-ignore-next-line {} -- <reason>`",
+            rule.id
+        );
+        if rule.languages.contains(&"python") {
+            let _ = write!(
+                md,
+                " (Python: `# codechisel-ignore-next-line {} -- <reason>`)",
+                rule.id
+            );
+        }
     }
     md
 }

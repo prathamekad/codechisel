@@ -5,10 +5,11 @@ use crate::lang::{
 use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
 use crate::rules::suppressions::is_suppression_comment;
 use crate::rules::{
-    NestingKinds, check_deep_nesting, check_reinvented_util, count_identifiers,
-    has_descendant_kind, non_comment_named_children, parroting_doc, parrots_signature,
-    redundant_else, safe_fix, single_use_return_temp, single_use_wrapper, span_covering,
-    split_identifier_words, starts_with_any_ignore_case, utility_map,
+    NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util,
+    count_identifiers, has_descendant_kind, identical_branches, nodes_structurally_equal,
+    non_comment_named_children, parroting_doc, parrots_signature, redundant_else, safe_fix,
+    single_use_return_temp, single_use_wrapper, span_covering, split_identifier_words,
+    starts_with_any_ignore_case, unreachable_code, utility_map, would_merge_adjacent_token,
 };
 use std::collections::{BTreeSet, HashMap};
 use tree_sitter::Node;
@@ -121,25 +122,32 @@ fn check_go(
         }
     }
 
-    // Each entry carries whether the node is the `else if` alternative of its parent.
-    let mut stack = vec![(root, false)];
+    // Each entry carries whether the node is the `else if` alternative of its parent and its parent kind.
+    let mut stack = vec![(root, false, "")];
     let mut cursor = root.walk();
-    while let Some((node, is_else_if)) = stack.pop() {
-        match node.kind() {
+    while let Some((node, is_else_if, parent_kind)) = stack.pop() {
+        let kind = node.kind();
+        match kind {
             "if_statement" => {
                 if !is_else_if && !bools_rebound {
                     check_redundant_bool_if(file, source, node, findings);
                 }
-                if !is_else_if {
+                let identical =
+                    !is_else_if && check_identical_branches(file, source, node, findings);
+                if !is_else_if && !identical {
                     check_redundant_else(file, node, findings);
                 }
                 check_empty_else(file, source, node, findings);
+            }
+            "binary_expression" if !bools_rebound => {
+                check_bool_literal_compare(file, source, node, parent_kind, findings);
             }
             "statement_list" => {
                 if !bools_rebound {
                     check_redundant_bool_tail(file, source, node, findings);
                 }
                 check_return_temp(file, source, node, findings);
+                check_unreachable_code(file, node, findings);
             }
             "function_declaration" | "method_declaration" | "func_literal" => {
                 if let Some(body) = node.child_by_field_name("body") {
@@ -151,14 +159,18 @@ fn check_go(
             _ => {}
         }
 
-        let alternative = if node.kind() == "if_statement" {
+        let alternative = if kind == "if_statement" {
             node.child_by_field_name("alternative")
         } else {
             None
         };
         let first = stack.len();
         for child in node.named_children(&mut cursor) {
-            stack.push((child, alternative.is_some_and(|alt| alt.id() == child.id())));
+            stack.push((
+                child,
+                alternative.is_some_and(|alt| alt.id() == child.id()),
+                kind,
+            ));
         }
         stack[first..].reverse();
     }
@@ -372,6 +384,171 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
         node = inner;
     }
     node
+}
+
+fn is_go_exit(kind: &str) -> bool {
+    matches!(
+        kind,
+        "return_statement" | "break_statement" | "continue_statement" | "goto_statement"
+    )
+}
+
+fn unwrap_labeled_stmt(mut stmt: Node<'_>) -> Node<'_> {
+    while stmt.kind() == "labeled_statement" {
+        let mut cursor = stmt.walk();
+        // `labeled_statement` children are `label_name` followed by the labeled statement.
+        let Some(inner) = stmt
+            .named_children(&mut cursor)
+            .find(|c| c.kind() != "label_name" && !COMMENT.contains(&c.kind()))
+        else {
+            break;
+        };
+        stmt = inner;
+    }
+    stmt
+}
+
+/// Tier 2 Diagnostic: executable statement immediately following an unconditional exit
+/// (`return`, `break`, `continue`, `goto`) in the same `statement_list`. A `labeled_statement`
+/// starts a new reachable `goto` target and resets tracking before checking its inner statement.
+fn check_unreachable_code(file: &str, list: Node<'_>, findings: &mut Vec<Finding>) {
+    let mut exited = false;
+    for stmt in non_comment_named_children(list, COMMENT) {
+        let kind = stmt.kind();
+        if kind == "labeled_statement" {
+            exited = is_go_exit(unwrap_labeled_stmt(stmt).kind());
+            continue;
+        }
+        if exited {
+            if matches!(kind, "empty_statement" | "type_declaration") {
+                continue;
+            }
+            findings.push(unreachable_code(file, stmt));
+            return;
+        }
+        if is_go_exit(kind) {
+            exited = true;
+        }
+    }
+}
+
+/// Tier 2 Diagnostic: standalone `if`/`else` whose branches execute identical code.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let (Some(cons), Some(alt)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return false;
+    };
+    if cons.kind() != "block" || alt.kind() != "block" {
+        return false;
+    }
+    let cons_stmts = block_statements(cons);
+    if cons_stmts.iter().all(|s| s.kind() == "empty_statement") {
+        return false;
+    }
+    let alt_stmts = block_statements(alt);
+    if nodes_structurally_equal(&cons_stmts, &alt_stmts, source, COMMENT)
+        && !has_descendant_kind(cons, COMMENT)
+        && !has_descendant_kind(alt, COMMENT)
+    {
+        findings.push(identical_branches(file, node));
+        return true;
+    }
+    false
+}
+
+/// True when `root` contains a `composite_literal` outside nested parentheses/blocks/closures,
+/// which would be ambiguous with the opening `{` of an `if` or `for` header if unwrapped.
+fn has_unparenthesized_composite_literal(root: Node<'_>) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "composite_literal" => return true,
+            "parenthesized_expression" | "block" | "func_literal" => continue,
+            _ => stack.extend(node.named_children(&mut cursor)),
+        }
+    }
+    false
+}
+
+/// Tier 1 Safe: simplify `<untyped-bool> == true` / `!= false` / `== false` / `!= true`.
+/// Skips arbitrary identifiers/calls (which could be `any` or named `type Flag bool`).
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row || has_descendant_kind(node, COMMENT) {
+        return;
+    }
+    let Some(op) = node
+        .child_by_field_name("operator")
+        .map(|o| node_text(o, source))
+        .filter(|op| matches!(*op, "==" | "!="))
+    else {
+        return;
+    };
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let (other, lit_val) = match (left.kind(), right.kind()) {
+        ("true" | "false", "true" | "false") => return,
+        ("true" | "false", _) => (right, left.kind() == "true"),
+        (_, "true" | "false") => (left, right.kind() == "true"),
+        _ => return,
+    };
+    let inner = unwrap_parens(other);
+    if !is_untyped_bool(inner, source) {
+        return;
+    }
+    let inner_text = node_text(inner, source).trim();
+    if inner_text.contains(['\n', '\r']) {
+        return;
+    }
+    let keep_positive = matches!((op, lit_val), ("==", true) | ("!=", false));
+    let composite_in_header = matches!(parent_kind, "if_statement" | "for_statement")
+        && has_unparenthesized_composite_literal(inner);
+    let safe_bare = !composite_in_header
+        && matches!(
+            parent_kind,
+            "parenthesized_expression"
+                | "expression_list"
+                | "if_statement"
+                | "for_statement"
+                | "argument_list"
+                | "return_statement"
+                | "short_var_declaration"
+                | "var_spec"
+                | "assignment_statement"
+        );
+    let mut replacement = if !keep_positive {
+        format!("!({inner_text})")
+    } else if safe_bare {
+        inner_text.to_string()
+    } else {
+        format!("({inner_text})")
+    };
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        "The expression is already an untyped boolean; comparing it to `true`/`false` is redundant.",
+    ));
 }
 
 /// Tier 2 Diagnostic: unnecessary `else` wrapping multi-statement or nested logic after an
@@ -1434,5 +1611,42 @@ func ApplyCoupon(total float64, code string, member bool, items int) float64 {
                 "{src}"
             );
         }
+    }
+
+    #[test]
+    fn wave_c_go_unreachable_identical_branches_and_bool_literal_compare() {
+        let unreachable_src = "package p\n\nfunc f(x int) int {\n\treturn x\n\ty := x + 1\n\t_ = y\n}\n\nfunc withGoto(x int) int {\n\tif x < 0 {\n\t\tgoto done\n\t}\n\treturn x\ndone:\n\treturn 0\n\tdead := 1\n\t_ = dead\n}\n";
+        let hits: Vec<_> = findings(unreachable_src)
+            .into_iter()
+            .filter(|f| f.rule_id == "control/unreachable-code")
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].span.start_line, 5);
+        assert_eq!(hits[1].span.start_line, 16);
+
+        let identical_src = "package p\n\nfunc f(ok bool, x int) int {\n\tif ok {\n\t\ty := x * 2\n\t\treturn y\n\t} else {\n\t\ty := x * 2\n\t\treturn y\n\t}\n}\n\nfunc commented(ok bool, x int) int {\n\tif ok {\n\t\t// branch a\n\t\treturn x\n\t} else {\n\t\treturn x\n\t}\n}\n\nfunc emptyStmts(ok bool) {\n\tif ok {\n\t\t;\n\t} else {\n\t\t;\n\t}\n}\n";
+        let id_hits = rules(identical_src);
+        assert_eq!(
+            id_hits
+                .iter()
+                .filter(|r| *r == "control/identical-branches")
+                .count(),
+            1,
+            "{id_hits:?}"
+        );
+        assert!(!id_hits.contains(&"control/redundant-else".to_string()));
+
+        let dir = temp_repo("bool-cmp");
+        let cmp_src = "package p\n\ntype S struct{}\n\nfunc f(a, b int, c bool, anyVal any, x S) bool {\n\tif (a > b) == true {\n\t\treturn (a < b) == false\n\t}\n\tif (x == S{}) == true {\n\t\treturn(a > b) == true\n\t}\n\tif anyVal == true || true == true {\n\t\treturn c && (a > 0 || b > 0) == true\n\t}\n\treturn false != (a == b)\n}\n";
+        fs::write(dir.join("cmp.go"), cmp_src).unwrap();
+        let first = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(first.total_edits, 6, "{:?}", first.files);
+        assert_eq!(
+            fs::read_to_string(dir.join("cmp.go")).unwrap(),
+            "package p\n\ntype S struct{}\n\nfunc f(a, b int, c bool, anyVal any, x S) bool {\n\tif a > b {\n\t\treturn !(a < b)\n\t}\n\tif (x == S{}) {\n\t\treturn(a > b)\n\t}\n\tif anyVal == true || true == true {\n\t\treturn c && (a > 0 || b > 0)\n\t}\n\treturn a == b\n}\n"
+        );
+        let second = clean_repo(&dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(second.total_edits, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,10 @@
 use crate::lang::node_text;
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use crate::rules::{
-    empty_catch, has_descendant_kind, has_same_line_trailing_comment, is_fail_callee,
-    is_parroting_docstring, nesting_threshold, normalize_symbol_name, redundant_else,
+    bool_literal_compare, empty_catch, has_descendant_kind, has_same_line_trailing_comment,
+    identical_branches, is_fail_callee, is_parroting_docstring, nesting_threshold,
+    nodes_structurally_equal, normalize_symbol_name, redundant_else, unreachable_code,
+    would_merge_adjacent_token,
 };
 use std::collections::HashMap;
 use tree_sitter::Node;
@@ -24,27 +26,29 @@ pub fn check_ts(
 
     // Tree-sitter searches from the root for parents and siblings. Carry their
     // context so branches (including local functions) stay linear to inspect.
-    let mut stack = vec![(root, "", None)];
+    let mut stack: Vec<(Node<'_>, Option<Node<'_>>, Option<Node<'_>>)> = vec![(root, None, None)];
     let mut cursor = root.walk();
-    while let Some((node, parent_kind, previous)) = stack.pop() {
+    while let Some((node, parent, previous)) = stack.pop() {
         let kind = node.kind();
+        let parent_kind = parent.map_or("", |p| p.kind());
         match kind {
             "try_statement" => {
                 check_noop_try_catch(file, source, node, findings);
                 check_empty_catch(file, source, node, findings);
             }
             "if_statement" if parent_kind != "else_clause" => {
-                check_redundant_bool_if(file, source, node, findings);
-                // Only a statement list prevents dangling-else re-attachment or escaping a braceless outer statement.
-                if matches!(
-                    parent_kind,
-                    "statement_block" | "program" | "switch_case" | "switch_default"
-                ) {
-                    check_empty_else_block(file, source, node, findings);
-                    check_redundant_else(file, node, findings);
-                }
+                check_ts_if(file, source, node, parent_kind, findings);
             }
-            "statement_block" => check_single_use_return_temp(file, source, node, findings),
+            "statement_block" => {
+                check_single_use_return_temp(file, source, node, findings);
+                check_unreachable_code(file, node, findings);
+            }
+            "switch_case" | "switch_default" => {
+                check_unreachable_code(file, node, findings);
+            }
+            "binary_expression" => {
+                check_bool_literal_compare(file, source, node, parent, findings);
+            }
             _ if is_function(kind) => {
                 check_deep_nesting(file, source, node, findings);
                 if kind == "function_declaration" {
@@ -70,11 +74,32 @@ pub fn check_ts(
                 } else {
                     prev
                 };
-                stack.push((child, kind, anchor));
+                stack.push((child, Some(node), anchor));
             }
             prev = Some(child);
         }
         stack[first..].reverse();
+    }
+}
+
+fn check_ts_if(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent_kind: &str,
+    findings: &mut Vec<Finding>,
+) {
+    check_redundant_bool_if(file, source, node, findings);
+    let identical = check_identical_branches(file, source, node, findings);
+    // Only a statement list prevents dangling-else re-attachment or escaping a braceless outer statement.
+    if matches!(
+        parent_kind,
+        "statement_block" | "program" | "switch_case" | "switch_default"
+    ) {
+        check_empty_else_block(file, source, node, findings);
+        if !identical {
+            check_redundant_else(file, node, findings);
+        }
     }
 }
 
@@ -172,6 +197,244 @@ const EXIT_KINDS: &[&str] = &[
     "break_statement",
     "continue_statement",
 ];
+
+/// Declarations that are hoisted or compile-time only, plus empty `;` statements, so
+/// appearing after an exit in a block does not make them unreachable runtime code.
+const NON_EXECUTABLE_AFTER_EXIT: &[&str] = &[
+    "function_declaration",
+    "generator_function_declaration",
+    "function_signature",
+    "type_alias_declaration",
+    "interface_declaration",
+    "ambient_declaration",
+    "empty_statement",
+];
+
+/// Tier 2 Diagnostic: Report the first unreachable executable statement after an
+/// unconditional exit (`return`, `throw`, `break`, `continue`) in a block or switch clause.
+fn check_unreachable_code(file: &str, block: Node<'_>, findings: &mut Vec<Finding>) {
+    let value_id = (block.kind() == "switch_case")
+        .then(|| block.child_by_field_name("value").map(|v| v.id()))
+        .flatten();
+    let mut exited = false;
+    for stmt in named_statements(block) {
+        if value_id == Some(stmt.id()) {
+            continue;
+        }
+        if !exited {
+            exited = EXIT_KINDS.contains(&stmt.kind());
+            continue;
+        }
+        if NON_EXECUTABLE_AFTER_EXIT.contains(&stmt.kind())
+            || is_uninitialized_var_declaration(stmt)
+        {
+            continue;
+        }
+        findings.push(unreachable_code(file, stmt));
+        return;
+    }
+}
+
+/// Hoisted `var x;` / `var x: T;` declarations without any initializer have no runtime
+/// statement effect where they sit; initialized `var x = 1;` and `let`/`const` still do.
+fn is_uninitialized_var_declaration(stmt: Node<'_>) -> bool {
+    if stmt.kind() != "variable_declaration" {
+        return false;
+    }
+    let mut cursor = stmt.walk();
+    let mut found_declarator = false;
+    for child in stmt.named_children(&mut cursor) {
+        if child.kind() == "variable_declarator" {
+            found_declarator = true;
+            if child.child_by_field_name("value").is_some() {
+                return false;
+            }
+        }
+    }
+    found_declarator
+}
+
+/// Tier 2 Diagnostic: Report standalone two-way `if`/`else` whose branches execute identical code.
+fn check_identical_branches(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let (Some(cons), Some(alt_clause)) = (
+        node.child_by_field_name("consequence"),
+        node.child_by_field_name("alternative"),
+    ) else {
+        return false;
+    };
+    if alt_clause.kind() != "else_clause" {
+        return false;
+    }
+    let Some(alt_body) = named_statements(alt_clause).first().copied() else {
+        return false;
+    };
+    if alt_body.kind() == "if_statement" {
+        return false;
+    }
+    let cons_stmts = branch_statements(cons);
+    let alt_stmts = branch_statements(alt_body);
+    if cons_stmts.is_empty()
+        || cons_stmts.iter().all(|s| s.kind() == "empty_statement")
+        || !nodes_structurally_equal(&cons_stmts, &alt_stmts, source, &["comment"])
+        || has_any_comment(cons)
+        || has_any_comment(alt_clause)
+    {
+        return false;
+    }
+    findings.push(identical_branches(file, node));
+    true
+}
+
+fn bool_literal_value(node: Node<'_>) -> Option<bool> {
+    match unwrap_parens(node).kind() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// Tier 1 Safe: Simplify redundant comparisons of provably boolean expressions against
+/// `true` or `false` while preserving operator precedence.
+fn check_bool_literal_compare(
+    file: &str,
+    source: &str,
+    node: Node<'_>,
+    parent: Option<Node<'_>>,
+    findings: &mut Vec<Finding>,
+) {
+    if node.start_position().row != node.end_position().row {
+        return;
+    }
+    let Some(op) = node
+        .child_by_field_name("operator")
+        .map(|o| node_text(o, source))
+    else {
+        return;
+    };
+    if !matches!(op, "===" | "!==" | "==" | "!=") {
+        return;
+    }
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left"),
+        node.child_by_field_name("right"),
+    ) else {
+        return;
+    };
+    let (other, lit_val) = match (bool_literal_value(left), bool_literal_value(right)) {
+        (Some(v), None) => (right, v),
+        (None, Some(v)) => (left, v),
+        (Some(_), Some(_)) | (None, None) => return,
+    };
+    let inner = unwrap_parens(other);
+    if !is_guaranteed_bool_expr(inner, source) || has_any_comment(node) {
+        return;
+    }
+
+    let keep_positive = matches!((op, lit_val), ("===" | "==", true) | ("!==" | "!=", false));
+    let inner_text = node_text(inner, source).trim();
+    let parent_kind = parent.map_or("", |p| p.kind());
+    let mut replacement = format_ts_bool_replacement(
+        inner,
+        inner_text,
+        keep_positive,
+        parent,
+        parent_kind,
+        source,
+    );
+    if would_merge_adjacent_token(source, node, &replacement) {
+        replacement = format!("({replacement})");
+    }
+    findings.push(bool_literal_compare(
+        file,
+        node,
+        replacement,
+        "The compared expression is already a guaranteed boolean; comparing it to `true` or `false` is redundant.",
+    ));
+}
+
+fn format_ts_bool_replacement(
+    inner: Node<'_>,
+    inner_text: &str,
+    keep_positive: bool,
+    parent: Option<Node<'_>>,
+    parent_kind: &str,
+    source: &str,
+) -> String {
+    if keep_positive {
+        let can_omit_parens = matches!(inner.kind(), "true" | "false")
+            || parent_kind == "parenthesized_expression"
+            || (!has_unparenthesized_in_operator(inner, source)
+                && (matches!(
+                    parent_kind,
+                    "return_statement"
+                        | "variable_declarator"
+                        | "assignment_expression"
+                        | "arguments"
+                ) || (parent_kind == "expression_statement"
+                    && !starts_with_unsafe_expr_stmt_token(inner_text))));
+        return if can_omit_parens {
+            inner_text.to_string()
+        } else {
+            format!("({inner_text})")
+        };
+    }
+    let needs_outer_parens = matches!(
+        parent_kind,
+        "member_expression" | "call_expression" | "subscript_expression"
+    ) || parent.is_some_and(|p| {
+        p.kind() == "binary_expression"
+            && p.child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, source) == "**")
+    });
+    if needs_outer_parens {
+        format!("(!({inner_text}))")
+    } else {
+        format!("!({inner_text})")
+    }
+}
+
+/// True when `root` contains a binary `in` operator outside parenthesized expressions,
+/// blocks, and nested functions (so unwrapping parens inside a `for (...)` initializer
+/// would trigger JS's `[~In]` parse restriction).
+fn has_unparenthesized_in_operator(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if kind == "parenthesized_expression" || kind == "statement_block" || is_function(kind) {
+            continue;
+        }
+        if kind == "binary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, source) == "in")
+        {
+            return true;
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+/// True when an `expression_statement` starting directly with `text` would be parsed as a
+/// block, declaration, or `let [` statement instead of an expression.
+fn starts_with_unsafe_expr_stmt_token(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    let is_ident_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    ["function", "async", "class", "let"].iter().any(|kw| {
+        trimmed
+            .strip_prefix(kw)
+            .is_some_and(|rest| !rest.chars().next().is_some_and(is_ident_char))
+    })
+}
 
 /// A lone nested construct still earns a flatter `else`; any other single statement
 /// reads as a symmetric two-way branch and is left alone.
@@ -789,9 +1052,9 @@ fn is_guaranteed_bool_expr(root: Node<'_>, source: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::analyze_source_snippet;
     use crate::lang::parse_source;
     use crate::model::Language;
+    use crate::{analyze_source_snippet, clean_source_snippet};
 
     #[test]
     fn only_thin_forwarding_wrappers_are_reported() {
@@ -893,6 +1156,184 @@ mod tests {
             "  if (!x) return; else for (const v of xs) { run(v); }",
         ] {
             assert_eq!(count(&wrap(kept), "control/redundant-else"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn unreachable_code_flags_once_per_tail_and_skips_hoisted_declarations() {
+        for (src, expected) in [
+            (
+                "export function f(x: number) {\n  return x;\n  const a = 1;\n  const b = 2;\n}\n",
+                1,
+            ),
+            (
+                "export function f(x: number) {\n  throw new Error('boom');\n  console.log(x);\n}\n",
+                1,
+            ),
+            (
+                "export function f(xs: number[]) {\n  for (const x of xs) {\n    if (x > 0) {\n      break;\n      log(x);\n    }\n    continue;\n    log(x);\n  }\n}\n",
+                2,
+            ),
+            (
+                "export function f(x: number) {\n  switch (x) {\n    case 1:\n      return 10;\n      log(x);\n    case 2:\n      break;\n    default:\n      throw new Error('x');\n      cleanup();\n  }\n}\n",
+                2,
+            ),
+            // Hoisted function followed by an actual executable statement still flags the dead statement.
+            (
+                "export function f() {\n  return helper();\n  function helper() { return 1; }\n  const dead = 2;\n}\n",
+                1,
+            ),
+            // Hoisted declarations and empty statements are skipped.
+            (
+                "export function f() {\n  return helper();\n  function helper() { return 1; }\n  function* gen() { yield 1; }\n  type T = number;\n  interface I { a: number; }\n  declare const ext: number;\n  var hoisted: number;\n  ;\n}\n",
+                0,
+            ),
+            // Initialized `var` and uninitialized `let` are still unreachable.
+            ("export function f() {\n  return 1;\n  var x = 1;\n}\n", 1),
+            (
+                "export function f() {\n  return 1;\n  var a, b = 1;\n}\n",
+                1,
+            ),
+            (
+                "export function f() {\n  return 1;\n  let x: number;\n}\n",
+                1,
+            ),
+            // Switch case with only a value and a clean exit is not flagged.
+            (
+                "export function f(x: number) {\n  switch (x) {\n    case 1:\n      return 1;\n    default:\n      return 2;\n  }\n}\n",
+                0,
+            ),
+        ] {
+            assert_eq!(count(src, "control/unreachable-code"), expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn identical_branches_skips_chains_comments_and_suppresses_redundant_else() {
+        for flagged in [
+            "export function f(vip: boolean, price: number) {\n  if (vip) {\n    return price * 0.9;\n  } else {\n    return price * 0.9;\n  }\n}\n",
+            "export function f(ok: boolean, x: number) {\n  if (ok) {\n    const y = x + 1;\n    return y;\n  } else {\n    const y = x + 1;\n    return y;\n  }\n}\n",
+            "export function f(ok: boolean) {\n  if (ok) return 1; else return 1;\n}\n",
+            "export function f(ok: boolean) {\n  if (ok) {\n    return true;\n  } else {\n    return true;\n  }\n}\n",
+        ] {
+            assert_eq!(count(flagged, "control/identical-branches"), 1, "{flagged}");
+            assert_eq!(count(flagged, "control/redundant-else"), 0, "{flagged}");
+        }
+        for kept in [
+            // Different code.
+            "export function f(vip: boolean, price: number) {\n  if (vip) {\n    return price * 0.8;\n  } else {\n    return price * 0.9;\n  }\n}\n",
+            // `else if` chain head and member are skipped.
+            "export function f(a: boolean, b: boolean) {\n  if (a) {\n    return 1;\n  } else if (b) {\n    return 1;\n  } else {\n    return 1;\n  }\n}\n",
+            // Commented branches are preserved.
+            "export function f(ok: boolean) {\n  if (ok) {\n    // primary path\n    return 1;\n  } else {\n    return 1;\n  }\n}\n",
+            "export function f(ok: boolean) {\n  if (ok) {\n    return 1;\n  } else {\n    // fallback path\n    return 1;\n  }\n}\n",
+            // Empty branches belong to `syntax/empty-block`, not identical branches.
+            "export function f(ok: boolean) {\n  if (ok) {\n  } else {\n  }\n}\n",
+            "export function f(ok: boolean) {\n  if (ok) ; else ;\n}\n",
+            // ASI splits `return\n 1` into `return;` + `1`, structurally distinct from `return 1`.
+            "export function f(cond: boolean) {\n  if (cond) {\n    const f = () => { return\n 1 };\n  } else {\n    const f = () => { return 1 };\n  }\n}\n",
+        ] {
+            assert_eq!(count(kept, "control/identical-branches"), 0, "{kept}");
+        }
+    }
+
+    #[test]
+    fn bool_literal_compare_rewrites_safely_and_is_idempotent() {
+        for (before, expected_after) in [
+            (
+                "export function isAdult(age: number): boolean {\n  return (age >= 18) === true;\n}\n",
+                "export function isAdult(age: number): boolean {\n  return age >= 18;\n}\n",
+            ),
+            (
+                "export function isMinor(age: number): boolean {\n  return (age >= 18) === false;\n}\n",
+                "export function isMinor(age: number): boolean {\n  return !(age >= 18);\n}\n",
+            ),
+            (
+                "export function check(a: number, b: number): boolean {\n  return true !== (a < b);\n}\n",
+                "export function check(a: number, b: number): boolean {\n  return !(a < b);\n}\n",
+            ),
+            (
+                "export function check(a: number, b: number): boolean {\n  return false !== (a === b);\n}\n",
+                "export function check(a: number, b: number): boolean {\n  return a === b;\n}\n",
+            ),
+            (
+                "export function check(x: unknown): boolean {\n  return (!x) == true;\n}\n",
+                "export function check(x: unknown): boolean {\n  return !x;\n}\n",
+            ),
+            // Precedence preservation inside `&&`.
+            (
+                "export function check(c: boolean, a: number, b: number): boolean {\n  return c && (a > 0 || b > 0) === true;\n}\n",
+                "export function check(c: boolean, a: number, b: number): boolean {\n  return c && (a > 0 || b > 0);\n}\n",
+            ),
+            (
+                "export function check(c: boolean, a: number, b: number): boolean {\n  return c && (a > 0 || b > 0) === false;\n}\n",
+                "export function check(c: boolean, a: number, b: number): boolean {\n  return c && !(a > 0 || b > 0);\n}\n",
+            ),
+            // Nested comparisons converge cleanly across passes.
+            (
+                "export function check(a: number, b: number): boolean {\n  return ((a > b) === true) === false;\n}\n",
+                "export function check(a: number, b: number): boolean {\n  return !(a > b);\n}\n",
+            ),
+            // Token-merging guard keeps parens when adjacent to a keyword like `return`.
+            (
+                "export function check(a: number, b: number): boolean {\n  return(a > b) === true;\n}\n",
+                "export function check(a: number, b: number): boolean {\n  return(a > b);\n}\n",
+            ),
+            // `for`-loop `[~In]` restriction keeps parens around unparenthesized `in`.
+            (
+                "export function check(obj: object) {\n  for (let x = ('a' in obj) === true; x; x = false) {}\n}\n",
+                "export function check(obj: object) {\n  for (let x = ('a' in obj); x; x = false) {}\n}\n",
+            ),
+            (
+                "export function check(obj: object) {\n  let x = false;\n  for (x = ('a' in obj) === true; x; x = false) {}\n}\n",
+                "export function check(obj: object) {\n  let x = false;\n  for (x = ('a' in obj); x; x = false) {}\n}\n",
+            ),
+            // `expression_statement` leading keywords/braces keep outer parens.
+            (
+                "(function() {} instanceof Function) === true;\n",
+                "(function() {} instanceof Function);\n",
+            ),
+            (
+                "(async function() {} instanceof Function) === true;\n",
+                "(async function() {} instanceof Function);\n",
+            ),
+            (
+                "(class {} instanceof Function) === true;\n",
+                "(class {} instanceof Function);\n",
+            ),
+            ("(let[0] > 1) === true;\n", "(let[0] > 1);\n"),
+        ] {
+            let res = clean_source_snippet("src/app.ts", before, Language::TypeScript).unwrap();
+            assert!(
+                res.findings
+                    .iter()
+                    .any(|f| f.rule_id == "expr/bool-literal-compare"),
+                "expected finding for:\n{before}"
+            );
+            assert_eq!(res.cleaned, expected_after, "before:\n{before}");
+            let second =
+                clean_source_snippet("src/app.ts", &res.cleaned, Language::TypeScript).unwrap();
+            assert_eq!(second.cleaned, expected_after, "not idempotent:\n{before}");
+            assert_eq!(
+                count(&res.cleaned, "expr/bool-literal-compare"),
+                0,
+                "remaining finding after clean:\n{}",
+                res.cleaned
+            );
+        }
+
+        // Negative controls: non-provable bools, literal-vs-literal, comments, multiline.
+        for kept in [
+            "export function f(x: any) {\n  return x === true;\n}\n",
+            "export function f(x: boolean) {\n  return x === false;\n}\n",
+            "export function f() {\n  return true === true;\n}\n",
+            "export function f() {\n  return false === false;\n}\n",
+            "export function f(x: number) {\n  return isValid(x) === true;\n}\n",
+            "export function f(a: any, b: any) {\n  return (a || b) === true;\n}\n",
+            "export function f(a: number, b: number) {\n  return (a > b) /* keep */ === true;\n}\n",
+            "export function f(a: number, b: number) {\n  return (\n    a > b\n  ) === true;\n}\n",
+        ] {
+            assert_eq!(count(kept, "expr/bool-literal-compare"), 0, "{kept}");
         }
     }
 }

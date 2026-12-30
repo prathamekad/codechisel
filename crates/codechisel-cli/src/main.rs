@@ -528,12 +528,16 @@ fn print_rule_explanation(rule: &KnownRule) {
     println!(
         "  On that line itself, use codechisel-ignore instead of codechisel-ignore-next-line."
     );
-    println!("  // codechisel-ignore-next-line {} -- <reason>", rule.id);
-    if rule.languages.contains(&"python") {
-        println!(
-            "  # codechisel-ignore-next-line {} -- <reason>  (Python)",
-            rule.id
-        );
+    if rule.languages == ["python"] {
+        println!("  # codechisel-ignore-next-line {} -- <reason>", rule.id);
+    } else {
+        println!("  // codechisel-ignore-next-line {} -- <reason>", rule.id);
+        if rule.languages.contains(&"python") {
+            println!(
+                "  # codechisel-ignore-next-line {} -- <reason>  (Python)",
+                rule.id
+            );
+        }
     }
 }
 
