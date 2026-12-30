@@ -93,6 +93,7 @@ pub fn scan_repo_with_config(
                 parse_errors: 0,
                 parse_error_span: None,
                 findings: Vec::new(),
+                suppression_warnings: Vec::new(),
             });
             continue;
         };
@@ -107,6 +108,7 @@ pub fn scan_repo_with_config(
                 parse_errors: parsed.parse_errors,
                 parse_error_span: parsed.first_error,
                 findings: Vec::new(),
+                suppression_warnings: Vec::new(),
             });
             continue;
         }
@@ -119,9 +121,12 @@ pub fn scan_repo_with_config(
             &existing_utils,
             &options,
         );
+        let mut suppression_warnings =
+            rules::collect_suppression_warnings(&source, parsed.tree.root_node(), target.language);
         config.apply_rule_modes(&mut findings);
         if let Some(ref changed_lines) = target.changed_lines {
             findings.retain(|f| f.span.overlaps_lines(changed_lines));
+            suppression_warnings.retain(|w| w.span.overlaps_lines(changed_lines));
         }
 
         for f in &findings {
@@ -140,6 +145,7 @@ pub fn scan_repo_with_config(
             parse_errors: 0,
             parse_error_span: None,
             findings,
+            suppression_warnings,
         });
     }
 

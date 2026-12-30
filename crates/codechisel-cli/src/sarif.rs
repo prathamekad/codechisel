@@ -164,11 +164,23 @@ pub fn build_sarif(report: &ScanReport, root: &Path) -> SarifLog {
             notifications.push(skipped_notification(file, root));
             continue;
         }
-        if file.findings.is_empty() {
+        if file.findings.is_empty() && file.suppression_warnings.is_empty() {
             continue;
         }
         let uri = artifact_uri(&file.path);
         let source = fs::read_to_string(root.join(&file.path)).ok();
+        for warning in &file.suppression_warnings {
+            notifications.push(Notification {
+                level: "warning",
+                message: Message::text(warning.message.clone()),
+                locations: vec![Location {
+                    physical_location: PhysicalLocation {
+                        artifact_location: ArtifactLocation { uri: uri.clone() },
+                        region: Some(region(&warning.span, source.as_deref())),
+                    },
+                }],
+            });
+        }
         for finding in &file.findings {
             results.push(SarifResult {
                 rule_id: finding.rule_id.clone(),
@@ -199,7 +211,7 @@ pub fn build_sarif(report: &ScanReport, root: &Path) -> SarifLog {
                 },
             },
             invocations: vec![Invocation {
-                execution_successful: notifications.is_empty(),
+                execution_successful: !notifications.iter().any(|n| n.level == "error"),
                 tool_execution_notifications: notifications,
             }],
             column_kind: "utf16CodeUnits",
@@ -448,6 +460,7 @@ mod tests {
                     rationale: "Custom rationale".to_string(),
                     edit: None,
                 }],
+                suppression_warnings: Vec::new(),
             }],
         };
 

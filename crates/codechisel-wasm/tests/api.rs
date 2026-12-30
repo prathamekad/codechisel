@@ -116,6 +116,15 @@ fn inline_suppressions_apply_in_scan_and_clean() {
     assert_eq!(scan["parse_errors"], 0);
     assert_eq!(scan["total_findings"], 0);
     assert_eq!(scan["safe_fixable"], 0);
+    assert!(scan.get("suppression_warnings").is_none());
+
+    let warned = "// codechisel-ignore-next-line typo/rule\nexport const x = 1;\n";
+    let scan_warn = parse(scan_json("warn.ts", warned));
+    assert_eq!(scan_warn["total_findings"], 0);
+    assert_eq!(
+        scan_warn["suppression_warnings"][0]["unknown_tokens"][0],
+        "typo/rule"
+    );
 
     let clean = parse(clean_json("guard.ts", suppressed));
     assert_eq!(clean["parse_errors"], 0);

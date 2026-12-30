@@ -128,13 +128,18 @@ codechisel stats --html --open
 codechisel explain                       # list every rule
 codechisel explain expr/redundant-bool   # one rule
 codechisel explain expr/redundant-bool --format json   # the same, for tooling
+
+# 6. Scaffold and validate .codechisel.toml
+codechisel init                          # generate starter .codechisel.toml (--dry-run, --force)
+codechisel check-config                  # validate config and print effective settings
+codechisel check-config --format json
 ```
 
 ---
 
 ## Configuration (`.codechisel.toml`)
 
-`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). The MCP tools and `codechisel hook` read it from the root they scan. Without the file, nothing changes. Every key is optional:
+`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). The MCP tools and `codechisel hook` read it from the root they scan. Without the file, nothing changes. Run `codechisel init` to scaffold a starter `.codechisel.toml`, and `codechisel check-config` to validate it in CI. Every key is optional:
 
 ```toml
 # Globs relative to --root, excluded in addition to .gitignore. A matching directory
@@ -178,7 +183,7 @@ function step(state: State) {
 - With no rule ID, every rule is suppressed. To narrow it, list one or more IDs separated by commas or spaces. `--` or `—` starts a rationale.
 - Stacked `codechisel-ignore-next-line` comments all apply to the same line, and they still reach it when stacked above another tool directive such as `eslint-disable-next-line`. On annotated Java and Kotlin methods, the directive also works on the method header below the annotation. Above Rust `#[...]` attributes, Python, TypeScript, or JVM `@...` decorators and annotations, or Go `//go:` directives, they also reach the declaration that follows. In Python, suppressing `docs/parroting-docstring` on or above the `def` line covers its docstring.
 
-**Safety:** directives are read only from parsed comments, never from string literals or `///` and `/** */` doc comments. An unknown rule ID suppresses nothing; it never widens to all rules. `clean` never deletes a suppression comment, and emoji stripping never changes a comment in a way that would turn it into one.
+**Safety:** directives are read only from parsed comments, never from string literals or `///` and `/** */` doc comments. An unknown or malformed rule token (such as a typo or a missing `--` before an inline note) still fails closed—it suppresses nothing and never widens to all rules—and emits non-blocking `suppression_warnings` in CLI text/JSON, MCP `scan_slop`, SARIF warning notifications, and WASM `scan_json`. `clean` never deletes a suppression comment, and emoji stripping never changes a comment in a way that would turn it into one.
 
 ---
 

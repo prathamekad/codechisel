@@ -635,6 +635,32 @@ fn known_rules_emit_rich_descriptions_and_markdown_help() {
 }
 
 #[test]
+fn invalid_suppression_emits_warning_notification_with_execution_successful() {
+    let repo = TempRepo::new("suppression-warn");
+    repo.write(
+        "src/app.ts",
+        "// codechisel-ignore-next-line typo/rule\nexport const ok = 1;\n",
+    );
+    let out = scan(repo.path(), &["--all"]);
+    assert!(out.status.success());
+    let log = sarif(&out);
+    let invocation = &run(&log)["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], true);
+    let notes = invocation["toolExecutionNotifications"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0]["level"], "warning");
+    assert!(
+        notes[0]["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("typo/rule")
+    );
+    let region = &notes[0]["locations"][0]["physicalLocation"]["region"];
+    assert_eq!(region["startLine"], 1);
+    assert_eq!(region["startColumn"], 1);
+}
+
+#[test]
 fn sarif_is_rejected_where_it_does_not_apply() {
     for command in ["clean", "conventions"] {
         let out = Command::new(env!("CARGO_BIN_EXE_codechisel"))

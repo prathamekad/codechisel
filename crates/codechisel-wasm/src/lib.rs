@@ -9,7 +9,7 @@ mod libc_shim;
 
 use codechisel_core::lang::parse_source;
 use codechisel_core::model::{Finding, Language, Tier};
-use codechisel_core::rules::analyze_tree;
+use codechisel_core::rules::{analyze_tree, collect_suppression_warnings};
 use codechisel_core::{TOOL_VERSION, clean_source_snippet};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -35,10 +35,13 @@ pub fn engine_version() -> String {
 pub fn scan_json(language: &str, source: &str) -> Result<String, String> {
     let (file, language) = resolve_language(language)?;
     let parsed = parse_source(source, language).map_err(|err| err.to_string())?;
-    let findings = if parsed.parse_errors > 0 {
-        Vec::new()
+    let (findings, suppression_warnings) = if parsed.parse_errors > 0 {
+        (Vec::new(), Vec::new())
     } else {
-        analyze_tree(&file, source, &parsed.tree, language, &[])
+        (
+            analyze_tree(&file, source, &parsed.tree, language, &[]),
+            collect_suppression_warnings(source, parsed.tree.root_node(), language),
+        )
     };
     let mut report = summary(language, &findings);
     report.insert("path".into(), json!(file));
@@ -49,6 +52,9 @@ pub fn scan_json(language: &str, source: &str) -> Result<String, String> {
         report.insert("parse_error_span".into(), json!(err_span));
     }
     report.insert("findings".into(), json!(findings));
+    if !suppression_warnings.is_empty() {
+        report.insert("suppression_warnings".into(), json!(suppression_warnings));
+    }
     Ok(Value::Object(report).to_string())
 }
 

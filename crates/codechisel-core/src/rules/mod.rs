@@ -8,6 +8,8 @@ pub mod rust_rules;
 pub mod suppressions;
 pub mod ts_rules;
 
+pub use suppressions::collect_suppression_warnings;
+
 use crate::lang::{adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use std::borrow::Cow;

@@ -826,3 +826,234 @@ fn cli_clean_rule_filter_applies_only_selected_tier1_rules_and_respects_config()
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_init_and_check_config_round_trip_and_reject_invalid_configs() {
+    let dir = std::env::temp_dir().join(format!("codechisel-cli-init-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(dir.join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+    // Missing config: check-config succeeds and reports defaults.
+    let defaults = Command::new(bin_path())
+        .args(["check-config", "--root", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(defaults.status.success());
+    assert!(
+        String::from_utf8(defaults.stdout)
+            .unwrap()
+            .contains("built-in defaults")
+    );
+
+    // Dry-run init prints valid TOML without creating .codechisel.toml.
+    let dry = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap(), "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8(dry.stdout).unwrap();
+    assert!(dry_out.contains("deep_nesting = 4"));
+    assert!(dry_out.contains("cargo test"));
+    assert!(!dir.join(".codechisel.toml").exists());
+
+    // Write .codechisel.toml, refuse overwrite without --force, succeed with --force.
+    let init = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(dir.join(".codechisel.toml").exists());
+
+    let refuse = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(refuse.status.code(), Some(1));
+    assert!(
+        String::from_utf8(refuse.stderr)
+            .unwrap()
+            .contains("already exists")
+    );
+
+    let forced = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+
+    // check-config --format json validates the generated file cleanly.
+    let checked = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--root",
+            dir.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(checked.status.success());
+    let parsed: Value = serde_json::from_slice(&checked.stdout).unwrap();
+    assert!(parsed["path"].as_str().is_some());
+    assert_eq!(parsed["config"]["thresholds"]["deep_nesting"], 4);
+
+    // Invalid config exits 1 with empty stdout and clear stderr diagnostic.
+    std::fs::write(
+        dir.join(".codechisel.toml"),
+        "[rules]\n\"typo/rule\" = \"off\"\n",
+    )
+    .unwrap();
+    let invalid = Command::new(bin_path())
+        .args(["check-config", "--root", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        String::from_utf8(invalid.stderr)
+            .unwrap()
+            .contains("unknown rule ID")
+    );
+
+    // `init --force` recovers cleanly over an invalid `.codechisel.toml`.
+    let recovered = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert!(recovered.status.success());
+
+    // Explicit `--config` succeeds on valid file and exits 1 on missing file.
+    let explicit_cfg = dir.join("custom.toml");
+    std::fs::write(&explicit_cfg, "[thresholds]\ndeep_nesting = 5\n").unwrap();
+    let explicit_ok = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--root",
+            dir.to_str().unwrap(),
+            "--config",
+            explicit_cfg.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(explicit_ok.status.success());
+    let explicit_missing = Command::new(bin_path())
+        .args([
+            "check-config",
+            "--root",
+            dir.to_str().unwrap(),
+            "--config",
+            dir.join("missing.toml").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(explicit_missing.status.code(), Some(1));
+
+    // Missing root and regular-file root fail closed on both check-config and init.
+    let missing_root = dir.join("no-such-dir");
+    let bad_root = Command::new(bin_path())
+        .args(["check-config", "--root", missing_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(bad_root.status.code(), Some(1));
+
+    let file_as_root = dir.join("Cargo.toml");
+    let file_root_check = Command::new(bin_path())
+        .args(["check-config", "--root", file_as_root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(file_root_check.status.code(), Some(1));
+    let file_root_init = Command::new(bin_path())
+        .args([
+            "init",
+            "--root",
+            file_as_root.to_str().unwrap(),
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(file_root_init.status.code(), Some(1));
+
+    // Directory named `.codechisel.toml` is refused even with --force.
+    std::fs::remove_file(dir.join(".codechisel.toml")).unwrap();
+    std::fs::create_dir(dir.join(".codechisel.toml")).unwrap();
+    let dir_target = Command::new(bin_path())
+        .args(["init", "--root", dir.to_str().unwrap(), "--force"])
+        .output()
+        .unwrap();
+    assert_eq!(dir_target.status.code(), Some(1));
+    assert!(
+        String::from_utf8(dir_target.stderr)
+            .unwrap()
+            .contains("non-regular file")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_scan_surfaces_invalid_suppression_warnings_in_text_and_json() {
+    let dir = std::env::temp_dir().join(format!(
+        "codechisel-cli-suppression-warn-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.ts"),
+        "// codechisel-ignore-next-line typo/rule\nexport const ok = 1;\n",
+    )
+    .unwrap();
+
+    let text = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            dir.to_str().unwrap(),
+            "--all",
+            "--fail-on-findings",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        text.status.success(),
+        "suppression warnings must not trigger --fail-on-findings; status={:?}",
+        text.status.code()
+    );
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("[WARNING]") && stdout.contains("typo/rule"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("1 suppression warning(s)"), "{stdout}");
+
+    let json = Command::new(bin_path())
+        .args([
+            "scan",
+            "--root",
+            dir.to_str().unwrap(),
+            "--all",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["total_findings"], 0);
+    let warnings = report["files"][0]["suppression_warnings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0]["unknown_tokens"],
+        serde_json::json!(["typo/rule"])
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

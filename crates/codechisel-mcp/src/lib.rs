@@ -329,7 +329,7 @@ fn handle_tools_list(allow_exec: bool) -> Value {
                         "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Explicit files or directories inside root (infers scope='paths' if scope is omitted)." },
                         "tier": { "type": "string", "enum": ["safe", "diagnostic"], "description": "Optional filter to report only Tier 1 ('safe') or Tier 2 ('diagnostic') findings." },
                         "rules": { "type": "array", "items": { "type": "string", "enum": &known_rule_ids }, "minItems": 1, "description": "Optional list of rule IDs to include (e.g. ['expr/redundant-bool'])." },
-                        "include_clean_files": { "type": "boolean", "default": false, "description": "When false (default), omits scanned files with zero reported findings from `files` to keep responses compact while keeping `files_scanned` exact." }
+                        "include_clean_files": { "type": "boolean", "default": false, "description": "When false (default), omits scanned files with zero reported findings and no suppression warnings from `files` to keep responses compact while keeping `files_scanned` exact." }
                     }
                 }
             },

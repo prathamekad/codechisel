@@ -4,7 +4,10 @@ mod sarif;
 mod stats;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use codechisel_core::config::{ChiselConfig, load_config};
+use codechisel_core::config::{
+    ChiselConfig, LoadedConfig, load_config, load_config_with_source, plan_starter_config,
+    write_starter_config,
+};
 use codechisel_core::history::{RunSource, record_clean};
 use codechisel_core::model::{
     CleanReport, FileStatus, RepoConventions, ScanReport, ScanScope, Severity, Tier,
@@ -87,6 +90,29 @@ enum Commands {
     Explain {
         /// Rule ID to explain (e.g. `expr/redundant-bool`). Omit to list every rule.
         rule_id: Option<String>,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Generate a starter `.codechisel.toml` tailored to this repository.
+    Init {
+        /// Repository root directory.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Overwrite an existing `.codechisel.toml` (refuses symlinks even with --force).
+        #[arg(long)]
+        force: bool,
+        /// Print the generated `.codechisel.toml` to stdout without writing a file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Validate `.codechisel.toml` (or --config) and print the resolved policy.
+    CheckConfig {
+        /// Repository root directory.
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        /// Config file to validate instead of `<root>/.codechisel.toml`.
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
@@ -325,6 +351,16 @@ fn main() -> ExitCode {
             }
         },
         Commands::Explain { rule_id, format } => run_explain(rule_id.as_deref(), format),
+        Commands::Init {
+            root,
+            force,
+            dry_run,
+        } => run_init(&root, force, dry_run),
+        Commands::CheckConfig {
+            root,
+            config,
+            format,
+        } => run_check_config(&root, config.as_deref(), format),
         Commands::Mcp {
             root,
             allow_exec,
@@ -501,40 +537,124 @@ fn print_rule_explanation(rule: &KnownRule) {
     }
 }
 
+fn run_init(root: &Path, force: bool, dry_run: bool) -> ExitCode {
+    if dry_run {
+        return match plan_starter_config(root) {
+            Ok(plan) => {
+                print!("{}", plan.toml);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match write_starter_config(root, force) {
+        Ok(plan) => {
+            let action = if plan.existed { "Updated" } else { "Created" };
+            println!("{action} {}", plan.config_path.display());
+            if !plan.detected_languages.is_empty() {
+                println!("  Languages: {}", plan.detected_languages.join(", "));
+            }
+            println!(
+                "  Sampled {} file(s); indexed {} shared utility symbol(s).",
+                plan.files_sampled, plan.utilities_indexed
+            );
+            if let Some(ref cmd) = plan.suggested_verify {
+                println!("  Suggested verify command: codechisel clean --apply --verify \"{cmd}\"");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_check_config(root: &Path, explicit: Option<&Path>, format: OutputFormat) -> ExitCode {
+    let loaded = match load_config_with_source(root, explicit) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&loaded).unwrap());
+        }
+        OutputFormat::Text => print_loaded_config(&loaded),
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_loaded_config(loaded: &LoadedConfig) {
+    match &loaded.path {
+        Some(path) => println!("Config: {} (valid)", path.display()),
+        None => println!("Config: built-in defaults (no .codechisel.toml found)"),
+    }
+    let cfg = &loaded.config;
+    println!(
+        "  Thresholds: deep_nesting={}, max_clean_passes={}",
+        cfg.thresholds.deep_nesting, cfg.thresholds.max_clean_passes
+    );
+    println!("  Verify timeout: {}s", cfg.verify_timeout().as_secs());
+    println!(
+        "  Utility dirs ({}): {}",
+        cfg.profile.utility_dirs.len(),
+        cfg.profile.utility_dirs.join(", ")
+    );
+    if cfg.ignore.is_empty() {
+        println!("  Ignore globs: (none)");
+    } else {
+        println!("  Ignore globs: {}", cfg.ignore.join(", "));
+    }
+    if cfg.rules.is_empty() {
+        println!("  Rule overrides: (none)");
+    } else {
+        let overrides = cfg
+            .rules
+            .iter()
+            .map(|(id, mode)| format!("{id}={}", mode.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  Rule overrides: {overrides}");
+    }
+}
+
 fn print_scan_report(report: &ScanReport) {
     println!(
         "codechisel v{} | scope: {} | scanned: {} | skipped: {}",
         report.tool_version, report.scope, report.files_scanned, report.files_skipped
     );
 
-    if report.total_findings == 0 && report.files_skipped == 0 {
+    let total_warnings: usize = report
+        .files
+        .iter()
+        .map(|f| f.suppression_warnings.len())
+        .sum();
+    if report.total_findings == 0 && report.files_skipped == 0 && total_warnings == 0 {
         println!("No findings.");
         return;
     }
 
     for file in &report.files {
         if file.status != FileStatus::Scanned {
-            if let Some(ref err_span) = file.parse_error_span {
-                println!(
-                    "\n{} [SKIPPED: {:?}, parse_errors={}, first at line {}, col {}]",
-                    file.path,
-                    file.status,
-                    file.parse_errors,
-                    err_span.start_line,
-                    err_span.start_col
-                );
-            } else {
-                println!(
-                    "\n{} [SKIPPED: {:?}, parse_errors={}]",
-                    file.path, file.status, file.parse_errors
-                );
-            }
+            print_skipped_file(file);
             continue;
         }
-        if file.findings.is_empty() {
+        if file.findings.is_empty() && file.suppression_warnings.is_empty() {
             continue;
         }
         println!("\n{}", file.path);
+        for w in &file.suppression_warnings {
+            println!(
+                "  {}:{} [WARNING] {}",
+                w.span.start_line, w.span.start_col, w.message
+            );
+        }
         for f in &file.findings {
             let tier_tag = match f.tier {
                 Tier::Safe => "SAFE-FIX",
@@ -547,39 +667,58 @@ fn print_scan_report(report: &ScanReport) {
         }
     }
 
+    let mut summary = format!(
+        "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic)",
+        report.total_findings, report.safe_fixable, report.diagnostics
+    );
     if report.files_skipped > 0 {
-        println!(
-            "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic); {} file(s) skipped.",
-            report.total_findings, report.safe_fixable, report.diagnostics, report.files_skipped
-        );
-    } else {
-        println!(
-            "\nSummary: {} finding(s) ({} safe auto-fixable, {} diagnostic).",
-            report.total_findings, report.safe_fixable, report.diagnostics
-        );
+        summary.push_str(&format!("; {} file(s) skipped", report.files_skipped));
     }
+    if total_warnings > 0 {
+        summary.push_str(&format!("; {total_warnings} suppression warning(s)"));
+    }
+    summary.push('.');
+    println!("{summary}");
     if report.total_findings > 0 {
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for file in &report.files {
-            for f in &file.findings {
-                *counts.entry(f.rule_id.as_str()).or_insert(0) += 1;
-            }
-        }
-        if counts.len() > 1 {
-            let mut sorted: Vec<(&str, usize)> = counts.into_iter().collect();
-            sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-            let breakdown = sorted
-                .into_iter()
-                .map(|(rule, count)| format!("{rule} ({count})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("Rules: {breakdown}");
-        }
+        print_rule_breakdown(report);
     }
     if report.safe_fixable > 0 {
         println!(
             "Run `codechisel clean` to preview safe AST edits, or `codechisel clean --apply` to write them."
         );
+    }
+}
+
+fn print_skipped_file(file: &codechisel_core::model::FileReport) {
+    if let Some(ref err_span) = file.parse_error_span {
+        println!(
+            "\n{} [SKIPPED: {:?}, parse_errors={}, first at line {}, col {}]",
+            file.path, file.status, file.parse_errors, err_span.start_line, err_span.start_col
+        );
+    } else {
+        println!(
+            "\n{} [SKIPPED: {:?}, parse_errors={}]",
+            file.path, file.status, file.parse_errors
+        );
+    }
+}
+
+fn print_rule_breakdown(report: &ScanReport) {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for file in &report.files {
+        for f in &file.findings {
+            *counts.entry(f.rule_id.as_str()).or_insert(0) += 1;
+        }
+    }
+    if counts.len() > 1 {
+        let mut sorted: Vec<(&str, usize)> = counts.into_iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let breakdown = sorted
+            .into_iter()
+            .map(|(rule, count)| format!("{rule} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("Rules: {breakdown}");
     }
 }
 

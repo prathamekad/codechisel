@@ -5,17 +5,18 @@
 //! IDs, out-of-range thresholds, promoting a diagnostic to an auto-fix) is an error rather
 //! than a warning, so CI never runs with a silently different policy than the one written.
 
+use crate::diff::walk_directory_with_ignore;
 use crate::error::{ChiselError, Result};
 use crate::model::{Finding, Tier};
-use crate::profiler::DEFAULT_UTILITY_DIRS;
+use crate::profiler::{DEFAULT_UTILITY_DIRS, profile_repository};
 pub use crate::rules::catalog::{KNOWN_RULES, KnownRule, known_rule};
 use crate::rules::{AnalysisOptions, MAX_NESTING_DEPTH, split_identifier_words};
 use crate::verify::DEFAULT_VERIFY_TIMEOUT_SECS;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use serde::Deserialize;
-use std::collections::BTreeMap;
-use std::fs;
-use std::io;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,7 +26,7 @@ pub const CONFIG_FILE_NAME: &str = ".codechisel.toml";
 pub const DEEP_NESTING_RANGE: RangeInclusive<usize> = 2..=12;
 pub const MAX_CLEAN_PASSES_RANGE: RangeInclusive<usize> = 1..=20;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChiselConfig {
     /// Globs relative to the scan root, excluded from discovery on top of `.gitignore`.
@@ -41,7 +42,7 @@ pub struct ChiselConfig {
     pub profile: ProfileConfig,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleMode {
     Off,
@@ -49,7 +50,17 @@ pub enum RuleMode {
     Safe,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+impl RuleMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Diagnostic => "diagnostic",
+            Self::Safe => "safe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThresholdConfig {
     pub deep_nesting: usize,
@@ -65,14 +76,14 @@ impl Default for ThresholdConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VerifyConfig {
     /// `None` keeps the built-in default; an explicit CLI `--verify-timeout` wins over both.
     pub timeout_secs: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileConfig {
     /// Path words (directory or file-name parts) that mark a module as a shared utility.
@@ -220,24 +231,60 @@ impl ChiselConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoadedConfig {
+    pub path: Option<PathBuf>,
+    pub config: ChiselConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InitPlan {
+    pub config_path: PathBuf,
+    pub toml: String,
+    pub detected_languages: Vec<String>,
+    pub suggested_verify: Option<String>,
+    pub files_sampled: usize,
+    pub utilities_indexed: usize,
+    pub existed: bool,
+}
+
 /// Loads `explicit` when given (it must exist), else `<root>/.codechisel.toml` when present,
 /// else the defaults. The implicit file comes from the repository being scanned, so it must
 /// resolve inside `root`: a committed symlink cannot make CodeChisel read another file.
 pub fn load_config(root: &Path, explicit: Option<&Path>) -> Result<ChiselConfig> {
+    load_config_with_source(root, explicit).map(|loaded| loaded.config)
+}
+
+fn validate_root_dir(root: &Path) -> Result<PathBuf> {
+    let canonical =
+        fs::canonicalize(root).map_err(|_| ChiselError::PathNotFound(root.to_path_buf()))?;
+    if !canonical.is_dir() {
+        return Err(invalid(root, "root path must be a directory".to_string()));
+    }
+    Ok(canonical)
+}
+
+/// Like [`load_config`], returning the loaded file path alongside the parsed configuration
+/// (`path: None` when no implicit `.codechisel.toml` exists and defaults are used).
+pub fn load_config_with_source(root: &Path, explicit: Option<&Path>) -> Result<LoadedConfig> {
     let path = match explicit {
         Some(path) => path.to_path_buf(),
         None => root.join(CONFIG_FILE_NAME),
     };
     if explicit.is_none() {
-        let real = match fs::canonicalize(&path) {
-            Ok(real) => real,
+        let real_root = validate_root_dir(root)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(ChiselConfig::default());
+                return Ok(LoadedConfig {
+                    path: None,
+                    config: ChiselConfig::default(),
+                });
             }
             Err(err) => return Err(invalid(&path, format!("cannot read file: {err}"))),
-        };
-        let real_root = fs::canonicalize(root)
-            .map_err(|err| invalid(&path, format!("cannot resolve the root: {err}")))?;
+        }
+        let real = fs::canonicalize(&path)
+            .map_err(|err| invalid(&path, format!("cannot resolve file: {err}")))?;
         if !real.starts_with(&real_root) {
             return Err(invalid(
                 &path,
@@ -248,11 +295,227 @@ pub fn load_config(root: &Path, explicit: Option<&Path>) -> Result<ChiselConfig>
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound && explicit.is_none() => {
-            return Ok(ChiselConfig::default());
+            return Ok(LoadedConfig {
+                path: None,
+                config: ChiselConfig::default(),
+            });
         }
         Err(err) => return Err(invalid(&path, format!("cannot read file: {err}"))),
     };
-    ChiselConfig::from_toml_str(&text, &path)
+    let config = ChiselConfig::from_toml_str(&text, &path)?;
+    Ok(LoadedConfig {
+        path: Some(path),
+        config,
+    })
+}
+
+/// Inspects a repository and builds a validated starter `.codechisel.toml` without writing it.
+pub fn plan_starter_config(root: &Path) -> Result<InitPlan> {
+    let canonical_root = validate_root_dir(root)?;
+    let config_path = root.join(CONFIG_FILE_NAME);
+    let target = canonical_root.join(CONFIG_FILE_NAME);
+    let existed = fs::symlink_metadata(&target).is_ok();
+
+    let profile = profile_repository(&canonical_root)?;
+    let files =
+        walk_directory_with_ignore(&canonical_root, &canonical_root, &IgnoreMatcher::default())?;
+    let detected_languages: Vec<String> = files
+        .iter()
+        .map(|target| target.language.as_str().to_string())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let suggested_verify = detect_suggested_verify(&canonical_root);
+    let utilities_indexed = profile.existing_utils.len();
+
+    let toml = render_starter_config(
+        &detected_languages,
+        utilities_indexed,
+        suggested_verify.as_deref(),
+    );
+    ChiselConfig::from_toml_str(&toml, &config_path)?;
+
+    Ok(InitPlan {
+        config_path,
+        toml,
+        detected_languages,
+        suggested_verify,
+        files_sampled: profile.files_sampled,
+        utilities_indexed,
+        existed,
+    })
+}
+
+fn check_starter_target(target: &Path, display_path: &Path, force: bool) -> Result<bool> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                return Err(invalid(
+                    display_path,
+                    format!("refusing to overwrite symlink {CONFIG_FILE_NAME}"),
+                ));
+            }
+            if !ft.is_file() {
+                return Err(invalid(
+                    display_path,
+                    format!("refusing to overwrite non-regular file {CONFIG_FILE_NAME}"),
+                ));
+            }
+            if !force {
+                return Err(invalid(
+                    display_path,
+                    "already exists (pass --force to overwrite)".to_string(),
+                ));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(invalid(display_path, format!("cannot inspect file: {err}"))),
+    }
+}
+
+/// Generates and writes `<root>/.codechisel.toml`.
+///
+/// Refuses to overwrite an existing file unless `force` is `true`, and always refuses to
+/// overwrite a symlink or non-regular file (even when dangling or with `force`).
+pub fn write_starter_config(root: &Path, force: bool) -> Result<InitPlan> {
+    let canonical_root = validate_root_dir(root)?;
+    let display_path = root.join(CONFIG_FILE_NAME);
+    let target = canonical_root.join(CONFIG_FILE_NAME);
+    let existed = check_starter_target(&target, &display_path, force)?;
+
+    let mut plan = plan_starter_config(root)?;
+    plan.existed = existed;
+
+    if !force {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    invalid(
+                        &plan.config_path,
+                        "already exists (pass --force to overwrite)".to_string(),
+                    )
+                } else {
+                    invalid(&plan.config_path, format!("cannot write file: {err}"))
+                }
+            })?;
+        file.write_all(plan.toml.as_bytes())
+            .map_err(|err| invalid(&plan.config_path, format!("cannot write file: {err}")))?;
+        return Ok(plan);
+    }
+
+    check_starter_target(&target, &plan.config_path, true)?;
+    write_force_config(&canonical_root, &target, &plan.config_path, &plan.toml)?;
+    Ok(plan)
+}
+
+#[cfg(unix)]
+fn write_force_config(
+    canonical_root: &Path,
+    target: &Path,
+    display_path: &Path,
+    toml: &str,
+) -> Result<()> {
+    let tmp = canonical_root.join(format!("{CONFIG_FILE_NAME}.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|err| invalid(display_path, format!("cannot write file: {err}")))?;
+    if let Err(err) = file.write_all(toml.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(invalid(display_path, format!("cannot write file: {err}")));
+    }
+    drop(file);
+    fs::rename(&tmp, target).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        invalid(display_path, format!("cannot write file: {err}"))
+    })
+}
+
+#[cfg(not(unix))]
+fn write_force_config(
+    _canonical_root: &Path,
+    target: &Path,
+    display_path: &Path,
+    toml: &str,
+) -> Result<()> {
+    fs::write(target, toml)
+        .map_err(|err| invalid(display_path, format!("cannot write file: {err}")))
+}
+
+fn detect_suggested_verify(root: &Path) -> Option<String> {
+    const VERIFY_MARKERS: &[(&[&str], &str)] = &[
+        (&["Cargo.toml"], "cargo test"),
+        (&["go.mod"], "go test ./..."),
+        (
+            &["gradlew", "gradlew.bat", "build.gradle.kts", "build.gradle"],
+            "./gradlew test",
+        ),
+        (&["pom.xml"], "mvn test"),
+        (&["pyproject.toml", "pytest.ini", "setup.cfg"], "pytest"),
+        (&["package.json"], "npm test"),
+    ];
+    for (markers, command) in VERIFY_MARKERS {
+        if markers.iter().any(|marker| root.join(marker).is_file()) {
+            return Some((*command).to_string());
+        }
+    }
+    None
+}
+
+fn render_starter_config(
+    detected_languages: &[String],
+    utilities_indexed: usize,
+    suggested_verify: Option<&str>,
+) -> String {
+    let languages_line = if detected_languages.is_empty() {
+        "none".to_string()
+    } else {
+        detected_languages.join(", ")
+    };
+    let verify_comment = match suggested_verify {
+        Some(cmd) => {
+            format!("# Suggested verify command: codechisel clean --apply --verify \"{cmd}\"\n")
+        }
+        None => String::new(),
+    };
+    let utility_dirs = DEFAULT_UTILITY_DIRS
+        .iter()
+        .map(|dir| format!("\"{dir}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    format!(
+        "# CodeChisel configuration (generated by `codechisel init`)\n\
+         # Detected languages: {languages_line}\n\
+         # Utilities indexed: {utilities_indexed}\n\
+         {verify_comment}\n\
+         # Globs relative to the scan root, excluded on top of `.gitignore`.\n\
+         # ignore = [\"generated/**\", \"vendor/**\"]\n\
+         ignore = []\n\
+         \n\
+         [thresholds]\n\
+         deep_nesting = {MAX_NESTING_DEPTH}\n\
+         max_clean_passes = {}\n\
+         \n\
+         [verify]\n\
+         # timeout_secs = {DEFAULT_VERIFY_TIMEOUT_SECS}\n\
+         \n\
+         [profile]\n\
+         # utility_dirs = [{utility_dirs}]\n\
+         \n\
+         [rules]\n\
+         # Disable a rule:\n\
+         # \"comment/narration\" = \"off\"\n\
+         # Downgrade a Tier 1 safe auto-fix to diagnostic-only:\n\
+         # \"expr/redundant-bool\" = \"diagnostic\"\n",
+        crate::MAX_CLEAN_PASSES,
+    )
 }
 
 /// `line L, column C: message` without the source excerpt `toml` normally appends, so an
@@ -371,7 +634,47 @@ impl IgnoreMatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChiselConfig, RuleMode};
+    use super::{
+        CONFIG_FILE_NAME, ChiselConfig, RuleMode, load_config, load_config_with_source,
+        plan_starter_config, write_starter_config,
+    };
+    use crate::error::ChiselError;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "codechisel-config-unit-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &str) -> &Self {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+            self
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn restrict_safe_rules_keeps_stricter_config_modes_and_rejects_invalid_ids() {
@@ -399,5 +702,185 @@ mod tests {
         assert!(err.contains("Tier 2 (DIAGNOSTIC)"), "{err}");
         let err = ChiselConfig::validate_safe_rule_ids(&["unknown/rule".to_string()]).unwrap_err();
         assert!(err.contains("unknown rule ID"), "{err}");
+    }
+
+    #[test]
+    fn plan_starter_config_detects_rust_ts_python_and_empty_repos() {
+        let rust_repo = TempDir::new("rust");
+        rust_repo
+            .write("Cargo.toml", "[package]\nname = \"demo\"\n")
+            .write("src/lib.rs", "pub fn answer() -> usize { 42 }\n")
+            .write(
+                "src/utils.rs",
+                "pub fn format_slug(raw: &str) -> String { raw.to_lowercase() }\n",
+            );
+        let rust_plan = plan_starter_config(rust_repo.path()).unwrap();
+        assert_eq!(rust_plan.detected_languages, vec!["rust"]);
+        assert_eq!(rust_plan.suggested_verify.as_deref(), Some("cargo test"));
+        assert_eq!(rust_plan.files_sampled, 2);
+        assert_eq!(rust_plan.utilities_indexed, 1);
+        assert!(!rust_plan.existed);
+        assert!(!rust_plan.toml.contains('\r'));
+        assert!(rust_plan.toml.contains("cargo test"));
+        assert_eq!(
+            ChiselConfig::from_toml_str(&rust_plan.toml, &rust_plan.config_path).unwrap(),
+            ChiselConfig::default()
+        );
+
+        let ts_repo = TempDir::new("ts");
+        ts_repo
+            .write("package.json", "{ \"name\": \"demo\" }\n")
+            .write("src/app.ts", "export const ok = true;\n");
+        let ts_plan = plan_starter_config(ts_repo.path()).unwrap();
+        assert_eq!(ts_plan.detected_languages, vec!["typescript"]);
+        assert_eq!(ts_plan.suggested_verify.as_deref(), Some("npm test"));
+        assert_eq!(ts_plan.files_sampled, 1);
+        assert_eq!(
+            ChiselConfig::from_toml_str(&ts_plan.toml, &ts_plan.config_path).unwrap(),
+            ChiselConfig::default()
+        );
+
+        let py_repo = TempDir::new("py");
+        py_repo
+            .write("pyproject.toml", "[project]\nname = \"demo\"\n")
+            .write("app.py", "def run():\n    return 1\n");
+        let py_plan = plan_starter_config(py_repo.path()).unwrap();
+        assert_eq!(py_plan.detected_languages, vec!["python"]);
+        assert_eq!(py_plan.suggested_verify.as_deref(), Some("pytest"));
+        assert_eq!(py_plan.files_sampled, 1);
+        assert_eq!(
+            ChiselConfig::from_toml_str(&py_plan.toml, &py_plan.config_path).unwrap(),
+            ChiselConfig::default()
+        );
+
+        let empty_repo = TempDir::new("empty");
+        let empty_plan = plan_starter_config(empty_repo.path()).unwrap();
+        assert!(empty_plan.detected_languages.is_empty());
+        assert_eq!(empty_plan.suggested_verify, None);
+        assert_eq!(empty_plan.files_sampled, 0);
+        assert_eq!(empty_plan.utilities_indexed, 0);
+        assert!(!empty_plan.toml.contains("Suggested verify command"));
+        assert_eq!(
+            ChiselConfig::from_toml_str(&empty_plan.toml, &empty_plan.config_path).unwrap(),
+            ChiselConfig::default()
+        );
+
+        let missing = empty_repo.path().join("does-not-exist");
+        assert!(matches!(
+            plan_starter_config(&missing),
+            Err(ChiselError::PathNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn plan_starter_config_verify_priority_covers_go_gradle_and_maven() {
+        let go_repo = TempDir::new("go");
+        go_repo
+            .write("go.mod", "module example.com/demo\n")
+            .write("package.json", "{}\n");
+        let go_plan = plan_starter_config(go_repo.path()).unwrap();
+        assert_eq!(go_plan.suggested_verify.as_deref(), Some("go test ./..."));
+
+        let gradle_repo = TempDir::new("gradle");
+        gradle_repo
+            .write("build.gradle.kts", "")
+            .write("pom.xml", "<project/>");
+        let gradle_plan = plan_starter_config(gradle_repo.path()).unwrap();
+        assert_eq!(
+            gradle_plan.suggested_verify.as_deref(),
+            Some("./gradlew test")
+        );
+
+        let maven_repo = TempDir::new("maven");
+        maven_repo.write("pom.xml", "<project/>");
+        let maven_plan = plan_starter_config(maven_repo.path()).unwrap();
+        assert_eq!(maven_plan.suggested_verify.as_deref(), Some("mvn test"));
+    }
+
+    #[test]
+    fn write_starter_config_creates_guards_and_overwrites_with_force() {
+        let repo = TempDir::new("write");
+        repo.write("Cargo.toml", "[package]\nname = \"demo\"\n")
+            .write("src/lib.rs", "pub fn ping() -> bool { true }\n");
+
+        let created = write_starter_config(repo.path(), false).unwrap();
+        assert!(!created.existed);
+        let written = fs::read_to_string(&created.config_path).unwrap();
+        assert_eq!(written, created.toml);
+        assert_eq!(
+            load_config(repo.path(), None).unwrap(),
+            ChiselConfig::default()
+        );
+
+        let custom = "[thresholds]\ndeep_nesting = 6\n";
+        fs::write(&created.config_path, custom).unwrap();
+
+        let err = write_starter_config(repo.path(), false).unwrap_err();
+        assert!(
+            matches!(err, ChiselError::InvalidConfig { ref message, .. } if message.contains("--force")),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&created.config_path).unwrap(), custom);
+
+        let overwritten = write_starter_config(repo.path(), true).unwrap();
+        assert!(overwritten.existed);
+        assert_eq!(
+            fs::read_to_string(&overwritten.config_path).unwrap(),
+            overwritten.toml
+        );
+        assert_eq!(
+            serde_json::to_value(&overwritten).unwrap()["existed"],
+            serde_json::Value::Bool(true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_starter_config_refuses_to_overwrite_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let repo = TempDir::new("symlink");
+        let target = repo.path().join("outside-target.toml");
+        let link = repo.path().join(CONFIG_FILE_NAME);
+        symlink(&target, &link).unwrap();
+
+        let err = write_starter_config(repo.path(), true).unwrap_err();
+        assert!(
+            matches!(err, ChiselError::InvalidConfig { ref message, .. } if message.contains("symlink")),
+            "{err}"
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn load_config_with_source_distinguishes_missing_implicit_and_explicit() {
+        let repo = TempDir::new("source");
+
+        let missing = load_config_with_source(repo.path(), None).unwrap();
+        assert_eq!(missing.path, None);
+        assert_eq!(missing.config, ChiselConfig::default());
+
+        repo.write(CONFIG_FILE_NAME, "[thresholds]\ndeep_nesting = 3\n");
+        let implicit = load_config_with_source(repo.path(), None).unwrap();
+        assert_eq!(implicit.path, Some(repo.path().join(CONFIG_FILE_NAME)));
+        assert_eq!(implicit.config.thresholds.deep_nesting, 3);
+
+        let explicit_dir = TempDir::new("explicit");
+        explicit_dir.write(
+            "custom.toml",
+            "[thresholds]\ndeep_nesting = 7\n[rules]\n\"comment/narration\" = \"off\"\n",
+        );
+        let explicit_path = explicit_dir.path().join("custom.toml");
+        let explicit = load_config_with_source(repo.path(), Some(&explicit_path)).unwrap();
+        assert_eq!(explicit.path, Some(explicit_path));
+        assert_eq!(explicit.config.thresholds.deep_nesting, 7);
+        assert_eq!(
+            explicit.config.rule_mode("comment/narration"),
+            Some(RuleMode::Off)
+        );
+
+        let serialized = serde_json::to_value(&explicit).unwrap();
+        assert_eq!(serialized["config"]["thresholds"]["deep_nesting"], 7);
+        assert_eq!(serialized["config"]["rules"]["comment/narration"], "off");
     }
 }

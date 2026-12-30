@@ -11,7 +11,7 @@
 //! Unknown rule IDs fail closed and never widen a suppression to all rules.
 
 use crate::lang::{CommentSyntax, adapter_for, node_text};
-use crate::model::{Finding, Language};
+use crate::model::{Finding, Language, Span, SuppressionWarning};
 use crate::rules::catalog::known_rule;
 use crate::rules::{standalone_line_span, starts_with_any_ignore_case};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,12 +68,82 @@ struct AstLineLinks {
     doc_to_fn: HashMap<usize, usize>,
 }
 
+fn contains_ignore_keyword(source: &str) -> bool {
+    let needle = IGNORE_SAME_LINE.as_bytes();
+    source
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Returns true when a trimmed single-line comment body begins with a CodeChisel
 /// suppression directive (`codechisel-ignore` or `codechisel-ignore-next-line`).
 /// Used by comment cleanup rules so suppression comments are never deleted or
 /// accidentally uncovered by emoji stripping.
 pub(crate) fn is_suppression_comment(trimmed: &str) -> bool {
     parse_directive_body(trimmed).is_some()
+}
+
+/// Collects warnings for unknown or malformed rule tokens in `codechisel-ignore*` directives
+/// within comment AST nodes (excluding strings, shebangs, doc comments, and multi-line block
+/// comments). Unknown tokens always fail closed and never suppress findings.
+pub fn collect_suppression_warnings(
+    source: &str,
+    root: Node<'_>,
+    language: Language,
+) -> Vec<SuppressionWarning> {
+    if !contains_ignore_keyword(source) {
+        return Vec::new();
+    }
+    let syntax = adapter_for(language).comment_syntax();
+    let mut warnings = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        if syntax.node_kinds.contains(&node.kind()) {
+            collect_warning_from_comment(source, node, &syntax, &mut warnings);
+            continue;
+        }
+        let first = stack.len();
+        stack.extend(node.children(&mut cursor));
+        stack[first..].reverse();
+    }
+    warnings.sort_by_key(|w| (w.span.start_byte, w.span.end_byte));
+    warnings
+}
+
+fn collect_warning_from_comment(
+    source: &str,
+    node: Node<'_>,
+    syntax: &CommentSyntax,
+    warnings: &mut Vec<SuppressionWarning>,
+) {
+    let Some(body) = extract_directive_comment_body(node_text(node, source), syntax) else {
+        return;
+    };
+    let Some((_, _, unknown_tokens)) = parse_directive_body_detailed(body.trim()) else {
+        return;
+    };
+    if unknown_tokens.is_empty() {
+        return;
+    }
+    let formatted: Vec<String> = unknown_tokens.iter().map(|t| format!("`{t}`")).collect();
+    let message = if unknown_tokens.len() == 1 {
+        format!(
+            "Unknown rule ID {} in suppression directive (failed closed; ignored). Use `-- <reason>` for inline notes.",
+            formatted[0]
+        )
+    } else {
+        format!(
+            "Unknown rule IDs {} in suppression directive (failed closed; ignored). Use `-- <reason>` for inline notes.",
+            formatted.join(", ")
+        )
+    };
+    warnings.push(SuppressionWarning {
+        span: Span::from_node(node),
+        unknown_tokens,
+        message,
+    });
 }
 
 /// Removes findings suppressed by inline `codechisel-ignore` / `codechisel-ignore-next-line`
@@ -84,7 +154,7 @@ pub(crate) fn filter_suppressed(
     language: Language,
     findings: &mut Vec<Finding>,
 ) {
-    if findings.is_empty() {
+    if findings.is_empty() || !contains_ignore_keyword(source) {
         return;
     }
     let syntax = adapter_for(language).comment_syntax();
@@ -218,6 +288,13 @@ fn extract_directive_comment_body<'a>(raw: &'a str, syntax: &CommentSyntax) -> O
 }
 
 fn parse_directive_body(trimmed: &str) -> Option<(DirectiveKind, RuleFilter)> {
+    let (kind, filter, _) = parse_directive_body_detailed(trimmed)?;
+    Some((kind, filter))
+}
+
+fn parse_directive_body_detailed(
+    trimmed: &str,
+) -> Option<(DirectiveKind, RuleFilter, Vec<String>)> {
     let (kind, rest) = strip_directive_keyword(trimmed)?;
     let rest = rest.trim_start();
     let rest = rest.strip_prefix(':').unwrap_or(rest).trim_start();
@@ -225,20 +302,26 @@ fn parse_directive_body(trimmed: &str) -> Option<(DirectiveKind, RuleFilter)> {
     // Optional rationale begins at `--` or `—` (at start of remaining text or after whitespace).
     let rules_part = strip_rationale(rest).trim();
     if rules_part.is_empty() {
-        return Some((kind, RuleFilter::All));
+        return Some((kind, RuleFilter::All, Vec::new()));
     }
 
     let mut ids = BTreeSet::new();
-    for token in rules_part.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+    let mut unknown = Vec::new();
+    for token in rules_part.split(|c: char| c.is_whitespace() || c == ',') {
         let token = token.trim();
         if token.is_empty() {
             continue;
         }
         if let Some(rule) = known_rule(token) {
             ids.insert(rule.id);
+        } else {
+            unknown.push(token.to_string());
         }
     }
-    Some((kind, RuleFilter::Specific(ids)))
+    if ids.is_empty() && unknown.is_empty() {
+        unknown.push(rules_part.to_string());
+    }
+    Some((kind, RuleFilter::Specific(ids), unknown))
 }
 
 fn strip_directive_keyword(trimmed: &str) -> Option<(DirectiveKind, &str)> {
@@ -253,7 +336,7 @@ fn strip_directive_keyword(trimmed: &str) -> Option<(DirectiveKind, &str)> {
             let valid_boundary = rest
                 .chars()
                 .next()
-                .is_none_or(|c| c.is_ascii_whitespace() || c == ':');
+                .is_none_or(|c| c.is_whitespace() || c == ':');
             if valid_boundary {
                 return Some((kind, rest));
             }
@@ -694,5 +777,27 @@ mod tests {
         // Non-matching prefix boundary is not a directive.
         assert_eq!(parse_directive_body("codechisel-ignore-foo"), None);
         assert_eq!(parse_directive_body("see codechisel-ignore docs"), None);
+
+        // Detailed parsing collects unknown/malformed tokens alongside any valid IDs.
+        let (_, filter, unknown) = parse_directive_body_detailed(
+            "codechisel-ignore-next-line expr/redundant-bool, typo/rule -- note",
+        )
+        .unwrap();
+        assert_eq!(
+            filter,
+            RuleFilter::Specific(BTreeSet::from(["expr/redundant-bool"]))
+        );
+        assert_eq!(unknown, vec!["typo/rule"]);
+
+        let (_, filter, unknown) =
+            parse_directive_body_detailed("codechisel-ignore-next-line legacy branch kept")
+                .unwrap();
+        assert_eq!(filter, RuleFilter::Specific(BTreeSet::new()));
+        assert_eq!(unknown, vec!["legacy", "branch", "kept"]);
+
+        let (_, filter, unknown) =
+            parse_directive_body_detailed("codechisel-ignore , -- empty list").unwrap();
+        assert_eq!(filter, RuleFilter::Specific(BTreeSet::new()));
+        assert_eq!(unknown, vec![","]);
     }
 }

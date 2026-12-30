@@ -136,6 +136,13 @@ pub struct Finding {
     pub edit: Option<TextEdit>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SuppressionWarning {
+    pub span: Span,
+    pub unknown_tokens: Vec<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {
@@ -154,6 +161,9 @@ pub struct FileReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parse_error_span: Option<Span>,
     pub findings: Vec<Finding>,
+    /// Non-suppressing warnings for unknown or malformed rule tokens in `codechisel-ignore*` directives.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suppression_warnings: Vec<SuppressionWarning>,
 }
 
 #[derive(Debug, Clone)]
@@ -208,8 +218,11 @@ impl ScanReport {
     }
 
     pub fn strip_clean_files(&mut self) {
-        self.files
-            .retain(|file| file.status != FileStatus::Scanned || !file.findings.is_empty());
+        self.files.retain(|file| {
+            file.status != FileStatus::Scanned
+                || !file.findings.is_empty()
+                || !file.suppression_warnings.is_empty()
+        });
     }
 }
 
@@ -364,6 +377,7 @@ mod tests {
                     parse_errors: 0,
                     parse_error_span: None,
                     findings: Vec::new(),
+                    suppression_warnings: Vec::new(),
                 },
                 FileReport {
                     path: "slop.ts".to_string(),
@@ -376,6 +390,7 @@ mod tests {
                         sample_finding("comment/emoji-noise", Tier::Safe),
                         sample_finding("control/noop-try-catch", Tier::Diagnostic),
                     ],
+                    suppression_warnings: Vec::new(),
                 },
                 FileReport {
                     path: "broken.ts".to_string(),
@@ -384,6 +399,7 @@ mod tests {
                     parse_errors: 1,
                     parse_error_span: None,
                     findings: Vec::new(),
+                    suppression_warnings: Vec::new(),
                 },
             ],
         }
@@ -410,11 +426,30 @@ mod tests {
     #[test]
     fn strip_clean_files_keeps_skipped_and_findings_and_preserves_counts() {
         let mut report = sample_report();
+        report.files[0]
+            .suppression_warnings
+            .push(SuppressionWarning {
+                span: Span {
+                    start_byte: 0,
+                    end_byte: 10,
+                    start_line: 1,
+                    start_col: 1,
+                    end_line: 1,
+                    end_col: 11,
+                },
+                unknown_tokens: vec!["typo/rule".to_string()],
+                message: "Unknown rule ID `typo/rule`".to_string(),
+            });
         report.strip_clean_files();
         assert_eq!(report.files_scanned, 2);
         assert_eq!(report.files_skipped, 1);
         assert_eq!(report.total_findings, 3);
         let paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["clean.ts", "slop.ts", "broken.ts"]);
+
+        let mut no_warn = sample_report();
+        no_warn.strip_clean_files();
+        let paths: Vec<&str> = no_warn.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, vec!["slop.ts", "broken.ts"]);
     }
 }

@@ -2870,3 +2870,50 @@ fn many_stacked_directives_resolve_linearly() {
         start.elapsed()
     );
 }
+
+#[test]
+fn invalid_suppression_directives_emit_warnings_while_failing_closed() {
+    use codechisel_core::lang::parse_source;
+    use codechisel_core::rules::collect_suppression_warnings;
+
+    let src = "\
+export function ok(a: number): boolean {
+  // codechisel-ignore-next-line expr/redundant-bool -- valid rationale
+  if (a > 0) { return true; } else { return false; }
+}
+
+export function badId(a: number): boolean {
+  // codechisel-ignore-next-line typo/rule
+  if (a > 0) { return true; } else { return false; }
+}
+
+export function mixed(a: number): boolean {
+  // CODECHISEL-IGNORE-NEXT-LINE expr/redundant-bool, unknown/id -- mixed
+  if (a > 0) { return true; } else { return false; }
+}
+
+// codechisel-ignore-next-line missing dash rationale
+export const s = \"// codechisel-ignore-next-line string/not-a-comment\";
+/**
+ * codechisel-ignore-next-line doc/not-a-directive
+ */
+export function docOk() { return 1; }
+";
+    let parsed = parse_source(src, Language::TypeScript).unwrap();
+    assert_eq!(parsed.parse_errors, 0);
+    let warnings = collect_suppression_warnings(src, parsed.tree.root_node(), Language::TypeScript);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert_eq!(warnings[0].span.start_line, 7);
+    assert_eq!(warnings[0].unknown_tokens, vec!["typo/rule"]);
+    assert_eq!(warnings[1].span.start_line, 12);
+    assert_eq!(warnings[1].unknown_tokens, vec!["unknown/id"]);
+    assert_eq!(warnings[2].span.start_line, 16);
+    assert_eq!(
+        warnings[2].unknown_tokens,
+        vec!["missing", "dash", "rationale"]
+    );
+
+    // Valid & mixed valid rule IDs still suppress; unknown-only directives fail closed.
+    let found = keys("warn.ts", src, Language::TypeScript);
+    assert_eq!(found, vec![(BOOL.to_string(), 8)]);
+}

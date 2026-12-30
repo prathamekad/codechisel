@@ -51,6 +51,10 @@ codechisel stats --html                          # writes an offline dashboard a
 # Rule rationale, safety guards, and examples (read-only)
 codechisel explain                               # list every rule
 codechisel explain expr/redundant-bool           # one rule; add --format json if parsing it
+
+# Scaffold and validate .codechisel.toml
+codechisel init                                  # generate starter config (--dry-run, --force)
+codechisel check-config --format json            # validate config and print effective settings
 ```
 
 `codechisel stats` reads `history.jsonl` in the per-user cache directory. Applied `clean --apply` and `clean_safe` runs that change files or roll back are recorded there; dry runs are not. Report its numbers as they are, and do not turn them into a quality score. Run `codechisel stats --reset`, which deletes all history, only when the user asks for it.
@@ -63,7 +67,7 @@ codechisel explain expr/redundant-bool           # one rule; add --format json i
 // codechisel-ignore-next-line complexity/deep-nesting -- state machine
 ```
 
-Without a rule ID, every rule is suppressed. Separate several IDs with commas or spaces. An unknown ID suppresses nothing.
+Without a rule ID, every rule is suppressed. Separate several IDs with commas or spaces. An unknown or malformed rule token fails closed (suppresses nothing) and emits non-blocking suppression warnings.
 
 Fix the code when a fix is genuine. Suppress only a finding that is wrong or intentional for that line, and do not add suppressions just to get a clean scan.
 
@@ -89,7 +93,7 @@ timeout_secs = 120      # an explicit --verify-timeout wins
 utility_dirs = ["utils", "helpers", "common", "shared"]
 ```
 
-A Tier 2 diagnostic can never be promoted to `"safe"`. An invalid file stops `scan`, `clean`, and `conventions` with exit code 1 and an error naming the file and key, and makes MCP tool calls return an error. Do not edit the user's `.codechisel.toml` to silence findings unless they ask.
+A Tier 2 diagnostic can never be promoted to `"safe"`. An invalid file stops `scan`, `clean`, `conventions`, and `check-config` with exit code 1 and an error naming the file and key, and makes MCP tool calls return an error. Do not edit the user's `.codechisel.toml` to silence findings unless they ask.
 
 ## Fail-Open Baseline and Stop Hooks
 
