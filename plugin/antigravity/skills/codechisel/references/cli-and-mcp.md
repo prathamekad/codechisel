@@ -55,6 +55,9 @@ codechisel explain expr/redundant-bool           # one rule; add --format json i
 # Scaffold and validate .codechisel.toml
 codechisel init                                  # generate starter config (--dry-run, --force)
 codechisel check-config --format json            # validate config and print effective settings
+
+# Editor integration (LSP 3.17 over stdio: live diagnostics + quick-fix / suppression code actions)
+codechisel lsp
 ```
 
 `codechisel stats` reads `history.jsonl` in the per-user cache directory. Applied `clean --apply` and `clean_safe` runs that change files or roll back are recorded there; dry runs are not. Report its numbers as they are, and do not turn them into a quality score. Run `codechisel stats --reset`, which deletes all history, only when the user asks for it.
@@ -73,7 +76,7 @@ Fix the code when a fix is genuine. Suppress only a finding that is wrong or int
 
 ## Project Configuration (`.codechisel.toml`)
 
-`scan`, `clean`, `conventions`, the MCP tools, and the hooks read `.codechisel.toml` from the root (CLI: `--config <PATH>` picks another file). Every key is optional:
+`scan`, `clean`, `conventions`, `codechisel lsp`, the MCP tools, and the hooks read `.codechisel.toml` from the root (CLI: `--config <PATH>` picks another file). Every key is optional:
 
 ```toml
 ignore = ["generated/**", "**/*.pb.ts"]   # excluded in addition to .gitignore

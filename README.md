@@ -133,13 +133,16 @@ codechisel explain expr/redundant-bool --format json   # the same, for tooling
 codechisel init                          # generate starter .codechisel.toml (--dry-run, --force)
 codechisel check-config                  # validate config and print effective settings
 codechisel check-config --format json
+
+# 7. Start the Language Server Protocol (LSP 3.17) stdio server for editor integration
+codechisel lsp                           # live diagnostics, Tier 1 quick-fixes, and suppression actions
 ```
 
 ---
 
 ## Configuration (`.codechisel.toml`)
 
-`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). The MCP tools and `codechisel hook` read it from the root they scan. Without the file, nothing changes. Run `codechisel init` to scaffold a starter `.codechisel.toml`, and `codechisel check-config` to validate it in CI. Every key is optional:
+`scan`, `clean`, and `conventions` read `.codechisel.toml` from `--root` (or the file given with `--config <PATH>`). The MCP tools, `codechisel lsp`, and `codechisel hook` read it from the root they scan. Without the file, nothing changes. Run `codechisel init` to scaffold a starter `.codechisel.toml`, and `codechisel check-config` to validate it in CI. Every key is optional:
 
 ```toml
 # Globs relative to --root, excluded in addition to .gitignore. A matching directory

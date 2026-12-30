@@ -228,8 +228,7 @@ pub fn index_repo_utilities_with(
 
 fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec<UtilitySymbol> {
     let default_dirs = is_default_utility_dirs(utility_dirs);
-    let mut utils = Vec::new();
-    for target in files
+    let candidates: Vec<&TargetFile> = files
         .iter()
         .filter(|target| {
             is_utility_module_path(
@@ -240,38 +239,45 @@ fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec
             )
         })
         .take(MAX_PROFILE_FILES)
-    {
-        let Ok(source) = fs::read_to_string(&target.abs_path) else {
-            continue;
-        };
-        let Ok(parsed) = parse_source(&source, target.language) else {
-            continue;
-        };
-        if parsed.parse_errors > 0 {
+        .collect();
+    let per_file = crate::par_map_ordered(&candidates, |target| Ok(extract_file_utilities(target)))
+        .unwrap_or_default();
+    per_file.into_iter().flatten().collect()
+}
+
+fn extract_file_utilities(target: &TargetFile) -> Vec<UtilitySymbol> {
+    let Ok(source) = fs::read_to_string(&target.abs_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = parse_source(&source, target.language) else {
+        return Vec::new();
+    };
+    if parsed.parse_errors > 0 {
+        return Vec::new();
+    }
+    let adapter = adapter_for(target.language);
+    let mut seen = HashSet::new();
+    let mut utils = Vec::new();
+    for exp in extract_public_exports(&source, &parsed.tree, target.language) {
+        if !adapter.export_fn_kinds().contains(&exp.kind.as_str()) || exp.name.is_empty() {
             continue;
         }
-        let adapter = adapter_for(target.language);
-        let mut seen = HashSet::new();
-        for exp in extract_public_exports(&source, &parsed.tree, target.language) {
-            if adapter.export_fn_kinds().contains(&exp.kind.as_str()) && !exp.name.is_empty() {
-                let normalized_name = normalize_symbol_name(&exp.name);
-                if GENERIC_NAMES.contains(&normalized_name.replace('_', "").as_str()) {
-                    continue;
-                }
-                // Overloads share one name and resolve to the same declaration line.
-                if !seen.insert(normalized_name.clone()) {
-                    continue;
-                }
-                let line = adapter.find_symbol_line(&source, &exp.name).unwrap_or(1);
-                utils.push(UtilitySymbol {
-                    normalized_name,
-                    name: exp.name,
-                    file: target.rel_path.clone(),
-                    line,
-                    language: target.language,
-                });
-            }
+        let normalized_name = normalize_symbol_name(&exp.name);
+        if GENERIC_NAMES.contains(&normalized_name.replace('_', "").as_str()) {
+            continue;
         }
+        // Overloads share one name and resolve to the same declaration line.
+        if !seen.insert(normalized_name.clone()) {
+            continue;
+        }
+        let line = adapter.find_symbol_line(&source, &exp.name).unwrap_or(1);
+        utils.push(UtilitySymbol {
+            normalized_name,
+            name: exp.name,
+            file: target.rel_path.clone(),
+            line,
+            language: target.language,
+        });
     }
     utils
 }

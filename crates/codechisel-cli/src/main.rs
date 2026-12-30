@@ -1,5 +1,6 @@
 mod dashboard;
 mod hook;
+mod lsp;
 mod sarif;
 mod stats;
 
@@ -129,6 +130,12 @@ enum Commands {
         /// [default: `[verify] timeout_secs` from the tool call's root config, else 30].
         #[arg(long)]
         verify_timeout: Option<u64>,
+    },
+    /// Start the local stdio Language Server Protocol (LSP 3.17) server.
+    Lsp {
+        /// Workspace root directory (defaults to the root URI provided by the LSP client).
+        #[arg(long)]
+        root: Option<PathBuf>,
     },
     /// Run fail-open lifecycle hooks for AI coding agents (Antigravity, Claude Code).
     Hook {
@@ -382,6 +389,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        Commands::Lsp { root } => lsp::run_lsp(root),
         Commands::Hook { event } => {
             let _ = run_hook(std::io::stdin(), std::io::stdout(), event);
             ExitCode::SUCCESS

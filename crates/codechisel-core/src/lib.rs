@@ -25,7 +25,8 @@ use crate::lang::{extract_public_exports, parse_source};
 use crate::model::{CleanFileResult, Finding, Language, Span, Tier};
 #[cfg(feature = "native")]
 use crate::model::{
-    CleanReport, FileReport, FileStatus, RepoConventions, ScanReport, ScanScope, VerifyResult,
+    CleanReport, FileReport, FileStatus, RepoConventions, ScanReport, ScanScope, TargetFile,
+    UtilitySymbol, VerifyResult,
 };
 #[cfg(feature = "native")]
 use crate::profiler::{index_repo_utilities_with, profile_repository_with};
@@ -35,7 +36,7 @@ use crate::rewrite::remap_changed_lines;
 use crate::rewrite::unified_diff;
 use crate::rules::analyze_tree;
 #[cfg(feature = "native")]
-use crate::rules::analyze_tree_with_options;
+use crate::rules::{AnalysisOptions, analyze_tree_with_options};
 #[cfg(feature = "native")]
 use crate::verify::{CommandOutcome, build_verify_result, diff_exports, run_verify_command};
 use serde::{Deserialize, Serialize};
@@ -56,6 +57,144 @@ pub(crate) const MAX_CLEAN_PASSES: usize = 5;
 #[cfg(feature = "native")]
 pub fn scan_repo(root: &Path, scope: &ScanScope) -> Result<ScanReport> {
     scan_repo_with_config(root, scope, &load_config(root, None)?)
+}
+
+/// Runs `f` over `items` across scoped worker threads with lock-free work-stealing when the
+/// batch is large enough to amortize thread creation, returning results in exact input order
+/// (and returning the lowest-index error deterministically on failure).
+#[cfg(feature = "native")]
+pub(crate) fn par_map_ordered<T, R, F>(items: &[T], f: F) -> Result<Vec<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> Result<R> + Sync,
+{
+    const PARALLEL_THRESHOLD: usize = 8;
+    let workers = if items.len() < PARALLEL_THRESHOLD {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(items.len())
+            .clamp(1, 16)
+    };
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    // Cancel all indices strictly after the earliest failing index while still completing
+    // earlier indices so the returned error is always the lowest-index error.
+    let first_err_idx = std::sync::atomic::AtomicUsize::new(usize::MAX);
+    let run_worker = || -> Vec<(usize, Result<R>)> {
+        let mut local = Vec::new();
+        loop {
+            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= items.len() || idx >= first_err_idx.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                break;
+            }
+            let outcome = f(&items[idx]);
+            if outcome.is_err() {
+                first_err_idx.fetch_min(idx, std::sync::atomic::Ordering::Relaxed);
+            }
+            local.push((idx, outcome));
+        }
+        local
+    };
+
+    let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
+    let mut indexed: Vec<(usize, Result<R>)> = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            match std::thread::Builder::new().spawn_scoped(scope, run_worker) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        if handles.is_empty() {
+            indexed.extend(run_worker());
+            return;
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => indexed.extend(batch),
+                Err(payload) if panic_payload.is_none() => panic_payload = Some(payload),
+                Err(_) => {}
+            }
+        }
+    });
+    if let Some(payload) = panic_payload {
+        std::panic::resume_unwind(payload);
+    }
+
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    let mut out = Vec::with_capacity(indexed.len());
+    for (_, item) in indexed {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "native")]
+fn scan_one_target(
+    target: &TargetFile,
+    existing_utils: &[UtilitySymbol],
+    options: &AnalysisOptions,
+    config: &ChiselConfig,
+) -> Result<FileReport> {
+    let Ok(source) = fs::read_to_string(&target.abs_path) else {
+        return Ok(FileReport {
+            path: target.rel_path.clone(),
+            language: target.language,
+            status: FileStatus::SkippedReadError,
+            parse_errors: 0,
+            parse_error_span: None,
+            findings: Vec::new(),
+            suppression_warnings: Vec::new(),
+        });
+    };
+
+    let parsed = parse_source(&source, target.language)?;
+    if parsed.parse_errors > 0 {
+        return Ok(FileReport {
+            path: target.rel_path.clone(),
+            language: target.language,
+            status: FileStatus::SkippedParseError,
+            parse_errors: parsed.parse_errors,
+            parse_error_span: parsed.first_error,
+            findings: Vec::new(),
+            suppression_warnings: Vec::new(),
+        });
+    }
+
+    let mut findings = analyze_tree_with_options(
+        &target.rel_path,
+        &source,
+        &parsed.tree,
+        target.language,
+        existing_utils,
+        options,
+    );
+    let mut suppression_warnings =
+        rules::collect_suppression_warnings(&source, parsed.tree.root_node(), target.language);
+    config.apply_rule_modes(&mut findings);
+    if let Some(ref changed_lines) = target.changed_lines {
+        findings.retain(|f| f.span.overlaps_lines(changed_lines));
+        suppression_warnings.retain(|w| w.span.overlaps_lines(changed_lines));
+    }
+
+    Ok(FileReport {
+        path: target.rel_path.clone(),
+        language: target.language,
+        status: FileStatus::Scanned,
+        parse_errors: 0,
+        parse_error_span: None,
+        findings,
+        suppression_warnings,
+    })
 }
 
 #[cfg(feature = "native")]
@@ -82,74 +221,33 @@ pub fn scan_repo_with_config(
         return Ok(report);
     }
     let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
+    let file_reports = par_map_ordered(&targets, |target| {
+        scan_one_target(target, &existing_utils, &options, config)
+    })?;
 
-    for target in targets {
-        let Ok(source) = fs::read_to_string(&target.abs_path) else {
-            report.files_skipped += 1;
-            report.files.push(FileReport {
-                path: target.rel_path,
-                language: target.language,
-                status: FileStatus::SkippedReadError,
-                parse_errors: 0,
-                parse_error_span: None,
-                findings: Vec::new(),
-                suppression_warnings: Vec::new(),
-            });
-            continue;
-        };
-
-        let parsed = parse_source(&source, target.language)?;
-        if parsed.parse_errors > 0 {
-            report.files_skipped += 1;
-            report.files.push(FileReport {
-                path: target.rel_path,
-                language: target.language,
-                status: FileStatus::SkippedParseError,
-                parse_errors: parsed.parse_errors,
-                parse_error_span: parsed.first_error,
-                findings: Vec::new(),
-                suppression_warnings: Vec::new(),
-            });
-            continue;
-        }
-
-        let mut findings = analyze_tree_with_options(
-            &target.rel_path,
-            &source,
-            &parsed.tree,
-            target.language,
-            &existing_utils,
-            &options,
-        );
-        let mut suppression_warnings =
-            rules::collect_suppression_warnings(&source, parsed.tree.root_node(), target.language);
-        config.apply_rule_modes(&mut findings);
-        if let Some(ref changed_lines) = target.changed_lines {
-            findings.retain(|f| f.span.overlaps_lines(changed_lines));
-            suppression_warnings.retain(|w| w.span.overlaps_lines(changed_lines));
-        }
-
-        for f in &findings {
-            report.total_findings += 1;
-            match f.tier {
-                Tier::Safe => report.safe_fixable += 1,
-                Tier::Diagnostic => report.diagnostics += 1,
-            }
-        }
-        report.files_scanned += 1;
-
-        report.files.push(FileReport {
-            path: target.rel_path,
-            language: target.language,
-            status: FileStatus::Scanned,
-            parse_errors: 0,
-            parse_error_span: None,
-            findings,
-            suppression_warnings,
-        });
+    for file in file_reports {
+        record_file_report(&mut report, file);
     }
 
     Ok(report)
+}
+
+#[cfg(feature = "native")]
+fn record_file_report(report: &mut ScanReport, file: FileReport) {
+    if file.status != FileStatus::Scanned {
+        report.files_skipped += 1;
+        report.files.push(file);
+        return;
+    }
+    report.files_scanned += 1;
+    for f in &file.findings {
+        report.total_findings += 1;
+        match f.tier {
+            Tier::Safe => report.safe_fixable += 1,
+            Tier::Diagnostic => report.diagnostics += 1,
+        }
+    }
+    report.files.push(file);
 }
 
 /// Applies Tier 1 provably behavior-preserving AST cleanups with transactional
@@ -181,6 +279,158 @@ pub fn clean_repo_with_timeout(
 }
 
 #[cfg(feature = "native")]
+enum CleanOutcome {
+    Unchanged,
+    Skipped(CleanFileResult),
+    Modified {
+        result: CleanFileResult,
+        pending_write: (PathBuf, String, Vec<u8>, Vec<u8>),
+    },
+}
+
+#[cfg(feature = "native")]
+fn clean_one_target(
+    target: &TargetFile,
+    existing_utils: &[UtilitySymbol],
+    options: &AnalysisOptions,
+    config: &ChiselConfig,
+) -> Result<CleanOutcome> {
+    let Ok(original_bytes) = fs::read(&target.abs_path) else {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            true,
+            "unreadable file".to_string(),
+        )));
+    };
+    let Ok(original) = String::from_utf8(original_bytes.clone()) else {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            true,
+            "non-UTF-8 file".to_string(),
+        )));
+    };
+
+    let baseline_parsed = parse_source(&original, target.language)?;
+    if baseline_parsed.parse_errors > 0 {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            true,
+            format!(
+                "fail-closed: {} syntax parse error(s) in source",
+                baseline_parsed.parse_errors
+            ),
+        )));
+    }
+    let baseline_exports =
+        extract_public_exports(&original, &baseline_parsed.tree, target.language);
+
+    let mut current = original.clone();
+    let mut current_changed_lines = target.changed_lines.clone();
+    let mut rule_counts = BTreeMap::<String, usize>::new();
+
+    for _pass in 0..config.thresholds.max_clean_passes {
+        let parsed = parse_source(&current, target.language)?;
+        if parsed.parse_errors > 0 {
+            break;
+        }
+        let mut findings = analyze_tree_with_options(
+            &target.rel_path,
+            &current,
+            &parsed.tree,
+            target.language,
+            existing_utils,
+            options,
+        );
+        config.apply_rule_modes(&mut findings);
+        let safe_edits: Vec<_> = findings
+            .into_iter()
+            .filter(|f| f.tier == Tier::Safe)
+            .filter(|f| {
+                current_changed_lines
+                    .as_ref()
+                    .is_none_or(|lines| f.span.overlaps_lines(lines))
+            })
+            .filter_map(|f| f.edit)
+            .collect();
+
+        if safe_edits.is_empty() {
+            break;
+        }
+
+        let (next, applied) = apply_non_overlapping_edits(&current, &safe_edits);
+        if applied.is_empty() || next == current {
+            break;
+        }
+
+        if let Some(ref lines) = current_changed_lines {
+            current_changed_lines = Some(remap_changed_lines(&current, &next, lines));
+        }
+        current = next;
+        for edit in applied {
+            *rule_counts.entry(edit.rule_id.clone()).or_default() += 1;
+        }
+    }
+
+    if current == original {
+        return Ok(CleanOutcome::Unchanged);
+    }
+    if let Some(reason) = lone_carriage_return(&original) {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            true,
+            reason,
+        )));
+    }
+
+    // Post-rewrite fail-closed safety gate: re-parse and verify public exports per file.
+    // Skipped files never contaminate or roll back other cleanly verified files.
+    let after_parsed = parse_source(&current, target.language)?;
+    if after_parsed.parse_errors > 0 {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            false,
+            "aborted rewrite: resulting AST had parse errors (original kept untouched)".to_string(),
+        )));
+    }
+
+    let after_exports = extract_public_exports(&current, &after_parsed.tree, target.language);
+    let export_diffs = diff_exports(&target.rel_path, &baseline_exports, &after_exports);
+    if !export_diffs.is_empty() {
+        return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
+            target.rel_path.clone(),
+            false,
+            format!(
+                "aborted rewrite: public export signature changed ({})",
+                export_diffs.join("; ")
+            ),
+        )));
+    }
+
+    let (diff, lines_removed, lines_added) = unified_diff(&target.rel_path, &original, &current);
+    let result = CleanFileResult {
+        path: target.rel_path.clone(),
+        edits_applied: rule_counts.values().sum(),
+        diff,
+        exports_preserved: true,
+        skipped_reason: None,
+        rule_counts,
+        lines_removed,
+        lines_added,
+        net_lines_saved: lines_removed as i64 - lines_added as i64,
+        bytes_saved: original_bytes.len() as i64 - current.len() as i64,
+    };
+    Ok(CleanOutcome::Modified {
+        result,
+        pending_write: (
+            target.abs_path.clone(),
+            target.rel_path.clone(),
+            original_bytes,
+            current.into_bytes(),
+        ),
+    })
+}
+
+#[cfg(feature = "native")]
 pub fn clean_repo_with_config(
     root: &Path,
     scope: &ScanScope,
@@ -194,144 +444,24 @@ pub fn clean_repo_with_config(
     let (_scope_label, targets) = discover_targets_with_ignore(root, scope, &ignore)?;
     let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
 
+    let outcomes = par_map_ordered(&targets, |target| {
+        clean_one_target(target, &existing_utils, &options, config)
+    })?;
+
     let mut file_results = Vec::new();
     let mut pending_writes: Vec<(PathBuf, String, Vec<u8>, Vec<u8>)> = Vec::new();
-
-    for target in targets {
-        let Ok(original_bytes) = fs::read(&target.abs_path) else {
-            file_results.push(CleanFileResult::skipped(
-                target.rel_path,
-                true,
-                "unreadable file".to_string(),
-            ));
-            continue;
-        };
-        let Ok(original) = String::from_utf8(original_bytes.clone()) else {
-            file_results.push(CleanFileResult::skipped(
-                target.rel_path,
-                true,
-                "non-UTF-8 file".to_string(),
-            ));
-            continue;
-        };
-
-        let baseline_parsed = parse_source(&original, target.language)?;
-        if baseline_parsed.parse_errors > 0 {
-            file_results.push(CleanFileResult::skipped(
-                target.rel_path,
-                true,
-                format!(
-                    "fail-closed: {} syntax parse error(s) in source",
-                    baseline_parsed.parse_errors
-                ),
-            ));
-            continue;
-        }
-        let baseline_exports =
-            extract_public_exports(&original, &baseline_parsed.tree, target.language);
-
-        let mut current = original.clone();
-        let mut current_changed_lines = target.changed_lines.clone();
-        let mut rule_counts = BTreeMap::<String, usize>::new();
-
-        for _pass in 0..config.thresholds.max_clean_passes {
-            let parsed = parse_source(&current, target.language)?;
-            if parsed.parse_errors > 0 {
-                break;
-            }
-            let mut findings = analyze_tree_with_options(
-                &target.rel_path,
-                &current,
-                &parsed.tree,
-                target.language,
-                &existing_utils,
-                &options,
-            );
-            config.apply_rule_modes(&mut findings);
-            let safe_edits: Vec<_> = findings
-                .into_iter()
-                .filter(|f| f.tier == Tier::Safe)
-                .filter(|f| {
-                    current_changed_lines
-                        .as_ref()
-                        .is_none_or(|lines| f.span.overlaps_lines(lines))
-                })
-                .filter_map(|f| f.edit)
-                .collect();
-
-            if safe_edits.is_empty() {
-                break;
-            }
-
-            let (next, applied) = apply_non_overlapping_edits(&current, &safe_edits);
-            if applied.is_empty() || next == current {
-                break;
-            }
-
-            if let Some(ref lines) = current_changed_lines {
-                current_changed_lines = Some(remap_changed_lines(&current, &next, lines));
-            }
-            current = next;
-            for edit in applied {
-                *rule_counts.entry(edit.rule_id.clone()).or_default() += 1;
+    for outcome in outcomes {
+        match outcome {
+            CleanOutcome::Unchanged => {}
+            CleanOutcome::Skipped(result) => file_results.push(result),
+            CleanOutcome::Modified {
+                result,
+                pending_write,
+            } => {
+                file_results.push(result);
+                pending_writes.push(pending_write);
             }
         }
-
-        if current == original {
-            continue;
-        }
-        if let Some(reason) = lone_carriage_return(&original) {
-            file_results.push(CleanFileResult::skipped(target.rel_path, true, reason));
-            continue;
-        }
-
-        // Post-rewrite fail-closed safety gate: re-parse and verify public exports per file.
-        // Skipped files never contaminate or roll back other cleanly verified files.
-        let after_parsed = parse_source(&current, target.language)?;
-        if after_parsed.parse_errors > 0 {
-            file_results.push(CleanFileResult::skipped(
-                target.rel_path,
-                false,
-                "aborted rewrite: resulting AST had parse errors (original kept untouched)"
-                    .to_string(),
-            ));
-            continue;
-        }
-
-        let after_exports = extract_public_exports(&current, &after_parsed.tree, target.language);
-        let export_diffs = diff_exports(&target.rel_path, &baseline_exports, &after_exports);
-        if !export_diffs.is_empty() {
-            file_results.push(CleanFileResult::skipped(
-                target.rel_path,
-                false,
-                format!(
-                    "aborted rewrite: public export signature changed ({})",
-                    export_diffs.join("; ")
-                ),
-            ));
-            continue;
-        }
-
-        let (diff, lines_removed, lines_added) =
-            unified_diff(&target.rel_path, &original, &current);
-        file_results.push(CleanFileResult {
-            path: target.rel_path.clone(),
-            edits_applied: rule_counts.values().sum(),
-            diff,
-            exports_preserved: true,
-            skipped_reason: None,
-            rule_counts,
-            lines_removed,
-            lines_added,
-            net_lines_saved: lines_removed as i64 - lines_added as i64,
-            bytes_saved: original_bytes.len() as i64 - current.len() as i64,
-        });
-        pending_writes.push((
-            target.abs_path,
-            target.rel_path,
-            original_bytes,
-            current.into_bytes(),
-        ));
     }
 
     let mut rolled_back = false;
@@ -549,6 +679,37 @@ fn lone_carriage_return(source: &str) -> Option<String> {
     Some(format!(
         "fail-closed: line {line} has a carriage return without a line feed, which compilers may read as a line break the parser does not see"
     ))
+}
+
+/// Returns `true` when applying a single Tier 1 `edit` to `source` passes all fail-closed
+/// rewrite safety gates: no bare `\r` line breaks, zero parse errors before and after,
+/// and identical public export signatures.
+pub fn is_safe_single_edit(
+    source: &str,
+    language: Language,
+    edit: &crate::model::TextEdit,
+) -> bool {
+    if lone_carriage_return(source).is_some() {
+        return false;
+    }
+    let Ok(before) = parse_source(source, language) else {
+        return false;
+    };
+    if before.parse_errors > 0 {
+        return false;
+    }
+    let (after_src, applied) = apply_non_overlapping_edits(source, std::slice::from_ref(edit));
+    if applied.is_empty() || after_src == source {
+        return false;
+    }
+    let Ok(after) = parse_source(&after_src, language) else {
+        return false;
+    };
+    if after.parse_errors > 0 {
+        return false;
+    }
+    extract_public_exports(source, &before.tree, language)
+        == extract_public_exports(&after_src, &after.tree, language)
 }
 
 /// In-memory equivalent of a dry-run `clean_repo` on one file, with the same passes and
@@ -1193,6 +1354,63 @@ export function legacyCheck(n: number): boolean {
         assert!(final_src.contains("if (n > 0)"));
         assert!(final_src.contains("return x >= 10;"));
         assert!(!final_src.contains("// Check if x is at least 10"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn parallel_scan_and_clean_preserve_deterministic_order() {
+        let items: Vec<usize> = (0..40).collect();
+        let doubled = par_map_ordered(&items, |&n| Ok(n * 2)).unwrap();
+        assert_eq!(doubled, (0..40).map(|n| n * 2).collect::<Vec<_>>());
+
+        // On multi-item failure, returns the lowest-index error deterministically.
+        let err = par_map_ordered(&items, |&n| {
+            if n == 5 || n == 20 {
+                Err(ChiselError::PathNotFound(PathBuf::from(format!("err-{n}"))))
+            } else {
+                Ok(n)
+            }
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("err-5"), "{err}");
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("codechisel-parallel-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        for idx in 0..24 {
+            let name = format!("f{idx:02}.ts");
+            let content = format!(
+                "// ==========================================\nexport function fn{idx}(x: number): boolean {{\n  if (x > {idx}) {{ return true; }} else {{ return false; }}\n}}\n"
+            );
+            fs::write(temp_dir.join(name), content).unwrap();
+        }
+        // Deeply nested AST across parallel worker threads must not overflow worker stacks.
+        let deep = format!(
+            "export function deep(x: number) {{\n{}return x;\n{}}}\n",
+            "if (x > 0) {\n".repeat(400),
+            "}\n".repeat(400)
+        );
+        fs::write(temp_dir.join("z_deep.ts"), deep).unwrap();
+
+        let first = scan_repo(&temp_dir, &ScanScope::All).unwrap();
+        let second = scan_repo(&temp_dir, &ScanScope::All).unwrap();
+        assert_eq!(first.files_scanned, 25);
+        assert_eq!(first.safe_fixable, 48);
+        let paths_first: Vec<&str> = first.files.iter().map(|f| f.path.as_str()).collect();
+        let paths_second: Vec<&str> = second.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths_first, paths_second);
+        assert!(paths_first.windows(2).all(|w| w[0] < w[1]));
+
+        let cleaned = clean_repo(&temp_dir, &ScanScope::All, true, None).unwrap();
+        assert_eq!(cleaned.files_modified, 24);
+        assert_eq!(cleaned.total_edits, 48);
+        let cleaned_paths: Vec<&str> = cleaned.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(cleaned_paths, &paths_first[..24]);
+
+        let rescan = scan_repo(&temp_dir, &ScanScope::All).unwrap();
+        assert_eq!(rescan.safe_fixable, 0);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
