@@ -1,12 +1,12 @@
 use crate::config::{IgnoreMatcher, ProfileConfig};
-use crate::diff::walk_directory_with_ignore;
+use crate::diff::{walk_directory_with_ignore, walk_files_with_ignore};
 use crate::error::{ChiselError, Result};
 use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_file};
 use crate::model::{Language, LanguageFamily, RepoConventions, TargetFile, UtilitySymbol};
-use crate::rules::normalize_symbol_name;
+use crate::rules::{HeaderMacros, normalize_symbol_name};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tree_sitter::Node;
 
 const MAX_PROFILE_FILES: usize = 400;
@@ -224,6 +224,73 @@ pub fn index_repo_utilities_with(
         return Vec::new();
     };
     extract_utility_symbols(&files, utility_dirs)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HEADER_INDEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Header extensions whose `#define`s other C and C++ files can include, including template
+/// and inline-definition files that no grammar is registered for.
+const HEADER_EXTENSIONS: &[&str] = &[
+    "h", "hpp", "hh", "hxx", "h++", "inl", "inc", "ipp", "tcc", "tpp",
+];
+/// Larger headers are generated tables or amalgamations; skipping one only loses blocks.
+const MAX_HEADER_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Whether `path` has a C or C++ header extension the header index reads.
+pub fn is_header_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| HEADER_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Indexes the `#define`s in every C and C++ header under `root`, with the same ignore rules
+/// and skipped directories as the rest of the scan. Unreadable and oversized headers are
+/// left out.
+pub fn index_header_macros_with(root: &Path, ignore: &IgnoreMatcher) -> HeaderMacros {
+    let headers = index_header_files_with(root, ignore);
+    HeaderMacros::merge_all(headers.iter().map(|(_, macros)| macros))
+}
+
+/// The `#define`s of each header under `root`, keyed by canonical path, so a caller can
+/// replace one header's entry (such as an unsaved editor buffer) without re-reading the rest.
+pub fn index_header_files_with(
+    root: &Path,
+    ignore: &IgnoreMatcher,
+) -> Vec<(PathBuf, HeaderMacros)> {
+    #[cfg(test)]
+    HEADER_INDEX_CALLS.with(|calls| calls.set(calls.get() + 1));
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    let header_language = |path: &Path| {
+        is_header_file(path).then(|| Language::from_path(path).unwrap_or(Language::Cpp))
+    };
+    let Ok(headers) =
+        walk_files_with_ignore(&canonical_root, &canonical_root, ignore, header_language)
+    else {
+        return Vec::new();
+    };
+    crate::par_map_ordered(&headers, |target| {
+        Ok((
+            target.abs_path.clone(),
+            header_macros_from_file(&target.abs_path),
+        ))
+    })
+    .unwrap_or_default()
+}
+
+/// The `#define`s of one header file, or none when it is unreadable or oversized.
+pub fn header_macros_from_file(path: &Path) -> HeaderMacros {
+    let mut macros = HeaderMacros::default();
+    let small = fs::metadata(path).is_ok_and(|m| m.len() <= MAX_HEADER_BYTES);
+    if small && let Ok(bytes) = fs::read(path) {
+        // One Latin-1 `©` in a license comment must not drop every `#define` after it.
+        macros.add_header(&String::from_utf8_lossy(&bytes));
+    }
+    macros
 }
 
 fn extract_utility_symbols(files: &[TargetFile], utility_dirs: &[String]) -> Vec<UtilitySymbol> {

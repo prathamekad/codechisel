@@ -29,14 +29,16 @@ use crate::model::{
     UtilitySymbol, VerifyResult,
 };
 #[cfg(feature = "native")]
-use crate::profiler::{index_repo_utilities_with, profile_repository_with};
+use crate::profiler::{
+    index_header_macros_with, index_repo_utilities_with, profile_repository_with,
+};
 use crate::rewrite::apply_non_overlapping_edits;
 #[cfg(feature = "native")]
 use crate::rewrite::remap_changed_lines;
 use crate::rewrite::unified_diff;
-use crate::rules::analyze_tree;
+use crate::rules::analyze_parsed;
 #[cfg(feature = "native")]
-use crate::rules::{AnalysisOptions, analyze_tree_with_options};
+use crate::rules::{AnalysisOptions, HeaderMacros, analyze_tree_in_repo};
 #[cfg(feature = "native")]
 use crate::verify::{CommandOutcome, build_verify_result, diff_exports, run_verify_command};
 use serde::{Deserialize, Serialize};
@@ -142,6 +144,7 @@ where
 fn scan_one_target(
     target: &TargetFile,
     existing_utils: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
     options: &AnalysisOptions,
     config: &ChiselConfig,
 ) -> Result<FileReport> {
@@ -170,12 +173,13 @@ fn scan_one_target(
         });
     }
 
-    let mut findings = analyze_tree_with_options(
+    let mut findings = analyze_tree_in_repo(
         &target.rel_path,
         &source,
-        &parsed.tree,
+        &parsed,
         language,
         existing_utils,
+        header_macros,
         options,
     );
     let mut suppression_warnings =
@@ -221,8 +225,9 @@ pub fn scan_repo_with_config(
         return Ok(report);
     }
     let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
+    let header_macros = header_macros_for(root, &ignore, &targets);
     let file_reports = par_map_ordered(&targets, |target| {
-        scan_one_target(target, &existing_utils, &options, config)
+        scan_one_target(target, &existing_utils, &header_macros, &options, config)
     })?;
 
     for file in file_reports {
@@ -230,6 +235,23 @@ pub fn scan_repo_with_config(
     }
 
     Ok(report)
+}
+
+/// Header `#define`s matter only to C and C++ files, so other scopes never read headers.
+#[cfg(feature = "native")]
+fn header_macros_for(
+    root: &Path,
+    ignore: &crate::config::IgnoreMatcher,
+    targets: &[TargetFile],
+) -> HeaderMacros {
+    if targets
+        .iter()
+        .any(|t| t.language.family() == crate::model::LanguageFamily::CCpp)
+    {
+        index_header_macros_with(root, ignore)
+    } else {
+        HeaderMacros::default()
+    }
 }
 
 #[cfg(feature = "native")]
@@ -292,6 +314,7 @@ enum CleanOutcome {
 fn clean_one_target(
     target: &TargetFile,
     existing_utils: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
     options: &AnalysisOptions,
     config: &ChiselConfig,
 ) -> Result<CleanOutcome> {
@@ -332,12 +355,13 @@ fn clean_one_target(
         if parsed.parse_errors > 0 {
             break;
         }
-        let mut findings = analyze_tree_with_options(
+        let mut findings = analyze_tree_in_repo(
             &target.rel_path,
             &current,
-            &parsed.tree,
+            &parsed,
             language,
             existing_utils,
+            header_macros,
             options,
         );
         config.apply_rule_modes(&mut findings);
@@ -442,9 +466,10 @@ pub fn clean_repo_with_config(
     let options = config.analysis_options();
     let (_scope_label, targets) = discover_targets_with_ignore(root, scope, &ignore)?;
     let existing_utils = index_repo_utilities_with(root, &ignore, &config.profile.utility_dirs);
+    let header_macros = header_macros_for(root, &ignore, &targets);
 
     let outcomes = par_map_ordered(&targets, |target| {
-        clean_one_target(target, &existing_utils, &options, config)
+        clean_one_target(target, &existing_utils, &header_macros, &options, config)
     })?;
 
     let mut file_results = Vec::new();
@@ -649,7 +674,7 @@ pub fn analyze_source_snippet(
     if parsed.parse_errors > 0 {
         return Ok(Vec::new());
     }
-    Ok(analyze_tree(file, source, &parsed.tree, language, &[]))
+    Ok(analyze_parsed(file, source, &parsed, language, &[]))
 }
 
 /// Result of [`clean_source_snippet`]: the findings on the original source, the cleaned
@@ -723,7 +748,7 @@ pub fn clean_source_snippet(
         language,
         parse_errors: baseline.parse_errors,
         parse_error_span: (baseline.parse_errors > 0)
-            .then_some(baseline.first_error)
+            .then(|| baseline.first_error.clone())
             .flatten(),
         findings: Vec::new(),
         cleaned: source.to_string(),
@@ -740,7 +765,7 @@ pub fn clean_source_snippet(
         ));
         return Ok(result);
     }
-    result.findings = analyze_tree(file, source, &baseline.tree, language, &[]);
+    result.findings = analyze_parsed(file, source, &baseline, language, &[]);
     let baseline_exports = extract_public_exports(source, &baseline.tree, language);
 
     let mut current = source.to_string();
@@ -750,7 +775,7 @@ pub fn clean_source_snippet(
         if parsed.parse_errors > 0 {
             break;
         }
-        let safe_edits: Vec<_> = analyze_tree(file, &current, &parsed.tree, language, &[])
+        let safe_edits: Vec<_> = analyze_parsed(file, &current, &parsed, language, &[])
             .into_iter()
             .filter(|f| f.tier == Tier::Safe)
             .filter_map(|f| f.edit)
@@ -1000,8 +1025,14 @@ def get_user():
         assert_eq!(report.diagnostics, 0);
 
         let scope = ScanScope::Paths(vec!["fixtures/ts_slop/sample.ts".into()]);
+        profiler::HEADER_INDEX_CALLS.set(0);
         scan_repo(&root, &scope).unwrap();
         assert_eq!(profiler::INDEX_CALLS.get(), 1);
+        assert_eq!(
+            profiler::HEADER_INDEX_CALLS.get(),
+            0,
+            "a scope without C or C++ files never reads headers"
+        );
     }
 
     #[test]

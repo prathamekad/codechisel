@@ -3,9 +3,11 @@ use crate::lang::{
     signature_text_until,
 };
 use crate::model::{ExportSignature, Finding, Language, Severity, Span, UtilitySymbol};
+use crate::rules::HeaderMacros;
 use crate::rules::cpp_rules::{
-    PrimitiveVars, collect_primitive_vars, is_strictly_builtin_cpp_bool,
+    BuiltinVars, collect_builtin_vars_except_macros, is_strictly_builtin_bool_with_pointers,
 };
+use crate::rules::header_macros::is_null_literal_body;
 use crate::rules::java_rules::find_call_shaped_line;
 use crate::rules::{
     NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util,
@@ -124,7 +126,26 @@ impl LanguageAdapter for CAdapter {
         existing_utils: &[UtilitySymbol],
         findings: &mut Vec<Finding>,
     ) {
-        check_c(file, source, root, existing_utils, findings);
+        check_c(
+            file,
+            source,
+            root,
+            existing_utils,
+            &HeaderMacros::default(),
+            findings,
+        );
+    }
+
+    fn check_rules_with_macros(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        header_macros: &HeaderMacros,
+        findings: &mut Vec<Finding>,
+    ) {
+        check_c(file, source, root, existing_utils, header_macros, findings);
     }
 
     fn fn_node_kinds(&self) -> &'static [&'static str] {
@@ -168,8 +189,8 @@ struct BoolContext<'a> {
     source: &'a str,
     bools_redefined: bool,
     operands: &'a OperandNames<'a>,
-    /// Primitive locals of the enclosing function; collected for `.h` files only.
-    header_vars: Option<&'a PrimitiveVars<'a>>,
+    /// Primitive and pointer locals of the enclosing function; collected for `.h` files only.
+    header_vars: Option<&'a BuiltinVars<'a>>,
 }
 
 struct WalkFrame<'a> {
@@ -186,16 +207,19 @@ fn check_c(
     source: &str,
     root: Node<'_>,
     existing_utils: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
     findings: &mut Vec<Finding>,
 ) {
     let ident_counts = count_identifiers(root, source);
     let util_map = utility_map(existing_utils, file);
     let macros = function_macro_names(root, source);
-    let operands = OperandNames::collect(root, source);
-    let bools_redefined = redefines_bool_macros(root, source);
+    let operands = OperandNames::collect(root, source, header_macros);
+    let bools_redefined = redefines_bool_macros(root, source)
+        || header_macros.defines("true")
+        || header_macros.defines("false");
     let is_header = is_header(file);
 
-    let mut fn_vars: Vec<PrimitiveVars<'_>> = Vec::new();
+    let mut fn_vars: Vec<BuiltinVars<'_>> = Vec::new();
     let mut stack = vec![WalkFrame {
         node: root,
         parent_kind: "",
@@ -208,7 +232,11 @@ fn check_c(
         let node = frame.node;
         let kind = node.kind();
         if is_header && kind == "function_definition" {
-            fn_vars.push(collect_primitive_vars(node, source));
+            fn_vars.push(collect_builtin_vars_except_macros(
+                node,
+                source,
+                header_macros,
+            ));
             frame.vars = Some(fn_vars.len() - 1);
         }
         let ctx = BoolContext {
@@ -245,8 +273,8 @@ fn check_c(
             check_fn_docs(file, source, node, findings);
         }
 
-        frame.in_opaque |=
-            UNEVALUATED_EXPR_KINDS.contains(&kind) || is_macro_call(node, source, &macros);
+        frame.in_opaque |= UNEVALUATED_EXPR_KINDS.contains(&kind)
+            || is_macro_call(node, source, &macros, header_macros);
         push_children(&frame, &mut cursor, &mut stack);
     }
 }
@@ -517,8 +545,13 @@ pub(super) fn function_macro_names<'a>(root: Node<'_>, source: &'a str) -> HashS
 
 /// A macro can stringify or decompose its arguments (`assert(x)`, `REQUIRE(a == b)`), so their
 /// spelling is observable. Macros from other files are recognized by an all-caps or
-/// assert-like name.
-pub(super) fn is_macro_call(node: Node<'_>, source: &str, macros: &HashSet<&str>) -> bool {
+/// assert-like name, or by the repository header index.
+pub(super) fn is_macro_call(
+    node: Node<'_>,
+    source: &str,
+    macros: &HashSet<&str>,
+    header_macros: &HeaderMacros,
+) -> bool {
     if node.kind() != "call_expression" {
         return false;
     }
@@ -529,7 +562,10 @@ pub(super) fn is_macro_call(node: Node<'_>, source: &str, macros: &HashSet<&str>
         return false;
     };
     let name = node_text(callee, source);
-    macros.contains(name) || is_all_caps(name) || name.to_ascii_lowercase().contains("assert")
+    macros.contains(name)
+        || header_macros.is_opaque(name)
+        || is_all_caps(name)
+        || name.to_ascii_lowercase().contains("assert")
 }
 
 fn is_all_caps(name: &str) -> bool {
@@ -543,11 +579,17 @@ fn is_all_caps(name: &str) -> bool {
 struct OperandNames<'a> {
     single_value: HashSet<&'a str>,
     regrouping: HashSet<&'a str>,
+    /// Names this file `#define`s to anything but a built-in null pointer constant.
+    non_null: HashSet<&'a str>,
+    header_macros: Option<&'a HeaderMacros>,
 }
 
 impl<'a> OperandNames<'a> {
-    fn collect(root: Node<'_>, source: &'a str) -> Self {
-        let mut names = Self::default();
+    fn collect(root: Node<'_>, source: &'a str, header_macros: &'a HeaderMacros) -> Self {
+        let mut names = Self {
+            header_macros: Some(header_macros),
+            ..Self::default()
+        };
         let mut stack = vec![root];
         let mut cursor = root.walk();
         while let Some(node) = stack.pop() {
@@ -558,21 +600,40 @@ impl<'a> OperandNames<'a> {
             match node.kind() {
                 "enumerator" => names.single_value.extend(name()),
                 "preproc_def" => {
-                    let is_single = node
+                    let value = node
                         .child_by_field_name("value")
-                        .is_some_and(|v| is_single_value_body(node_text(v, source).trim()));
-                    if is_single {
+                        .map(|v| node_text(v, source).trim());
+                    if value.is_some_and(is_single_value_body) {
                         names.single_value.extend(name());
                     } else {
                         names.regrouping.extend(name());
                     }
+                    if !value.is_some_and(is_null_literal_body) {
+                        names.non_null.extend(name());
+                    }
                 }
-                "preproc_function_def" => names.regrouping.extend(name()),
+                "preproc_function_def" => {
+                    names.regrouping.extend(name());
+                    names.non_null.extend(name());
+                }
                 _ => {}
             }
             stack.extend(node.named_children(&mut cursor));
         }
         names
+    }
+
+    /// Whether `name` may regroup the expression around it: a function-like or multi-token
+    /// macro from this file or a repository header.
+    fn regroups(&self, name: &str) -> bool {
+        self.regrouping.contains(name) || self.header_macros.is_some_and(|m| m.is_opaque(name))
+    }
+
+    /// Whether `NULL` or `nullptr` is the built-in null pointer constant: no macro in this file
+    /// or a repository header defines it to anything else.
+    fn is_builtin_null(&self, name: &str) -> bool {
+        !self.non_null.contains(name)
+            && !self.header_macros.is_some_and(|m| m.defines_non_null(name))
     }
 
     /// Whether every name in `expr` stands for one value. An all-caps name this file does not
@@ -585,10 +646,11 @@ impl<'a> OperandNames<'a> {
                 "identifier" => {
                     let name = node_text(node, source);
                     let looks_like_macro = name.len() > 1 && is_all_caps(name);
-                    !self.regrouping.contains(name)
-                        && (!looks_like_macro || self.single_value.contains(name))
+                    !self.regroups(name) && (!looks_like_macro || self.single_value.contains(name))
                 }
                 "true" | "false" => bool_literal(node, source).is_some(),
+                // The grammar reads `NULL` as a literal, but a file may still redefine it.
+                "null" => !self.regroups(node_text(node, source)),
                 _ => true,
             };
             if !is_known {
@@ -601,7 +663,7 @@ impl<'a> OperandNames<'a> {
 }
 
 /// A number, optionally signed, or one fully parenthesized expression.
-fn is_single_value_body(body: &str) -> bool {
+pub(super) fn is_single_value_body(body: &str) -> bool {
     let digits = body.trim_start_matches(['+', '-']);
     if body.len() - digits.len() <= 1
         && digits.starts_with(|c: char| c.is_ascii_digit())
@@ -648,14 +710,36 @@ fn is_provable_c_bool(cond: Node<'_>, source: &str) -> bool {
 
 /// Beyond being a boolean shape, no operand may be a macro that regroups the expression. A
 /// `.h` file that parses as C may also be included from C++, where `a == b` can call an
-/// overloaded operator, so headers need operands that are locally proven primitive.
+/// overloaded operator, so headers need operands that are locally proven primitive, or
+/// pointers compared with `==` or `!=`.
 fn is_rewritable_c_bool(ctx: &BoolContext<'_>, cond: Node<'_>) -> bool {
     is_provable_c_bool(cond, ctx.source)
         && ctx.operands.are_single_values(cond, ctx.source)
         && (!is_header(ctx.file)
-            || ctx
-                .header_vars
-                .is_some_and(|vars| is_strictly_builtin_cpp_bool(cond, ctx.source, vars)))
+            || ctx.header_vars.is_some_and(|vars| {
+                let is_pointer_operand = |node: Node<'_>| is_pointer_operand(ctx, vars, node);
+                is_strictly_builtin_bool_with_pointers(
+                    cond,
+                    ctx.source,
+                    &vars.primitives,
+                    &is_pointer_operand,
+                )
+            }))
+}
+
+/// A pointer local or parameter in scope at `node`, or `NULL` / `nullptr` when every macro in
+/// this file or a repository header that defines it gives it a null literal body. Any other
+/// body, even one value such as `(make_null())`, may be a C++ object with its own `==`.
+fn is_pointer_operand(ctx: &BoolContext<'_>, vars: &BuiltinVars<'_>, node: Node<'_>) -> bool {
+    let text = node_text(node, ctx.source);
+    match node.kind() {
+        "identifier" => vars.pointers.get(text).is_some_and(|scopes| {
+            let at = node.start_byte();
+            scopes.iter().any(|&(start, end)| start <= at && at < end)
+        }),
+        "null" => matches!(text, "NULL" | "nullptr") && ctx.operands.is_builtin_null(text),
+        _ => false,
+    }
 }
 
 fn is_header(file: &str) -> bool {

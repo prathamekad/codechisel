@@ -1,5 +1,6 @@
 use crate::error::{ChiselError, Result};
 use crate::model::{ExportSignature, Finding, Language, LanguageFamily, Span, UtilitySymbol};
+use crate::rules::HeaderMacros;
 use crate::rules::c_rules::CAdapter;
 use crate::rules::cpp_rules::CppAdapter;
 use crate::rules::csharp_rules::CSharpAdapter;
@@ -12,6 +13,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
+
+mod macro_mask;
 
 /// How a language spells comments, so comment rules and the profiler stay grammar-agnostic.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +52,19 @@ pub trait LanguageAdapter: Sync {
         existing_utils: &[UtilitySymbol],
         findings: &mut Vec<Finding>,
     );
+    /// Like `check_rules`, with the `#define`s indexed from the repository's C and C++
+    /// headers. Only the C and C++ adapters read them.
+    fn check_rules_with_macros(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        _header_macros: &HeaderMacros,
+        findings: &mut Vec<Finding>,
+    ) {
+        self.check_rules(file, source, root, existing_utils, findings);
+    }
     /// Node kinds counted as functions when profiling average function length.
     fn fn_node_kinds(&self) -> &'static [&'static str];
     /// `ExportSignature::kind` values the utility index treats as reusable functions.
@@ -283,6 +299,14 @@ pub struct ParsedFile {
     pub parse_errors: usize,
     /// Earliest error or missing node; `None` when `parse_errors` is zero.
     pub first_error: Option<Span>,
+    /// C/C++ annotation macros blanked out for parsing only (see `macro_mask`). Non-zero
+    /// only for a file that fails to parse as written and parses cleanly once they are
+    /// masked; the tree's byte offsets and positions still match the original source.
+    pub masked_macros: usize,
+    /// Byte ranges of `source` that the masked macros cover, in source order. The tree has
+    /// only whitespace there, so rules that must see every token (such as the line-number
+    /// guard) read these slices of the original source.
+    pub masked_ranges: Vec<(usize, usize)>,
 }
 
 pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
@@ -306,29 +330,49 @@ pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
         })?;
 
     let (parse_errors, first_error) = find_parse_errors(tree.root_node());
+    if parse_errors > 0
+        && language.family() == LanguageFamily::CCpp
+        && let Some((tree, masked_ranges)) = macro_mask::reparse(&mut parser, text.as_ref())
+    {
+        return Ok(ParsedFile {
+            tree,
+            parse_errors: 0,
+            first_error: None,
+            masked_macros: masked_ranges.len(),
+            masked_ranges,
+        });
+    }
     Ok(ParsedFile {
         tree,
         parse_errors,
         first_error,
+        masked_macros: 0,
+        masked_ranges: Vec::new(),
     })
 }
 
 /// Parses `path`, resolving the `.h` ambiguity: a header registered as C is read as C++ when
 /// C cannot parse it as well, or when it only parses by taking C++ keywords for identifiers.
-/// Callers must use the returned language.
+/// Callers must use the returned language. A header that only parses as C with macros
+/// masked is read as C++ when C++ parses it as written.
 pub fn parse_file(path: &str, source: &str, language: Language) -> Result<(Language, ParsedFile)> {
     let parsed = parse_source(source, language)?;
     let is_ambiguous_header = language == Language::C
         && Path::new(path)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("h"));
-    if !is_ambiguous_header
-        || (parsed.parse_errors == 0 && !names_cpp_keyword(parsed.tree.root_node(), source))
-    {
+    let parses_as_c =
+        parsed.parse_errors == 0 && !names_cpp_keyword(parsed.tree.root_node(), source);
+    if !is_ambiguous_header || (parses_as_c && parsed.masked_macros == 0) {
         return Ok((language, parsed));
     }
     let as_cpp = parse_source(source, Language::Cpp)?;
-    if as_cpp.parse_errors == 0 || as_cpp.parse_errors < parsed.parse_errors {
+    let prefer_cpp = if parses_as_c {
+        as_cpp.parse_errors == 0 && as_cpp.masked_macros == 0
+    } else {
+        as_cpp.parse_errors == 0 || as_cpp.parse_errors < parsed.parse_errors
+    };
+    if prefer_cpp {
         Ok((Language::Cpp, as_cpp))
     } else {
         Ok((language, parsed))
@@ -399,18 +443,31 @@ fn mask_split_extern_c(source: &str) -> Cow<'_, str> {
             }
         }
     }
-    let closes = masks
-        .iter()
-        .filter(|(start, _)| source[*start..].starts_with('}'))
-        .count();
-    if closes * 2 != masks.len() || masks.is_empty() {
+    let pairs = pair_extern_c_halves(source, &masks);
+    if pairs.is_empty() {
         return Cow::Borrowed(source);
     }
     let mut masked = source.to_string();
-    for (start, end) in masks {
+    for (start, end) in pairs {
         masked.replace_range(start..end, &" ".repeat(end - start));
     }
     Cow::Owned(masked)
+}
+
+/// Pairs each `}` half with the innermost `extern "C" {` half still open before it, so nested
+/// splits pair inside out. A `}` with no open before it, or an open that nothing closes,
+/// stays as written: masking only one half would unbalance braces the grammar currently sees.
+fn pair_extern_c_halves(source: &str, halves: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    for &half in halves {
+        if !source[half.0..].starts_with('}') {
+            open.push(half);
+        } else if let Some(opened) = open.pop() {
+            pairs.extend([opened, half]);
+        }
+    }
+    pairs
 }
 
 /// Number of error and missing nodes, and the span of the one that starts first. Walks
@@ -805,5 +862,84 @@ mod tests {
         }
         assert_eq!(Language::from_path(Path::new("notes.txt")), None);
         assert_eq!(Language::from_path(Path::new("Makefile")), None);
+    }
+
+    const OPEN: &str = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n";
+    const CLOSE: &str = "#ifdef __cplusplus\n}\n#endif\n";
+
+    fn masked_lines(source: &str) -> Vec<String> {
+        let masked = mask_split_extern_c(source);
+        assert_eq!(masked.len(), source.len(), "offsets must not move");
+        masked.lines().map(|line| line.trim().to_string()).collect()
+    }
+
+    #[test]
+    fn split_extern_c_masks_a_paired_open_and_close() {
+        let source = format!("{OPEN}int f(void);\n{CLOSE}");
+        let lines = masked_lines(&source);
+        assert_eq!(lines[1], "");
+        assert_eq!(lines[3], "int f(void);");
+        assert_eq!(lines[5], "");
+        let parsed = parse_source(&source, Language::C).unwrap();
+        assert_eq!(parsed.parse_errors, 0);
+    }
+
+    #[test]
+    fn split_extern_c_masks_every_sequential_pair() {
+        let source = format!("{OPEN}int f(void);\n{CLOSE}{OPEN}int g(void);\n{CLOSE}");
+        let masked = mask_split_extern_c(&source);
+        assert!(!masked.contains("extern"), "{masked}");
+        assert!(!masked.contains('}'), "{masked}");
+    }
+
+    #[test]
+    fn split_extern_c_pairs_nested_halves_inside_out() {
+        let source = format!("{OPEN}{OPEN}int f(void);\n{CLOSE}{CLOSE}");
+        let masked = mask_split_extern_c(&source);
+        assert!(!masked.contains("extern"), "{masked}");
+        assert!(!masked.contains('}'), "{masked}");
+        let source = format!("{OPEN}{OPEN}int f(void);\n{CLOSE}");
+        let lines = masked_lines(&source);
+        assert_eq!(lines[1], "extern \"C\" {", "outer orphan open stays");
+        assert_eq!(lines[4], "", "inner open pairs with the close");
+    }
+
+    #[test]
+    fn masked_ranges_cover_the_masked_macro_text() {
+        let src = "void f() LOCKS_EXCLUDED(mu_) {}\n";
+        let parsed = parse_source(src, Language::Cpp).unwrap();
+        assert_eq!(parsed.masked_macros, parsed.masked_ranges.len());
+        let texts: Vec<&str> = parsed
+            .masked_ranges
+            .iter()
+            .map(|&(s, e)| &src[s..e])
+            .collect();
+        assert_eq!(texts, ["LOCKS_EXCLUDED(mu_)"]);
+        let clean = parse_source("int x;\n", Language::C).unwrap();
+        assert!(clean.masked_ranges.is_empty());
+    }
+
+    #[test]
+    fn split_extern_c_leaves_a_close_before_an_open() {
+        let source = format!("{CLOSE}int f(void);\n{OPEN}");
+        assert!(matches!(mask_split_extern_c(&source), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn split_extern_c_leaves_unpaired_halves() {
+        let open_only = format!("{OPEN}int f(void);\n");
+        assert!(matches!(mask_split_extern_c(&open_only), Cow::Borrowed(_)));
+        let close_only = format!("int f(void);\n{CLOSE}");
+        assert!(matches!(mask_split_extern_c(&close_only), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn split_extern_c_masks_only_the_matched_pair_among_strays() {
+        let source = format!("{CLOSE}{OPEN}int f(void);\n{CLOSE}{OPEN}");
+        let lines = masked_lines(&source);
+        assert_eq!(lines[1], "}", "leading stray close stays");
+        assert_eq!(lines[4], "", "paired open is masked");
+        assert_eq!(lines[8], "", "paired close is masked");
+        assert_eq!(lines[11], "extern \"C\" {", "trailing orphan open stays");
     }
 }

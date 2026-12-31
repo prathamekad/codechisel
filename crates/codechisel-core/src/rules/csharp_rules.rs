@@ -207,8 +207,9 @@ enum PrimKind {
 }
 
 /// Locally declared non-nullable primitive variables for one function scope.
-/// Any identifier declared with a non-primitive, nullable, `var`, or conflicting type is
-/// mapped to `None` (poisoned) and never treated as primitive.
+/// Any identifier declared with a non-primitive, nullable, or conflicting type, or with `var`
+/// and an initializer that is not provably primitive, is mapped to `None` (poisoned) and never
+/// treated as primitive.
 #[derive(Default)]
 struct LocalPrimVars {
     vars: HashMap<String, LocalVar>,
@@ -220,24 +221,51 @@ struct LocalPrimVars {
 #[derive(Clone)]
 struct LocalVar {
     kind: Option<PrimKind>,
+    /// Declared with `var`, with the type inferred from its initializer. Only the scope that
+    /// declares it relies on that inference, never a lambda or local function inside it.
+    inferred: bool,
     /// Byte ranges where the local is in scope. Outside them the same name may be a field of
     /// a user-defined type.
     scopes: Vec<(usize, usize)>,
 }
 
+impl LocalVar {
+    fn kind_at(&self, at: usize) -> Option<PrimKind> {
+        self.scopes
+            .iter()
+            .any(|&(start, end)| start <= at && at < end)
+            .then_some(self.kind)
+            .flatten()
+    }
+}
+
 impl LocalPrimVars {
     fn record(&mut self, name: &str, kind: Option<PrimKind>, scope: (usize, usize)) {
+        self.record_var(name, kind, false, scope);
+    }
+
+    fn record_var(
+        &mut self,
+        name: &str,
+        kind: Option<PrimKind>,
+        inferred: bool,
+        scope: (usize, usize),
+    ) {
         match self.vars.get_mut(name) {
             Some(existing) => {
                 if existing.kind != kind {
                     existing.kind = None;
                 }
+                existing.inferred |= inferred;
                 existing.scopes.push(scope);
             }
             None => {
-                let scopes = vec![scope];
-                self.vars
-                    .insert(name.to_string(), LocalVar { kind, scopes });
+                let var = LocalVar {
+                    kind,
+                    inferred,
+                    scopes: vec![scope],
+                };
+                self.vars.insert(name.to_string(), var);
             }
         }
     }
@@ -245,9 +273,17 @@ impl LocalPrimVars {
     fn poison(&mut self, name: &str) {
         let var = LocalVar {
             kind: None,
+            inferred: false,
             scopes: Vec::new(),
         };
         self.vars.insert(name.to_string(), var);
+    }
+
+    /// Kind of the local `ident` refers to, looking only at this scope.
+    fn own_kind(&self, ident: Node<'_>, source: &str) -> Option<PrimKind> {
+        self.vars
+            .get(node_text(ident, source))
+            .and_then(|var| var.kind_at(ident.start_byte()))
     }
 }
 
@@ -263,17 +299,16 @@ impl VarScope<'_> {
     /// anywhere decides.
     fn kind(self, ident: Node<'_>, source: &str) -> Option<PrimKind> {
         let name = node_text(ident, source);
-        let at = ident.start_byte();
         let mut index = Some(self.index);
+        let mut is_outer = false;
         while let Some(scope) = index.map(|i| &self.scopes[i]) {
             if let Some(var) = scope.vars.get(name) {
-                return var
-                    .scopes
-                    .iter()
-                    .any(|&(start, end)| start <= at && at < end)
-                    .then_some(var.kind)
-                    .flatten();
+                if is_outer && var.inferred {
+                    return None;
+                }
+                return var.kind_at(ident.start_byte());
             }
+            is_outer = true;
             index = scope.outer;
         }
         None
@@ -304,9 +339,10 @@ fn check_csharp(
     findings: &mut Vec<Finding>,
 ) {
     let util_map = utility_map(existing_utils, file);
+    let infer_var = !names_a_type_var(root, source);
     let mut scopes = vec![
         LocalPrimVars::default(),
-        collect_scope_vars(root, source, None),
+        collect_scope_vars(root, source, None, infer_var),
     ];
     let mut stack = vec![WalkFrame {
         node: root,
@@ -336,7 +372,7 @@ fn check_csharp(
         let (child_returns_bool, child_vars) = next_scope(
             node,
             source,
-            frame.enclosing_returns_bool,
+            (frame.enclosing_returns_bool, infer_var),
             frame.vars,
             &mut scopes,
         );
@@ -485,10 +521,11 @@ fn makes_spelling_observable(node: Node<'_>) -> bool {
 /// Index in `scopes` of the scope that holds nothing, used inside type declarations.
 const EMPTY_SCOPE: usize = 0;
 
+/// `infer_var` is passed on to [`collect_scope_vars`].
 fn next_scope(
     node: Node<'_>,
     source: &str,
-    current_returns_bool: bool,
+    (current_returns_bool, infer_var): (bool, bool),
     current: usize,
     scopes: &mut Vec<LocalPrimVars>,
 ) -> (bool, usize) {
@@ -512,6 +549,7 @@ fn next_scope(
         node,
         source,
         sees_outer.then_some(current),
+        infer_var,
     ));
     (returns_bool, scopes.len() - 1)
 }
@@ -530,12 +568,21 @@ fn is_nested_scope_boundary(kind: &str) -> bool {
     ) || TYPE_DECLARATIONS.contains(&kind)
 }
 
-fn collect_scope_vars(scope: Node<'_>, source: &str, outer: Option<usize>) -> LocalPrimVars {
+/// With `infer_var`, a `var` local whose initializer is provably a non-nullable primitive
+/// gets that kind. The file must not declare or use anything named `var`, which would make
+/// `var` a type name instead of the keyword.
+fn collect_scope_vars(
+    scope: Node<'_>,
+    source: &str,
+    outer: Option<usize>,
+    infer_var: bool,
+) -> LocalPrimVars {
     let mut locals = LocalPrimVars {
         outer,
         ..LocalPrimVars::default()
     };
     collect_scope_params(scope, source, &mut locals);
+    let mut implicit = Vec::new();
 
     let mut stack = Vec::new();
     let mut cursor = scope.walk();
@@ -554,11 +601,130 @@ fn collect_scope_vars(scope: Node<'_>, source: &str, outer: Option<usize>) -> Lo
         } else {
             outer
         };
-        record_decl_node(node, source, range, &mut locals);
+        record_decl_node(node, source, range, &mut locals, &mut implicit);
         stack.extend(node.named_children(&mut cursor).map(|child| (child, range)));
     }
 
+    // In source order, so an initializer sees the `var` locals declared before it.
+    implicit.sort_by_key(|var: &ImplicitVar<'_>| var.declarator.start_byte());
+    for var in implicit {
+        let Some(name) = var.declarator.child_by_field_name("name") else {
+            continue;
+        };
+        let kind = infer_var
+            .then(|| var_initializer(var.declarator))
+            .flatten()
+            .and_then(|init| infer_init_kind(init, source, &locals));
+        locals.record_var(node_text(name, source), kind, true, var.range);
+    }
+
     locals
+}
+
+/// A `var` declarator whose kind is decided after every explicitly typed local is known.
+struct ImplicitVar<'a> {
+    declarator: Node<'a>,
+    range: (usize, usize),
+}
+
+/// Whether any identifier in the file is spelled `var`, such as `class var` or
+/// `using var = ...;`. A verbatim `@var` names the same type.
+fn names_a_type_var(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" && node_text(node, source).trim_start_matches('@') == "var" {
+            return true;
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+fn var_initializer(declarator: Node<'_>) -> Option<Node<'_>> {
+    if !has_equals_token(declarator) {
+        return None;
+    }
+    let name = declarator.child_by_field_name("name")?;
+    let mut cursor = declarator.walk();
+    let mut values = declarator
+        .named_children(&mut cursor)
+        .filter(|child| child.id() != name.id() && child.kind() != "comment");
+    let init = values.next()?;
+    values.next().is_none().then_some(init)
+}
+
+/// Kind of a `var` initializer when it is a numeric, character, or `bool` literal, a cast to
+/// a non-nullable numeric or `bool` type, `sizeof`, a numeric or `bool` local of this scope, or
+/// a comparison or logical expression over those. Strings are left out because `var s = "";`
+/// is rarely compared with literals and `(string)x` may be `null`.
+fn infer_init_kind(init: Node<'_>, source: &str, locals: &LocalPrimVars) -> Option<PrimKind> {
+    let node = unwrap_parens(init);
+    infer_leaf_kind(node, source, locals)
+        .or_else(|| is_inferred_bool(node, source, locals).then_some(PrimKind::Bool))
+}
+
+fn infer_leaf_kind(raw: Node<'_>, source: &str, locals: &LocalPrimVars) -> Option<PrimKind> {
+    let node = unwrap_parens(raw);
+    let kind = match node.kind() {
+        "boolean_literal" => Some(PrimKind::Bool),
+        "integer_literal" | "real_literal" | "character_literal" | "sizeof_expression" => {
+            Some(PrimKind::Num)
+        }
+        "identifier" => locals.own_kind(node, source),
+        "prefix_unary_expression" if matches!(prefix_unary_op(node, source), Some("+" | "-")) => {
+            let operand = unwrap_parens(node.named_child(0)?);
+            matches!(operand.kind(), "integer_literal" | "real_literal").then_some(PrimKind::Num)
+        }
+        "cast_expression" => node
+            .child_by_field_name("type")
+            .and_then(|ty| prim_type_kind(ty, source)),
+        _ => None,
+    };
+    kind.filter(|kind| matches!(kind, PrimKind::Bool | PrimKind::Num))
+}
+
+fn is_inferred_bool(root: Node<'_>, source: &str, locals: &LocalPrimVars) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = unwrap_parens(raw);
+        if infer_leaf_kind(node, source, locals) == Some(PrimKind::Bool) {
+            continue;
+        }
+        let ok = match node.kind() {
+            "prefix_unary_expression" if prefix_unary_op(node, source) == Some("!") => node
+                .named_child(0)
+                .map(|operand| stack.push(operand))
+                .is_some(),
+            "binary_expression" => {
+                let (Some(left), Some(op), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("operator"),
+                    node.child_by_field_name("right"),
+                ) else {
+                    return false;
+                };
+                let leaf = |n| infer_leaf_kind(n, source, locals);
+                match node_text(op, source) {
+                    "&&" | "||" => {
+                        stack.push(left);
+                        stack.push(right);
+                        true
+                    }
+                    "<" | "<=" | ">" | ">=" => {
+                        leaf(left) == Some(PrimKind::Num) && leaf(right) == Some(PrimKind::Num)
+                    }
+                    "==" | "!=" => leaf(left).is_some() && leaf(left) == leaf(right),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn collect_scope_params(scope: Node<'_>, source: &str, locals: &mut LocalPrimVars) {
@@ -594,14 +760,17 @@ fn collect_scope_params(scope: Node<'_>, source: &str, locals: &mut LocalPrimVar
     }
 }
 
-fn record_decl_node(
-    node: Node<'_>,
+fn record_decl_node<'a>(
+    node: Node<'a>,
     source: &str,
     range: (usize, usize),
     locals: &mut LocalPrimVars,
+    implicit: &mut Vec<ImplicitVar<'a>>,
 ) {
     match node.kind() {
-        "variable_declaration" => record_variable_declaration(node, source, range, locals),
+        "variable_declaration" => {
+            record_variable_declaration(node, source, range, locals, implicit);
+        }
         "foreach_statement" => record_foreach_binding(node, source, range, locals),
         "catch_declaration"
         | "declaration_pattern"
@@ -637,21 +806,27 @@ fn record_decl_node(
     }
 }
 
-fn record_variable_declaration(
-    decl: Node<'_>,
+fn record_variable_declaration<'a>(
+    decl: Node<'a>,
     source: &str,
     range: (usize, usize),
     locals: &mut LocalPrimVars,
+    implicit: &mut Vec<ImplicitVar<'a>>,
 ) {
-    let kind = decl
-        .child_by_field_name("type")
-        .and_then(|ty| prim_type_kind(ty, source));
+    let ty = decl.child_by_field_name("type");
+    let is_implicit = ty.is_some_and(|ty| ty.kind() == "implicit_type");
+    let kind = ty.and_then(|ty| prim_type_kind(ty, source));
     let mut cursor = decl.walk();
     for child in decl.named_children(&mut cursor) {
         if child.kind() != "variable_declarator" {
             continue;
         }
-        if let Some(name) = child.child_by_field_name("name") {
+        if is_implicit {
+            implicit.push(ImplicitVar {
+                declarator: child,
+                range,
+            });
+        } else if let Some(name) = child.child_by_field_name("name") {
             locals.record(node_text(name, source), kind, range);
         }
     }
