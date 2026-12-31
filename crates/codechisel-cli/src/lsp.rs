@@ -1135,12 +1135,31 @@ fn path_relative_to_root(root: &Path, file_path: &Path) -> Option<String> {
         return Some(normalize_rel_path(&rel.to_string_lossy()));
     }
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canon_file = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
+    let canon_file = canonicalize_unsaved(file_path);
     if let Ok(rel) = canon_file.strip_prefix(&canon_root) {
         return Some(normalize_rel_path(&rel.to_string_lossy()));
     }
     strip_comparable_prefix(&canon_root, &canon_file)
         .or_else(|| strip_comparable_prefix(root, file_path))
+}
+
+/// `canonicalize` fails for a file that is not on disk yet, so this resolves the nearest
+/// folder that exists. Otherwise a workspace opened through a symlink or a Windows short name
+/// would not recognize its own unsaved files.
+fn canonicalize_unsaved(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(resolved) = std::fs::canonicalize(ancestor)
+            && let Ok(rest) = path.strip_prefix(ancestor)
+        {
+            // Joining an empty path would add a trailing separator.
+            return if rest.as_os_str().is_empty() {
+                resolved
+            } else {
+                resolved.join(rest)
+            };
+        }
+    }
+    path.to_path_buf()
 }
 
 fn strip_comparable_prefix(root: &Path, file_path: &Path) -> Option<String> {
@@ -1526,5 +1545,38 @@ mod tests {
         assert!(responses[3]["result"].is_null());
         assert_eq!(responses[4]["id"], 4);
         assert_eq!(responses[4]["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn unsaved_files_match_a_root_opened_through_an_alias() {
+        let base =
+            std::env::temp_dir().join(format!("codechisel-lsp-alias-{}", std::process::id()));
+        let (real, alias) = (base.join("real"), base.join("alias"));
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        // A junction, unlike a symlink, needs no special rights on Windows.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([&alias, &real])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let root = canonicalize_root(alias.clone());
+        let unsaved = path_relative_to_root(&root, &alias.join("generated/new.ts"));
+        let outside = path_relative_to_root(&root, &base.join("other/new.ts"));
+
+        #[cfg(windows)]
+        std::fs::remove_dir(&alias).unwrap();
+        #[cfg(unix)]
+        std::fs::remove_file(&alias).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(unsaved.as_deref(), Some("generated/new.ts"));
+        assert_eq!(outside, None);
     }
 }
