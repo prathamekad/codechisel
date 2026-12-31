@@ -2,6 +2,7 @@ use crate::lang::{
     CommentSyntax, LanguageAdapter, node_text, signature_text, signature_text_until,
 };
 use crate::model::{ExportSignature, Finding, Language, Severity, Span, UtilitySymbol};
+use crate::rules::HeaderMacros;
 use crate::rules::c_rules::{bool_literal, function_macro_names, is_macro_call};
 use crate::rules::java_rules::find_call_shaped_line;
 use crate::rules::{
@@ -212,7 +213,26 @@ impl LanguageAdapter for CppAdapter {
         existing_utils: &[UtilitySymbol],
         findings: &mut Vec<Finding>,
     ) {
-        check_cpp(file, source, root, existing_utils, findings);
+        check_cpp(
+            file,
+            source,
+            root,
+            existing_utils,
+            &HeaderMacros::default(),
+            findings,
+        );
+    }
+
+    fn check_rules_with_macros(
+        &self,
+        file: &str,
+        source: &str,
+        root: Node<'_>,
+        existing_utils: &[UtilitySymbol],
+        header_macros: &HeaderMacros,
+        findings: &mut Vec<Finding>,
+    ) {
+        check_cpp(file, source, root, existing_utils, header_macros, findings);
     }
 
     fn fn_node_kinds(&self) -> &'static [&'static str] {
@@ -270,6 +290,7 @@ struct RuleContext<'a> {
     source: &'a str,
     bools_redefined: bool,
     macros: HashSet<&'a str>,
+    header_macros: &'a HeaderMacros,
 }
 
 fn check_cpp(
@@ -277,6 +298,7 @@ fn check_cpp(
     source: &str,
     root: Node<'_>,
     existing_utils: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
     findings: &mut Vec<Finding>,
 ) {
     let item_ctx = ItemContext {
@@ -288,11 +310,16 @@ fn check_cpp(
     };
     item_ctx.check_containers(root, findings);
 
+    let macros = function_macro_names(root, source);
     let ctx = RuleContext {
         file,
         source,
-        bools_redefined: redefines_bool_macros(root, source),
-        macros: function_macro_names(root, source),
+        bools_redefined: redefines_bool_macros(root, source)
+            || ["true", "false", "bool"]
+                .iter()
+                .any(|name| header_macros.defines(name)),
+        macros,
+        header_macros,
     };
     let mut scopes: Vec<FnScope<'_>> = Vec::new();
     let mut stack = vec![WalkFrame {
@@ -305,7 +332,7 @@ fn check_cpp(
     let mut cursor = root.walk();
 
     while let Some(frame) = stack.pop() {
-        let child_scope = enter_fn_scope(frame.node, source, frame.scope, &mut scopes);
+        let child_scope = enter_fn_scope(&ctx, frame.node, frame.scope, &mut scopes);
         let active_scope = child_scope.map(|idx| &scopes[idx]);
         let first_finding = findings.len();
         visit_node(&ctx, &frame, active_scope, findings);
@@ -317,16 +344,21 @@ fn check_cpp(
 }
 
 fn enter_fn_scope<'a>(
+    ctx: &RuleContext<'a>,
     node: Node<'a>,
-    source: &'a str,
     current: Option<usize>,
     scopes: &mut Vec<FnScope<'a>>,
 ) -> Option<usize> {
+    let source = ctx.source;
     match node.kind() {
         "function_definition" => {
             let scope = FnScope {
                 returns_bool: fn_returns_explicit_bool(node, source),
-                primitive_vars: collect_primitive_vars(node, source),
+                primitive_vars: collect_primitive_vars_except_macros(
+                    node,
+                    source,
+                    ctx.header_macros,
+                ),
             };
             scopes.push(scope);
             Some(scopes.len() - 1)
@@ -334,7 +366,11 @@ fn enter_fn_scope<'a>(
         "lambda_expression" => {
             let scope = FnScope {
                 returns_bool: lambda_returns_explicit_bool(node, source),
-                primitive_vars: collect_primitive_vars(node, source),
+                primitive_vars: collect_primitive_vars_except_macros(
+                    node,
+                    source,
+                    ctx.header_macros,
+                ),
             };
             scopes.push(scope);
             Some(scopes.len() - 1)
@@ -411,7 +447,7 @@ fn push_walk_children<'a>(
             kind,
             "sizeof_expression" | "alignof_expression" | "decltype" | "requires_expression"
         )
-        || is_macro_call(node, ctx.source, &ctx.macros);
+        || is_macro_call(node, ctx.source, &ctx.macros, ctx.header_macros);
     let alternative_id = (kind == "if_statement")
         .then(|| node.child_by_field_name("alternative").map(|n| n.id()))
         .flatten();
@@ -563,22 +599,94 @@ fn collect_declarator_idents<'a>(decl: Node<'_>, source: &'a str, out: &mut Hash
     }
 }
 
+/// Name declared by `*p`, `**p`, or `*const p`, with no array, function, or reference part.
+fn pointer_ident<'a>(decl: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let mut target = if decl.kind() == "init_declarator" {
+        decl.child_by_field_name("declarator")?
+    } else {
+        decl
+    };
+    if target.kind() != "pointer_declarator" {
+        return None;
+    }
+    while target.kind() == "pointer_declarator" {
+        target = target.child_by_field_name("declarator")?;
+    }
+    (target.kind() == "identifier").then(|| node_text(target, source))
+}
+
+/// Whether `Type *name;` is certainly a declaration. A statement such as `Foo *p;` with a
+/// plain type name could also be `Foo` times `p`, so a local's base type must be a keyword or
+/// tag, or the declaration must carry a qualifier. Parameters are never ambiguous.
+fn is_unambiguous_pointer_decl(decl: Node<'_>, ty: Option<Node<'_>>) -> bool {
+    let tagged = ty.is_some_and(|t| {
+        matches!(
+            t.kind(),
+            "primitive_type"
+                | "sized_type_specifier"
+                | "struct_specifier"
+                | "union_specifier"
+                | "enum_specifier"
+                | "class_specifier"
+        )
+    });
+    let mut cursor = decl.walk();
+    tagged
+        || decl
+            .children(&mut cursor)
+            .any(|c| c.kind() == "type_qualifier")
+}
+
+/// Names declared in one function, sorted by whether they are certainly built-in.
+#[derive(Default)]
+struct CollectedVars<'a> {
+    primitives: PrimitiveVars<'a>,
+    pointers: PrimitiveVars<'a>,
+    others: HashSet<&'a str>,
+}
+
+impl<'a> CollectedVars<'a> {
+    /// Drops every name that is also declared with another kind anywhere in the function.
+    fn into_builtin(self) -> BuiltinVars<'a> {
+        let Self {
+            mut primitives,
+            mut pointers,
+            others,
+        } = self;
+        let pointer_names: HashSet<&str> = pointers.keys().copied().collect();
+        pointers.retain(|name, _| !others.contains(name) && !primitives.contains_key(name));
+        primitives.retain(|name, _| !others.contains(name) && !pointer_names.contains(name));
+        BuiltinVars {
+            primitives,
+            pointers,
+        }
+    }
+}
+
+/// Locals and parameters of one function whose type is a built-in arithmetic type or a
+/// pointer, so no operator on them can be overloaded.
+#[derive(Default)]
+pub(super) struct BuiltinVars<'a> {
+    pub(super) primitives: PrimitiveVars<'a>,
+    pub(super) pointers: PrimitiveVars<'a>,
+}
+
 fn record_typed_declarator<'a>(
     ty: Option<Node<'_>>,
     declarator: Node<'_>,
     source: &'a str,
     scope_end: usize,
-    primitives: &mut PrimitiveVars<'a>,
-    non_primitives: &mut HashSet<&'a str>,
+    pointer_decl_ok: bool,
+    out: &mut CollectedVars<'a>,
 ) {
     let is_prim = ty.is_some_and(|t| is_builtin_primitive_type(t, source));
+    let range = (declarator.start_byte(), scope_end);
     if is_prim && let Some(name) = plain_or_ref_ident(declarator, source) {
-        primitives
-            .entry(name)
-            .or_default()
-            .push((declarator.start_byte(), scope_end));
+        out.primitives.entry(name).or_default().push(range);
+    } else if let Some(name) = pointer_ident(declarator, source).filter(|_| pointer_decl_ok) {
+        out.pointers.entry(name).or_default().push(range);
     } else {
-        collect_declarator_idents(declarator, source, non_primitives);
+        collect_declarator_idents(declarator, source, &mut out.others);
     }
 }
 
@@ -586,8 +694,7 @@ fn record_parameter_list<'a>(
     params: Node<'_>,
     source: &'a str,
     scope_end: usize,
-    primitives: &mut PrimitiveVars<'a>,
-    non_primitives: &mut HashSet<&'a str>,
+    out: &mut CollectedVars<'a>,
 ) {
     let mut cursor = params.walk();
     for param in params.named_children(&mut cursor) {
@@ -605,8 +712,8 @@ fn record_parameter_list<'a>(
             declarator,
             source,
             scope_end,
-            primitives,
-            non_primitives,
+            true,
+            out,
         );
     }
 }
@@ -615,35 +722,54 @@ fn record_local_declaration<'a>(
     decl: Node<'_>,
     source: &'a str,
     scope_end: usize,
-    primitives: &mut PrimitiveVars<'a>,
-    non_primitives: &mut HashSet<&'a str>,
+    out: &mut CollectedVars<'a>,
 ) {
     let ty = decl.child_by_field_name("type");
+    let pointer_decl_ok = is_unambiguous_pointer_decl(decl, ty);
     let mut cursor = decl.walk();
     for declarator in decl.children_by_field_name("declarator", &mut cursor) {
-        record_typed_declarator(
-            ty,
-            declarator,
-            source,
-            scope_end,
-            primitives,
-            non_primitives,
-        );
+        record_typed_declarator(ty, declarator, source, scope_end, pointer_decl_ok, out);
     }
 }
 
+/// [`collect_primitive_vars`] without names that a repository header `#define`s as a
+/// multi-token object-like macro, whose uses expand to something other than the variable.
+pub(super) fn collect_primitive_vars_except_macros<'a>(
+    fn_node: Node<'_>,
+    source: &'a str,
+    header_macros: &HeaderMacros,
+) -> PrimitiveVars<'a> {
+    let mut vars = collect_primitive_vars(fn_node, source);
+    vars.retain(|name, _| !header_macros.is_multi_token(name));
+    vars
+}
+
+/// [`collect_builtin_vars`] without names that a repository header `#define`s as a
+/// multi-token object-like macro.
+pub(super) fn collect_builtin_vars_except_macros<'a>(
+    fn_node: Node<'_>,
+    source: &'a str,
+    header_macros: &HeaderMacros,
+) -> BuiltinVars<'a> {
+    let mut vars = collect_builtin_vars(fn_node, source);
+    vars.primitives
+        .retain(|name, _| !header_macros.is_multi_token(name));
+    vars.pointers
+        .retain(|name, _| !header_macros.is_multi_token(name));
+    vars
+}
+
 pub(super) fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> PrimitiveVars<'a> {
-    let mut primitives = PrimitiveVars::new();
-    let mut non_primitives = HashSet::new();
+    collect_builtin_vars(fn_node, source).primitives
+}
+
+/// Primitive and pointer locals and parameters of one function. A name declared with any
+/// other type anywhere in the function, or with both kinds, is in neither map.
+pub(super) fn collect_builtin_vars<'a>(fn_node: Node<'_>, source: &'a str) -> BuiltinVars<'a> {
+    let mut out = CollectedVars::default();
 
     if let Some(params) = fn_parameter_list(fn_node) {
-        record_parameter_list(
-            params,
-            source,
-            fn_node.end_byte(),
-            &mut primitives,
-            &mut non_primitives,
-        );
+        record_parameter_list(params, source, fn_node.end_byte(), &mut out);
     }
 
     let mut stack: Vec<(Node<'_>, usize)> = fn_node
@@ -665,15 +791,7 @@ pub(super) fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> 
             | "class_specifier"
             | "struct_specifier"
             | "union_specifier" => continue,
-            "declaration" => {
-                record_local_declaration(
-                    n,
-                    source,
-                    scope_end,
-                    &mut primitives,
-                    &mut non_primitives,
-                );
-            }
+            "declaration" => record_local_declaration(n, source, scope_end, &mut out),
             "for_range_loop" => {
                 if let Some(declarator) = n.child_by_field_name("declarator") {
                     record_typed_declarator(
@@ -681,35 +799,30 @@ pub(super) fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> 
                         declarator,
                         source,
                         scope_end,
-                        &mut primitives,
-                        &mut non_primitives,
+                        true,
+                        &mut out,
                     );
                 }
             }
             "catch_clause" => {
                 if let Some(params) = n.child_by_field_name("parameters") {
-                    record_parameter_list(
-                        params,
-                        source,
-                        scope_end,
-                        &mut primitives,
-                        &mut non_primitives,
-                    );
+                    record_parameter_list(params, source, scope_end, &mut out);
                 }
             }
-            // A block-scope enumerator or `using ns::name;` can shadow a primitive.
+            // A block-scope enumerator or `using ns::name;` can shadow a local.
             "enumerator" => {
                 if let Some(name) = n.child_by_field_name("name") {
-                    non_primitives.insert(node_text(name, source));
+                    out.others.insert(node_text(name, source));
                 }
             }
             "using_declaration" => {
                 let text = node_text(n, source).trim_end_matches(';').trim_end();
                 // `using enum E;` brings in names that are not visible here.
                 if text.split_whitespace().nth(1) == Some("enum") {
-                    return PrimitiveVars::new();
+                    return BuiltinVars::default();
                 }
-                non_primitives.insert(text.rsplit([':', ' ']).next().unwrap_or(text));
+                out.others
+                    .insert(text.rsplit([':', ' ']).next().unwrap_or(text));
             }
             _ => {}
         }
@@ -719,8 +832,7 @@ pub(super) fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> 
         );
     }
 
-    primitives.retain(|name, _| !non_primitives.contains(name));
-    primitives
+    out.into_builtin()
 }
 
 fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
@@ -776,6 +888,19 @@ pub(super) fn is_strictly_builtin_cpp_bool(
     source: &str,
     primitive_vars: &PrimitiveVars<'_>,
 ) -> bool {
+    is_strictly_builtin_bool_with_pointers(expr, source, primitive_vars, &|_| false)
+}
+
+/// [`is_strictly_builtin_cpp_bool`] that also accepts `==` and `!=` between operands that
+/// `is_pointer_operand` proves are built-in pointers or null pointer constants, when at least
+/// one side is such a pointer operand. C++ cannot overload an operator whose operands are all
+/// pointers or built-in arithmetic types, so the comparison is built in.
+pub(super) fn is_strictly_builtin_bool_with_pointers(
+    expr: Node<'_>,
+    source: &str,
+    primitive_vars: &PrimitiveVars<'_>,
+    is_pointer_operand: &dyn Fn(Node<'_>) -> bool,
+) -> bool {
     let top = unwrap_parens(expr);
     if !is_comparison_or_logical_cpp(top, source) {
         return false;
@@ -783,7 +908,9 @@ pub(super) fn is_strictly_builtin_cpp_bool(
     let mut stack = vec![top];
     while let Some(raw) = stack.pop() {
         let node = unwrap_parens(raw);
-        if is_builtin_bool_leaf(node, source, primitive_vars) {
+        if is_builtin_bool_leaf(node, source, primitive_vars)
+            || is_pointer_equality(node, source, primitive_vars, is_pointer_operand)
+        {
             continue;
         }
         if !push_bool_expr_operands(node, source, &mut stack) {
@@ -791,6 +918,29 @@ pub(super) fn is_strictly_builtin_cpp_bool(
         }
     }
     true
+}
+
+fn is_pointer_equality(
+    node: Node<'_>,
+    source: &str,
+    primitive_vars: &PrimitiveVars<'_>,
+    is_pointer_operand: &dyn Fn(Node<'_>) -> bool,
+) -> bool {
+    if node.kind() != "binary_expression"
+        || !node
+            .child_by_field_name("operator")
+            .is_some_and(|op| matches!(node_text(op, source), "==" | "!=" | "not_eq"))
+    {
+        return false;
+    }
+    let (Some(left), Some(right)) = (
+        node.child_by_field_name("left").map(unwrap_parens),
+        node.child_by_field_name("right").map(unwrap_parens),
+    ) else {
+        return false;
+    };
+    let builtin = |n| is_pointer_operand(n) || is_builtin_bool_leaf(n, source, primitive_vars);
+    (is_pointer_operand(left) || is_pointer_operand(right)) && builtin(left) && builtin(right)
 }
 
 fn push_bool_expr_operands<'a>(node: Node<'a>, source: &str, stack: &mut Vec<Node<'a>>) -> bool {

@@ -633,6 +633,160 @@ fn apply_lsp_edit(source: &str, edit: &Value) -> String {
 }
 
 #[test]
+fn lsp_indexes_header_macros_and_refreshes_them_when_a_header_is_saved() {
+    let ws = TempWorkspace::new("header-macros");
+    let header = ws.write("include/macros.h", "#define wrap(x) #x\n");
+    let mut client = LspClient::spawn(Some(ws.path()));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    }));
+    let _ = client.recv();
+
+    let main_uri = path_to_file_uri(&ws.path().join("src/main.c"));
+    let main_text = "\
+#include <stdbool.h>
+const char *wrapped(int a, int b) { return wrap((a > b) == true); }
+bool plain(int a, int b) { return (a > b) == true; }
+";
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": main_uri,
+                "languageId": "c",
+                "version": 1,
+                "text": main_text
+            }
+        }
+    }));
+    let lines_with = |publish: &Value, rule: &str| -> Vec<u64> {
+        publish["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == rule)
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect()
+    };
+    let opened = client.recv();
+    assert_eq!(
+        lines_with(&opened, "expr/bool-literal-compare"),
+        vec![2],
+        "{opened}"
+    );
+
+    // Once the header no longer defines `wrap`, its argument is ordinary code again.
+    fs::write(&header, "#define unrelated 1\n").unwrap();
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didSave",
+        "params": { "textDocument": { "uri": path_to_file_uri(&header) } }
+    }));
+    let republished = client.recv();
+    assert_eq!(republished["params"]["uri"], main_uri);
+    assert_eq!(
+        lines_with(&republished, "expr/bool-literal-compare"),
+        vec![1, 2],
+        "{republished}"
+    );
+
+    client.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" }));
+    let _ = client.recv();
+    client.send(&json!({ "jsonrpc": "2.0", "method": "exit" }));
+    assert_eq!(client.wait().code(), Some(0));
+}
+
+#[test]
+fn lsp_reflects_unsaved_header_edits_without_a_save() {
+    let ws = TempWorkspace::new("header-overlay");
+    let header = ws.write("include/macros.h", "#define wrap(x) #x\n");
+    let mut client = LspClient::spawn(Some(ws.path()));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    }));
+    let _ = client.recv();
+
+    let main_uri = path_to_file_uri(&ws.path().join("src/main.c"));
+    let header_uri = path_to_file_uri(&header);
+    let main_text = "\
+#include <stdbool.h>
+const char *wrapped(int a, int b) { return wrap((a > b) == true); }
+bool plain(int a, int b) { return (a > b) == true; }
+";
+    let open = |uri: &str, text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "c", "version": 1, "text": text }
+            }
+        })
+    };
+    let compare_lines = |publish: &Value| -> Vec<u64> {
+        publish["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["code"] == "expr/bool-literal-compare")
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect()
+    };
+    let next_for_main = |client: &mut LspClient| loop {
+        let msg = client.recv();
+        if msg["params"]["uri"] == main_uri {
+            return msg;
+        }
+    };
+
+    client.send(&open(&main_uri, main_text));
+    assert_eq!(compare_lines(&next_for_main(&mut client)), vec![2]);
+
+    // The open buffer no longer defines `wrap`, though the file on disk still does.
+    client.send(&open(&header_uri, "#define unrelated 1\n"));
+    assert_eq!(compare_lines(&next_for_main(&mut client)), vec![1, 2]);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": header_uri, "version": 2 },
+            "contentChanges": [{ "text": "#define wrap(x) #x\n" }]
+        }
+    }));
+    assert_eq!(compare_lines(&next_for_main(&mut client)), vec![2]);
+
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": header_uri, "version": 3 },
+            "contentChanges": [{ "text": "#define other 1\n" }]
+        }
+    }));
+    assert_eq!(compare_lines(&next_for_main(&mut client)), vec![1, 2]);
+
+    // Closing without saving falls back to the file on disk.
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didClose",
+        "params": { "textDocument": { "uri": header_uri } }
+    }));
+    assert_eq!(compare_lines(&next_for_main(&mut client)), vec![2]);
+
+    client.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown" }));
+    let _ = client.recv();
+    client.send(&json!({ "jsonrpc": "2.0", "method": "exit" }));
+    assert_eq!(client.wait().code(), Some(0));
+}
+
+#[test]
 fn lsp_protocol_lifecycle_errors_and_unopened_code_action() {
     let ws = TempWorkspace::new("lifecycle");
     let mut client = LspClient::spawn(Some(ws.path()));

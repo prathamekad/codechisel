@@ -9,7 +9,7 @@ mod libc_shim;
 
 use codechisel_core::lang::parse_file;
 use codechisel_core::model::{Finding, Language, Tier};
-use codechisel_core::rules::{analyze_tree, collect_suppression_warnings};
+use codechisel_core::rules::{analyze_parsed, collect_suppression_warnings};
 use codechisel_core::{TOOL_VERSION, clean_source_snippet};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -39,7 +39,7 @@ pub fn scan_json(language: &str, source: &str) -> Result<String, String> {
         (Vec::new(), Vec::new())
     } else {
         (
-            analyze_tree(&file, source, &parsed.tree, language, &[]),
+            analyze_parsed(&file, source, &parsed, language, &[]),
             collect_suppression_warnings(source, parsed.tree.root_node(), language),
         )
     };

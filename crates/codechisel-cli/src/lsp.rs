@@ -2,10 +2,12 @@ use codechisel_core::config::{ChiselConfig, IgnoreMatcher, load_config};
 use codechisel_core::diff::normalize_rel_path;
 use codechisel_core::lang::{parse_file, parse_source};
 use codechisel_core::model::{
-    Finding, Language, Severity, Span, SuppressionWarning, Tier, UtilitySymbol,
+    Finding, Language, LanguageFamily, Severity, Span, SuppressionWarning, Tier, UtilitySymbol,
 };
-use codechisel_core::profiler::index_repo_utilities_with;
-use codechisel_core::rules::{analyze_tree_with_options, collect_suppression_warnings};
+use codechisel_core::profiler::{
+    header_macros_from_file, index_header_files_with, index_repo_utilities_with, is_header_file,
+};
+use codechisel_core::rules::{HeaderMacros, analyze_tree_in_repo, collect_suppression_warnings};
 use codechisel_core::{TOOL_VERSION, is_safe_single_edit};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -120,11 +122,46 @@ struct DocumentState {
     findings: Vec<Finding>,
 }
 
+/// Repository header `#define`s, with each open header's unsaved text in place of its file,
+/// so an edit to a header reaches the files that use it before it is saved.
+#[derive(Default)]
+struct HeaderIndex {
+    /// Each header on disk, keyed by canonical path.
+    on_disk: HashMap<PathBuf, HeaderMacros>,
+    /// Open header documents, keyed like `on_disk`.
+    overlays: HashMap<PathBuf, HeaderMacros>,
+    merged: HeaderMacros,
+}
+
+impl HeaderIndex {
+    /// Rebuilds `merged` from the per-header entries without reading any file. Returns
+    /// `true` when it changed.
+    fn merge(&mut self) -> bool {
+        let on_disk = self
+            .on_disk
+            .iter()
+            .filter(|(path, _)| !self.overlays.contains_key(*path))
+            .map(|(_, macros)| macros);
+        let merged = HeaderMacros::merge_all(on_disk.chain(self.overlays.values()));
+        let changed = merged != self.merged;
+        self.merged = merged;
+        changed
+    }
+}
+
+fn header_macros_from_text(text: &str) -> HeaderMacros {
+    let mut macros = HeaderMacros::default();
+    macros.add_header(text);
+    macros
+}
+
 struct LspServer {
     root: Option<PathBuf>,
     config: ChiselConfig,
     ignore: IgnoreMatcher,
     utilities: Option<Vec<UtilitySymbol>>,
+    /// Built on the first C or C++ document, so other workspaces never read headers.
+    header_index: Option<HeaderIndex>,
     documents: HashMap<String, DocumentState>,
     initialized: bool,
     shutdown_requested: bool,
@@ -138,6 +175,7 @@ impl LspServer {
             config: ChiselConfig::default(),
             ignore: IgnoreMatcher::default(),
             utilities: None,
+            header_index: None,
             documents: HashMap::new(),
             initialized: false,
             shutdown_requested: false,
@@ -163,6 +201,7 @@ impl LspServer {
         self.ignore = next_config.ignore_matcher().unwrap_or_default();
         self.config = next_config;
         self.utilities = None;
+        self.header_index = None;
         Ok(true)
     }
 
@@ -197,6 +236,92 @@ impl LspServer {
             self.utilities = Some(indexed);
         }
         self.utilities.as_deref().unwrap_or(&[])
+    }
+
+    fn ensure_header_macros(&mut self) {
+        if self.header_index.is_some() {
+            return;
+        }
+        let on_disk = match self.root {
+            Some(ref root) => index_header_files_with(root, &self.ignore)
+                .into_iter()
+                .collect(),
+            None => HashMap::new(),
+        };
+        let mut index = HeaderIndex {
+            on_disk,
+            ..HeaderIndex::default()
+        };
+        for doc in self.documents.values() {
+            if let Some(key) = self.header_key(&doc.path) {
+                index
+                    .overlays
+                    .insert(key, header_macros_from_text(&doc.text));
+            }
+        }
+        index.merge();
+        self.header_index = Some(index);
+    }
+
+    fn header_macros(&self) -> Option<&HeaderMacros> {
+        self.header_index.as_ref().map(|index| &index.merged)
+    }
+
+    /// Canonical index key for a workspace header the index reads, or `None` for any other
+    /// path, so an ignored header never enters the index through its open buffer either.
+    fn header_key(&self, path: &Path) -> Option<PathBuf> {
+        if !is_header_file(path) {
+            return None;
+        }
+        let rel = self.relative_path(path)?;
+        if self.ignore.is_ignored(&rel) {
+            return None;
+        }
+        Some(canonicalize_unsaved(path))
+    }
+
+    /// Replaces an open header's `#define`s with those of its unsaved text, or drops the
+    /// overlay when `text` is `None`. Returns `true` when the merged index changed.
+    fn overlay_header(&mut self, uri: &str, text: Option<&str>) -> bool {
+        let Some(key) = uri_to_path(uri).and_then(|path| self.header_key(&path)) else {
+            return false;
+        };
+        let Some(index) = self.header_index.as_mut() else {
+            return false;
+        };
+        match text {
+            Some(text) => {
+                let macros = header_macros_from_text(text);
+                if index.overlays.get(&key) == Some(&macros) {
+                    return false;
+                }
+                index.overlays.insert(key, macros);
+            }
+            None => {
+                if index.overlays.remove(&key).is_none() {
+                    return false;
+                }
+            }
+        }
+        index.merge()
+    }
+
+    /// Re-reads one saved header from disk, if headers were indexed. Returns `true` when the
+    /// merged index changed.
+    fn refresh_header_macros_after_save(&mut self, uri: &str) -> bool {
+        let Some(path) = uri_to_path(uri) else {
+            return false;
+        };
+        let Some(key) = self.header_key(&path) else {
+            return false;
+        };
+        let Some(index) = self.header_index.as_mut() else {
+            return false;
+        };
+        index
+            .on_disk
+            .insert(key.clone(), header_macros_from_file(&key));
+        index.merge()
     }
 
     fn handle_message<W: Write>(
@@ -304,6 +429,7 @@ impl LspServer {
         if self.root.is_none() {
             self.root = extract_initialize_root(params).map(canonicalize_root);
             self.utilities = None;
+            self.header_index = None;
             if let Err(message) = self.reload_config() {
                 eprintln!("codechisel lsp: invalid config, using defaults: {message}");
             }
@@ -361,6 +487,9 @@ impl LspServer {
                 findings: Vec::new(),
             },
         );
+        if self.overlay_header(uri, Some(text)) {
+            return self.republish_all_open_documents(writer);
+        }
         self.analyze_and_publish(uri, writer)
     }
 
@@ -391,6 +520,9 @@ impl LspServer {
         };
         doc.text = new_text.to_string();
         doc.version = version;
+        if self.overlay_header(uri, Some(new_text)) {
+            return self.republish_all_open_documents(writer);
+        }
         self.analyze_and_publish(uri, writer)
     }
 
@@ -437,8 +569,11 @@ impl LspServer {
             return self.republish_all_open_documents(writer);
         }
 
-        if uri.is_some_and(|u| self.is_in_workspace(u)) && self.refresh_utilities_after_save() {
-            return self.republish_all_open_documents(writer);
+        if let Some(uri) = uri.filter(|u| self.is_in_workspace(u)) {
+            let utilities_changed = self.refresh_utilities_after_save();
+            if self.refresh_header_macros_after_save(uri) || utilities_changed {
+                return self.republish_all_open_documents(writer);
+            }
         }
 
         if let Some(uri) = uri
@@ -458,7 +593,12 @@ impl LspServer {
             return Ok(());
         };
         self.documents.remove(uri);
-        publish_diagnostics(writer, uri, None, Vec::new())
+        publish_diagnostics(writer, uri, None, Vec::new())?;
+        // Closing an unsaved header falls back to the text on disk.
+        if self.overlay_header(uri, None) {
+            return self.republish_all_open_documents(writer);
+        }
+        Ok(())
     }
 
     fn analyze_and_publish<W: Write>(&mut self, uri: &str, writer: &mut W) -> io::Result<()> {
@@ -507,13 +647,18 @@ impl LspServer {
         }
 
         let options = self.config.analysis_options();
-        let existing_utils = self.ensure_utilities();
-        let mut findings = analyze_tree_with_options(
+        self.ensure_utilities();
+        if language.family() == LanguageFamily::CCpp {
+            self.ensure_header_macros();
+        }
+        let empty_macros = HeaderMacros::default();
+        let mut findings = analyze_tree_in_repo(
             &file_label,
             &text,
-            &parsed.tree,
+            &parsed,
             language,
-            existing_utils,
+            self.utilities.as_deref().unwrap_or(&[]),
+            self.header_macros().unwrap_or(&empty_macros),
             &options,
         );
         self.config.apply_rule_modes(&mut findings);
@@ -566,7 +711,16 @@ impl LspServer {
         }
 
         self.ensure_utilities();
+        if self
+            .documents
+            .get(uri)
+            .is_some_and(|doc| doc.language.family() == LanguageFamily::CCpp)
+        {
+            self.ensure_header_macros();
+        }
         let utilities = self.utilities.as_deref().unwrap_or(&[]);
+        let empty_macros = HeaderMacros::default();
+        let header_macros = self.header_macros().unwrap_or(&empty_macros);
         let Some(doc) = self.documents.get(uri) else {
             return Value::Array(Vec::new());
         };
@@ -587,6 +741,7 @@ impl LspServer {
             doc,
             index: &index,
             utilities,
+            header_macros,
             config: &self.config,
             comment_prefix,
             eol,
@@ -869,6 +1024,7 @@ struct SuppressionContext<'a> {
     doc: &'a DocumentState,
     index: &'a LineIndex<'a>,
     utilities: &'a [UtilitySymbol],
+    header_macros: &'a HeaderMacros,
     config: &'a ChiselConfig,
     comment_prefix: &'a str,
     eol: &'a str,
@@ -917,6 +1073,7 @@ fn suppression_is_effective(
     insert_byte: usize,
     insert_text: &str,
     utilities: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
     config: &ChiselConfig,
 ) -> bool {
     let Some((prefix, suffix)) = doc.text.split_at_checked(insert_byte) else {
@@ -945,12 +1102,13 @@ fn suppression_is_effective(
     }
 
     let options = config.analysis_options();
-    let mut after_findings = analyze_tree_with_options(
+    let mut after_findings = analyze_tree_in_repo(
         &doc.file_label,
         &candidate,
-        &parsed.tree,
+        &parsed,
         doc.language,
         utilities,
+        header_macros,
         &options,
     );
     config.apply_rule_modes(&mut after_findings);
@@ -987,6 +1145,7 @@ fn build_suppression_action(
         insert_byte,
         &new_text,
         ctx.utilities,
+        ctx.header_macros,
         ctx.config,
     ) {
         return None;

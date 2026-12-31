@@ -4,16 +4,19 @@ pub mod comments;
 pub mod cpp_rules;
 pub mod csharp_rules;
 pub mod go_rules;
+pub mod header_macros;
 pub mod java_rules;
 pub mod kotlin_rules;
+mod line_observers;
 pub mod py_rules;
 pub mod rust_rules;
 pub mod suppressions;
 pub mod ts_rules;
 
+pub use header_macros::HeaderMacros;
 pub use suppressions::collect_suppression_warnings;
 
-use crate::lang::{adapter_for, node_text};
+use crate::lang::{ParsedFile, adapter_for, node_text};
 use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier, UtilitySymbol};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -88,6 +91,86 @@ pub fn analyze_tree_with_options(
     existing_utils: &[UtilitySymbol],
     options: &AnalysisOptions,
 ) -> Vec<Finding> {
+    let header_macros = HeaderMacros::default();
+    let context = ParseContext {
+        header_macros: &header_macros,
+        masked_ranges: &[],
+    };
+    analyze(
+        file,
+        source,
+        tree,
+        language,
+        existing_utils,
+        context,
+        options,
+    )
+}
+
+/// Like [`analyze_tree`] for a [`ParsedFile`], so rules also see the original text of any
+/// C or C++ macros masked for parsing.
+pub fn analyze_parsed(
+    file: &str,
+    source: &str,
+    parsed: &ParsedFile,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+) -> Vec<Finding> {
+    analyze_tree_in_repo(
+        file,
+        source,
+        parsed,
+        language,
+        existing_utils,
+        &HeaderMacros::default(),
+        &AnalysisOptions::default(),
+    )
+}
+
+/// Like [`analyze_parsed`], with the `#define`s indexed from the repository's C and C++
+/// headers and configured options. Other languages ignore `header_macros`.
+pub fn analyze_tree_in_repo(
+    file: &str,
+    source: &str,
+    parsed: &ParsedFile,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+    header_macros: &HeaderMacros,
+    options: &AnalysisOptions,
+) -> Vec<Finding> {
+    let context = ParseContext {
+        header_macros,
+        masked_ranges: &parsed.masked_ranges,
+    };
+    analyze(
+        file,
+        source,
+        &parsed.tree,
+        language,
+        existing_utils,
+        context,
+        options,
+    )
+}
+
+/// What C and C++ rules know beyond the syntax tree.
+#[derive(Clone, Copy)]
+struct ParseContext<'a> {
+    header_macros: &'a HeaderMacros,
+    /// Source ranges masked for parsing, which the tree holds as whitespace.
+    masked_ranges: &'a [(usize, usize)],
+}
+
+fn analyze(
+    file: &str,
+    source: &str,
+    tree: &Tree,
+    language: Language,
+    existing_utils: &[UtilitySymbol],
+    context: ParseContext<'_>,
+    options: &AnalysisOptions,
+) -> Vec<Finding> {
+    let header_macros = context.header_macros;
     let _threshold = ThresholdScope::enter(options.deep_nesting);
     let mut findings = Vec::new();
     let root = tree.root_node();
@@ -108,8 +191,24 @@ pub fn analyze_tree_with_options(
                     .collect(),
             )
         };
-    adapter_for(language).check_rules(file, source, root, &same_family, &mut findings);
+    adapter_for(language).check_rules_with_macros(
+        file,
+        source,
+        root,
+        &same_family,
+        header_macros,
+        &mut findings,
+    );
     suppressions::filter_suppressed(source, root, language, &mut findings);
+    if let Some(observer) = line_observers::line_number_observer(
+        source,
+        root,
+        language,
+        header_macros,
+        context.masked_ranges,
+    ) {
+        line_observers::downgrade_line_shifting_edits(source, &observer, &mut findings);
+    }
 
     findings.sort_by_key(|f| (f.span.start_byte, f.span.end_byte, f.rule_id.clone()));
     findings

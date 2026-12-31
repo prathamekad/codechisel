@@ -377,6 +377,16 @@ pub fn walk_directory_with_ignore(
     start: &Path,
     ignore: &IgnoreMatcher,
 ) -> Result<Vec<TargetFile>> {
+    walk_files_with_ignore(canonical_root, start, ignore, Language::from_path)
+}
+
+/// [`walk_directory_with_ignore`] that keeps every file `language_for` maps to a language.
+pub(crate) fn walk_files_with_ignore(
+    canonical_root: &Path,
+    start: &Path,
+    ignore: &IgnoreMatcher,
+    language_for: impl Fn(&Path) -> Option<Language>,
+) -> Result<Vec<TargetFile>> {
     let prune_root = canonical_root.to_path_buf();
     let prune = ignore.clone();
     let mut builder = WalkBuilder::new(start);
@@ -411,7 +421,7 @@ pub fn walk_directory_with_ignore(
         if !abs.starts_with(canonical_root) {
             continue;
         }
-        if let Some(language) = Language::from_path(&abs) {
+        if let Some(language) = language_for(&abs) {
             let rel = make_rel_path(canonical_root, &abs);
             if ignore.is_ignored(&rel) {
                 continue;
