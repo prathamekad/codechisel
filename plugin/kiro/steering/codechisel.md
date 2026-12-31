@@ -1,10 +1,10 @@
 ---
 inclusion: fileMatch
-fileMatchPattern: ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs", "**/*.py", "**/*.pyi", "**/*.go", "**/*.rs", "**/*.java", "**/*.kt", "**/*.kts"]
+fileMatchPattern: ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts", "**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs", "**/*.py", "**/*.pyi", "**/*.go", "**/*.rs", "**/*.java", "**/*.kt", "**/*.kts", "**/*.c", "**/*.h", "**/*.cpp", "**/*.cc", "**/*.cxx", "**/*.hpp", "**/*.hh", "**/*.hxx", "**/*.cs"]
 ---
 # CodeChisel Clean Coding Rules
 
-When writing or editing TypeScript, JavaScript, Python, Go, Rust, Java, or Kotlin code, prevent AI-generated bloat at the source:
+When writing or editing TypeScript, JavaScript, Python, Go, Rust, Java, Kotlin, C, C++, or C# code, prevent AI-generated bloat at the source:
 
 - **Reuse before writing:** Check existing helpers (`repo_conventions` or `codechisel conventions`) before creating a new utility; extend or import existing repo helpers instead of duplicating them.
 - **Match repository style:** Follow the repo's dominant quote style, semicolon convention, comment density, and function size.

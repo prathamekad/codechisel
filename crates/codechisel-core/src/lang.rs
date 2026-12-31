@@ -1,11 +1,16 @@
 use crate::error::{ChiselError, Result};
-use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
+use crate::model::{ExportSignature, Finding, Language, LanguageFamily, Span, UtilitySymbol};
+use crate::rules::c_rules::CAdapter;
+use crate::rules::cpp_rules::CppAdapter;
+use crate::rules::csharp_rules::CSharpAdapter;
 use crate::rules::go_rules::GoAdapter;
 use crate::rules::java_rules::JavaAdapter;
 use crate::rules::kotlin_rules::KotlinAdapter;
 use crate::rules::rust_rules::RustAdapter;
 use crate::rules::{py_rules, ts_rules};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
 /// How a language spells comments, so comment rules and the profiler stay grammar-agnostic.
@@ -97,6 +102,18 @@ static REGISTRY: &[Registration] = &[
     Registration {
         extensions: &["kt", "kts"],
         adapter: &KotlinAdapter,
+    },
+    Registration {
+        extensions: &["c", "h"],
+        adapter: &CAdapter,
+    },
+    Registration {
+        extensions: &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
+        adapter: &CppAdapter,
+    },
+    Registration {
+        extensions: &["cs"],
+        adapter: &CSharpAdapter,
     },
 ];
 
@@ -277,8 +294,12 @@ pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
             message: e.to_string(),
         })?;
 
+    let text = match language.family() {
+        LanguageFamily::CCpp => mask_split_extern_c(source),
+        _ => Cow::Borrowed(source),
+    };
     let tree = parser
-        .parse(source, None)
+        .parse(text.as_ref(), None)
         .ok_or_else(|| ChiselError::ParserInit {
             language: language.as_str().to_string(),
             message: "tree-sitter returned no syntax tree".to_string(),
@@ -290,6 +311,105 @@ pub fn parse_source(source: &str, language: Language) -> Result<ParsedFile> {
         parse_errors,
         first_error,
     })
+}
+
+/// Parses `path`, resolving the `.h` ambiguity: a header registered as C is read as C++ when
+/// C cannot parse it as well, or when it only parses by taking C++ keywords for identifiers.
+/// Callers must use the returned language.
+pub fn parse_file(path: &str, source: &str, language: Language) -> Result<(Language, ParsedFile)> {
+    let parsed = parse_source(source, language)?;
+    let is_ambiguous_header = language == Language::C
+        && Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("h"));
+    if !is_ambiguous_header
+        || (parsed.parse_errors == 0 && !names_cpp_keyword(parsed.tree.root_node(), source))
+    {
+        return Ok((language, parsed));
+    }
+    let as_cpp = parse_source(source, Language::Cpp)?;
+    if as_cpp.parse_errors == 0 || as_cpp.parse_errors < parsed.parse_errors {
+        Ok((Language::Cpp, as_cpp))
+    } else {
+        Ok((language, parsed))
+    }
+}
+
+/// `namespace app { ... }` is valid C syntax for a function `app` returning a `namespace`.
+fn names_cpp_keyword(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        if matches!(node.kind(), "identifier" | "type_identifier")
+            && matches!(
+                node_text(node, source),
+                "namespace" | "class" | "template" | "typename" | "using" | "operator" | "friend"
+            )
+        {
+            return true;
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Headers shared with C++ open `extern "C" {` in one `#ifdef __cplusplus` group and close it
+/// in another, which no grammar can nest. The two halves are blanked to spaces for parsing
+/// only, so every byte offset still matches `source`.
+fn mask_split_extern_c(source: &str) -> Cow<'_, str> {
+    if !source.contains("__cplusplus") {
+        return Cow::Borrowed(source);
+    }
+    let mut masks: Vec<(usize, usize)> = Vec::new();
+    let mut group: Option<Vec<(usize, usize)>> = None;
+    let (mut opens, mut closes, mut pos) = (0usize, 0usize, 0usize);
+    for line in source.split_inclusive('\n') {
+        let text = line.trim();
+        let start = pos + (line.len() - line.trim_start().len());
+        pos += line.len();
+        if let Some(directive) = text.strip_prefix('#').map(str::trim_start) {
+            if directive.starts_with("endif") {
+                // A group holding both halves, or neither, already nests.
+                if let Some(found) = group.take()
+                    && let [only] = found[..]
+                {
+                    if source[only.0..].starts_with('}') {
+                        closes += 1;
+                    } else {
+                        opens += 1;
+                    }
+                    masks.push(only);
+                }
+            } else {
+                let names_cplusplus = matches!(
+                    directive.split_whitespace().collect::<String>().as_str(),
+                    "ifdef__cplusplus" | "ifdefined(__cplusplus)" | "ifdefined__cplusplus"
+                );
+                group = names_cplusplus.then(Vec::new);
+            }
+        } else if let Some(found) = group.as_mut() {
+            let code = text
+                .find("//")
+                .into_iter()
+                .chain(text.find("/*"))
+                .min()
+                .map_or(text, |cut| text[..cut].trim_end());
+            let squashed: String = code.split_whitespace().collect();
+            if matches!(squashed.as_str(), "extern\"C\"{" | "}") {
+                found.push((start, start + code.len()));
+            } else if !code.is_empty() {
+                group = None;
+            }
+        }
+    }
+    if opens != closes || masks.is_empty() {
+        return Cow::Borrowed(source);
+    }
+    let mut masked = source.to_string();
+    for (start, end) in masks {
+        masked.replace_range(start..end, &" ".repeat(end - start));
+    }
+    Cow::Owned(masked)
 }
 
 /// Number of error and missing nodes, and the span of the one that starts first. Walks
@@ -622,6 +742,9 @@ mod tests {
             Language::Rust,
             Language::Java,
             Language::Kotlin,
+            Language::C,
+            Language::Cpp,
+            Language::CSharp,
         ];
         for language in all {
             // Fails to compile when a variant is added, so `all` cannot silently fall behind.
@@ -634,7 +757,10 @@ mod tests {
                 | Language::Go
                 | Language::Rust
                 | Language::Java
-                | Language::Kotlin => {}
+                | Language::Kotlin
+                | Language::C
+                | Language::Cpp
+                | Language::CSharp => {}
             }
         }
         all.to_vec()

@@ -19,7 +19,7 @@ The MCP tools and the hooks read `.codechisel.toml` from the root they scan, so 
 
 ## Supported Files
 
-TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Go (`.go`), Rust (`.rs`), Java (`.java`), and Kotlin (`.kt`, `.kts`). Other files are ignored.
+TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`), JavaScript (`.js`, `.jsx`, `.mjs`, `.cjs`), Python (`.py`, `.pyi`), Go (`.go`), Rust (`.rs`), Java (`.java`), Kotlin (`.kt`, `.kts`), C (`.c`, `.h`), C++ (`.cpp`, `.cc`, `.cxx`, `.hpp`, `.hh`, `.hxx`), and C# (`.cs`). Headers ending in .h that only parse as C++ are read as C++. Other files are ignored.
 
 ## CLI Fallback
 

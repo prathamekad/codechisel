@@ -1,6 +1,6 @@
 use codechisel_core::config::{ChiselConfig, IgnoreMatcher, load_config};
 use codechisel_core::diff::normalize_rel_path;
-use codechisel_core::lang::parse_source;
+use codechisel_core::lang::{parse_file, parse_source};
 use codechisel_core::model::{
     Finding, Language, Severity, Span, SuppressionWarning, Tier, UtilitySymbol,
 };
@@ -484,12 +484,16 @@ impl LspServer {
         }
 
         let file_label = rel_path.unwrap_or_else(|| normalize_rel_path(&path.to_string_lossy()));
-        let Ok(parsed) = parse_source(&text, language) else {
+        let Ok((language, parsed)) = parse_file(&file_label, &text, language) else {
             if let Some(doc) = self.documents.get_mut(uri) {
                 doc.findings.clear();
             }
             return publish_diagnostics(writer, uri, version, Vec::new());
         };
+
+        if let Some(doc) = self.documents.get_mut(uri) {
+            doc.language = language;
+        }
 
         let index = LineIndex::new(&text);
         if parsed.parse_errors > 0 {

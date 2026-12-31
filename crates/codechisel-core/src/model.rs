@@ -14,6 +14,9 @@ pub enum Language {
     Rust,
     Java,
     Kotlin,
+    C,
+    Cpp,
+    CSharp,
 }
 
 /// Languages whose code can call each other's utilities, so duplicate-utility
@@ -27,6 +30,9 @@ pub enum LanguageFamily {
     Rust,
     /// Java and Kotlin call each other's code directly on the JVM.
     Jvm,
+    /// C and C++ share headers and C-linkage utilities.
+    CCpp,
+    CSharp,
 }
 
 impl Language {
@@ -47,6 +53,9 @@ impl Language {
             Self::Rust => "rust",
             Self::Java => "java",
             Self::Kotlin => "kotlin",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
         }
     }
 
@@ -57,6 +66,8 @@ impl Language {
             Self::Go => LanguageFamily::Go,
             Self::Rust => LanguageFamily::Rust,
             Self::Java | Self::Kotlin => LanguageFamily::Jvm,
+            Self::C | Self::Cpp => LanguageFamily::CCpp,
+            Self::CSharp => LanguageFamily::CSharp,
         }
     }
 

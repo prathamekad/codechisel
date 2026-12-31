@@ -23,6 +23,9 @@ const SAMPLE_LANGUAGES = {
   '.rs': 'rust',
   '.java': 'java',
   '.kt': 'kotlin',
+  '.c': 'c',
+  '.cpp': 'cpp',
+  '.cs': 'csharp',
 };
 
 function finding(tier, start, end = start, extra = {}) {
@@ -107,7 +110,7 @@ test('parse error status formats parse_error_span and falls back when absent', (
   );
 });
 
-test('samples cover all seven languages and a clean negative control', () => {
+test('samples cover all ten languages and a clean negative control', () => {
   const slop = SAMPLES.filter((s) => !/negative control/i.test(s.label));
   assert.deepEqual(slop.map((s) => path.extname(s.file)).sort(), Object.keys(SAMPLE_LANGUAGES).sort());
   assert.equal(new Set(SAMPLES.map((s) => s.id)).size, SAMPLES.length);

@@ -459,13 +459,35 @@ fn detect_suggested_verify(root: &Path) -> Option<String> {
         (&["pom.xml"], "mvn test"),
         (&["pyproject.toml", "pytest.ini", "setup.cfg"], "pytest"),
         (&["package.json"], "npm test"),
+        (&["CMakeLists.txt"], "ctest"),
     ];
     for (markers, command) in VERIFY_MARKERS {
         if markers.iter().any(|marker| root.join(marker).is_file()) {
             return Some((*command).to_string());
         }
     }
+    if has_root_file_with_extension(root, &["sln", "csproj"]) {
+        return Some("dotnet test".to_string());
+    }
     None
+}
+
+fn has_root_file_with_extension(root: &Path, extensions: &[&str]) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    extensions
+                        .iter()
+                        .any(|wanted| ext.eq_ignore_ascii_case(wanted))
+                })
+    })
 }
 
 fn render_starter_config(
@@ -795,6 +817,22 @@ mod tests {
         maven_repo.write("pom.xml", "<project/>");
         let maven_plan = plan_starter_config(maven_repo.path()).unwrap();
         assert_eq!(maven_plan.suggested_verify.as_deref(), Some("mvn test"));
+
+        let cmake_repo = TempDir::new("cmake");
+        cmake_repo
+            .write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n")
+            .write("src/main.cpp", "int main() { return 0; }\n");
+        let cmake_plan = plan_starter_config(cmake_repo.path()).unwrap();
+        assert_eq!(cmake_plan.suggested_verify.as_deref(), Some("ctest"));
+        assert_eq!(cmake_plan.detected_languages, vec!["cpp".to_string()]);
+
+        let dotnet_repo = TempDir::new("dotnet");
+        dotnet_repo
+            .write("App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>\n")
+            .write("Program.cs", "class Program { static void Main() {} }\n");
+        let dotnet_plan = plan_starter_config(dotnet_repo.path()).unwrap();
+        assert_eq!(dotnet_plan.suggested_verify.as_deref(), Some("dotnet test"));
+        assert_eq!(dotnet_plan.detected_languages, vec!["csharp".to_string()]);
     }
 
     #[test]

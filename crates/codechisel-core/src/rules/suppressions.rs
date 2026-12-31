@@ -435,6 +435,8 @@ fn collect_ast_line_links(
             Language::TypeScript | Language::Tsx | Language::JavaScript | Language::Jsx => {
                 collect_js_ts_links(node, syntax.node_kinds, &mut links);
             }
+            Language::C | Language::Cpp => collect_c_cpp_links(node, &mut links),
+            Language::CSharp => collect_csharp_links(node, &mut links),
         }
         stack.extend(node.named_children(&mut cursor));
     }
@@ -645,6 +647,71 @@ fn collect_jvm_links(node: Node<'_>, links: &mut AstLineLinks) {
     if !matches!(
         node.kind(),
         "method_declaration" | "constructor_declaration" | "function_declaration"
+    ) {
+        return;
+    }
+    let start_line = node.start_position().row + 1;
+    let Some(name_node) = node.child_by_field_name("name") else {
+        return;
+    };
+    let name_line = name_node.start_position().row + 1;
+    if name_line != start_line {
+        links
+            .finding_alt_lines
+            .entry(start_line)
+            .or_default()
+            .push(name_line);
+    }
+}
+
+/// In C and C++, attributes (`[[nodiscard]]`, `__attribute__((...))`) sit inside
+/// `function_definition`, and `template <...>` wraps a `function_definition` or class.
+fn collect_c_cpp_links(node: Node<'_>, links: &mut AstLineLinks) {
+    match node.kind() {
+        "function_definition" => {
+            let start_line = node.start_position().row + 1;
+            if let Some(decl) = node.child_by_field_name("declarator") {
+                let decl_line = decl.start_position().row + 1;
+                if decl_line != start_line {
+                    links
+                        .finding_alt_lines
+                        .entry(start_line)
+                        .or_default()
+                        .push(decl_line);
+                }
+            }
+        }
+        "template_declaration" => {
+            let template_line = node.start_position().row + 1;
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if matches!(
+                    child.kind(),
+                    "function_definition" | "class_specifier" | "struct_specifier"
+                ) {
+                    let decl_line = child.start_position().row + 1;
+                    if template_line != decl_line {
+                        links.prefix_to_decl.insert(template_line, decl_line);
+                    }
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// In C#, `[Attribute]` lists are children of the declaration node, so findings start on
+/// the first attribute line while users may place a suppression directly above the header.
+fn collect_csharp_links(node: Node<'_>, links: &mut AstLineLinks) {
+    if !matches!(
+        node.kind(),
+        "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
     ) {
         return;
     }

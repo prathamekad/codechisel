@@ -238,6 +238,9 @@ fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
         ("rust", &["rs"]),
         ("java", &["java"]),
         ("kotlin", &["kt", "kts"]),
+        ("c", &["c", "h"]),
+        ("c++", &["cpp", "cc", "cxx", "hpp", "hh", "hxx"]),
+        ("c#", &["cs"]),
     ];
     let mut covered = Vec::new();
     for (tag, extensions) in tag_extensions {
@@ -259,6 +262,9 @@ fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
         Language::Rust,
         Language::Java,
         Language::Kotlin,
+        Language::C,
+        Language::Cpp,
+        Language::CSharp,
     ] {
         assert!(covered.contains(&language), "no hook tag for {language:?}");
     }
@@ -290,6 +296,9 @@ fn pre_commit_hooks_run_real_cli_commands_on_supported_files() {
             "Rust",
             "Java",
             "Kotlin",
+            "C",
+            "C++",
+            "C#",
         ] {
             assert!(
                 description.contains(name),
@@ -673,6 +682,9 @@ fn docs_and_agent_rules_list_every_supported_extension() {
         "Rust",
         "Java",
         "Kotlin",
+        "C",
+        "C++",
+        "C#",
     ];
     let (skill, _) = split_front_matter(&source("skills/codechisel/SKILL.md"));
     let rules = source("plugin/antigravity/rules/AGENTS.md");

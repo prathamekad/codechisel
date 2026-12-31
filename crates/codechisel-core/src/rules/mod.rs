@@ -1,5 +1,8 @@
+pub mod c_rules;
 pub mod catalog;
 pub mod comments;
+pub mod cpp_rules;
+pub mod csharp_rules;
 pub mod go_rules;
 pub mod java_rules;
 pub mod kotlin_rules;
@@ -604,6 +607,9 @@ fn is_atomic_text_node(kind: &str) -> bool {
             | "string"
             | "string_literal"
             | "raw_string_literal"
+            | "verbatim_string_literal"
+            | "interpolated_string_expression"
+            | "concatenated_string"
             | "interpreted_string_literal"
             | "multiline_string_literal"
             | "template_string"

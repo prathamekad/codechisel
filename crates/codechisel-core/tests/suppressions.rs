@@ -593,6 +593,25 @@ fun pad() {
 }
 ";
 
+/// C and C++ share the brace-and-semicolon JavaScript templates once the signatures are typed.
+fn c_family(js: &str) -> String {
+    js.replace("export function isAdult(age)", "bool isAdult(int age)")
+        .replace("export function isMinor(age)", "bool isMinor(int age)")
+        .replace("export function run(ready)", "void run(bool ready)")
+        .replace(
+            "export function run(ready, x)",
+            "void run(bool ready, int x)",
+        )
+        .replace("export function pad()", "void pad(void)")
+        .replace("export function deep(a)", "int deep(int a)")
+        .replace("export function deeper(a)", "int deeper(int a)")
+}
+
+/// The Java templates are valid C# apart from the name of the boolean type.
+fn csharp(java: &str) -> String {
+    java.replace("boolean", "bool")
+}
+
 struct Fixture {
     file: &'static str,
     lang: Language,
@@ -760,6 +779,39 @@ fn fixtures() -> Vec<Fixture> {
             KT_DEEP,
             KT_NEST,
             KT_COMMENTS,
+        ),
+        fixture(
+            "a.c",
+            Language::C,
+            "//",
+            true,
+            false,
+            &c_family(JS_BOOL),
+            &c_family(JS_DEEP),
+            C_NEST,
+            &c_family(JS_COMMENTS),
+        ),
+        fixture(
+            "a.cpp",
+            Language::Cpp,
+            "//",
+            true,
+            false,
+            &c_family(JS_BOOL),
+            &c_family(JS_DEEP),
+            C_NEST,
+            &c_family(JS_COMMENTS),
+        ),
+        fixture(
+            "A.cs",
+            Language::CSharp,
+            "//",
+            true,
+            false,
+            &csharp(JAVA_BOOL),
+            &csharp(JAVA_DEEP),
+            C_NEST,
+            &csharp(JAVA_COMMENTS),
         ),
     ]
 }
@@ -1100,6 +1152,48 @@ fn next_line_directives_bridge_go_compiler_directives() {
             Language::Go,
             &tpl,
             "/* codechisel-ignore-next-line complexity/deep-nesting */",
+        );
+    }
+}
+
+#[test]
+fn next_line_directives_bridge_c_family_attributes_and_templates() {
+    for (file, lang, prefix) in [
+        ("a.c", Language::C, "__attribute__((noinline))"),
+        ("a.c", Language::C, "static"),
+        ("a.cpp", Language::Cpp, "[[nodiscard]]"),
+        ("a.cpp", Language::Cpp, "template <typename T>"),
+        (
+            "a.cpp",
+            Language::Cpp,
+            "template <typename T>\n[[nodiscard]]",
+        ),
+    ] {
+        let tpl = nest(
+            &format!(
+                "{{ABOVE}}\n{prefix}\nint deep(int a) {{\n{{NEST}}\n}}\n\n{prefix}\nint deeper(int a) {{\n{{NEST}}\n}}\n"
+            ),
+            C_NEST,
+        );
+        for directive in [
+            "// codechisel-ignore-next-line complexity/deep-nesting",
+            "/* codechisel-ignore-next-line complexity/deep-nesting */",
+        ] {
+            check_bridges(file, lang, &tpl, directive);
+        }
+    }
+    for prefix in ["[Obsolete]", "[Obsolete]\n    [Fact(Skip = \"slow\")]"] {
+        let tpl = nest(
+            &format!(
+                "public class Deep {{\n    {{ABOVE}}\n    {prefix}\n    public static int deep(int a) {{\n{{NEST}}\n    }}\n\n    {prefix}\n    public static int deeper(int a) {{\n{{NEST}}\n    }}\n}}\n"
+            ),
+            C_NEST,
+        );
+        check_bridges(
+            "A.cs",
+            Language::CSharp,
+            &tpl,
+            "// codechisel-ignore-next-line complexity/deep-nesting",
         );
     }
 }
@@ -1778,6 +1872,24 @@ fn kits() -> Vec<Kit> {
             src: KT_KIT,
             after: C_KIT_AFTER,
         },
+        Kit {
+            file: "kit.c",
+            lang: Language::C,
+            src: c_family(JS_KIT).leak(),
+            after: C_KIT_AFTER,
+        },
+        Kit {
+            file: "kit.cpp",
+            lang: Language::Cpp,
+            src: c_family(JS_KIT).leak(),
+            after: C_KIT_AFTER,
+        },
+        Kit {
+            file: "Kit.cs",
+            lang: Language::CSharp,
+            src: csharp(JAVA_KIT).leak(),
+            after: C_KIT_AFTER,
+        },
     ]
 }
 
@@ -2111,6 +2223,22 @@ fn string_lines_above(lang: Language) -> Vec<&'static str> {
             "val note = \"\"\"\n// codechisel-ignore-next-line\"\"\"",
             "val note = \"${1} /* codechisel-ignore-next-line */\"",
         ],
+        Language::C => vec![
+            "const char *note = \"// codechisel-ignore-next-line\";",
+            "const char *note = \"/* codechisel-ignore-next-line */\";",
+            "const char *note = \"a\"\n    \"// codechisel-ignore-next-line\";",
+        ],
+        Language::Cpp => vec![
+            "const char *note = \"// codechisel-ignore-next-line\";",
+            "const char *note = R\"(// codechisel-ignore-next-line)\";",
+            "const char *note = R\"x(\n// codechisel-ignore-next-line)x\";",
+        ],
+        Language::CSharp => vec![
+            "static string note = \"// codechisel-ignore-next-line\";",
+            "static string note = @\"\n// codechisel-ignore-next-line\";",
+            "static string note = $\"{1} /* codechisel-ignore-next-line */\";",
+            "static string note = \"\"\"// codechisel-ignore-next-line\"\"\";",
+        ],
     }
 }
 
@@ -2141,6 +2269,18 @@ fn string_on_header(lang: Language) -> Vec<&'static str> {
         Language::Kotlin => vec![
             "val s = \"\"\"// codechisel-ignore\"\"\"",
             "val s = \"/* codechisel-ignore */\"",
+        ],
+        Language::C => vec![
+            "const char *s = \"// codechisel-ignore\";",
+            "const char *s = \"/* codechisel-ignore */\";",
+        ],
+        Language::Cpp => vec![
+            "auto s = R\"(// codechisel-ignore)\";",
+            "auto s = \"/* codechisel-ignore */\";",
+        ],
+        Language::CSharp => vec![
+            "var s = @\"// codechisel-ignore\";",
+            "var s = \"/* codechisel-ignore */\";",
         ],
     }
 }

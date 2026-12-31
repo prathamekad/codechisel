@@ -7,7 +7,7 @@
 #[cfg(target_arch = "wasm32")]
 mod libc_shim;
 
-use codechisel_core::lang::parse_source;
+use codechisel_core::lang::parse_file;
 use codechisel_core::model::{Finding, Language, Tier};
 use codechisel_core::rules::{analyze_tree, collect_suppression_warnings};
 use codechisel_core::{TOOL_VERSION, clean_source_snippet};
@@ -34,7 +34,7 @@ pub fn engine_version() -> String {
 
 pub fn scan_json(language: &str, source: &str) -> Result<String, String> {
     let (file, language) = resolve_language(language)?;
-    let parsed = parse_source(source, language).map_err(|err| err.to_string())?;
+    let (language, parsed) = parse_file(&file, source, language).map_err(|err| err.to_string())?;
     let (findings, suppression_warnings) = if parsed.parse_errors > 0 {
         (Vec::new(), Vec::new())
     } else {
@@ -65,7 +65,7 @@ pub fn clean_json(language: &str, source: &str) -> Result<String, String> {
         Value::Object(fields) => fields,
         _ => Map::new(),
     };
-    report.extend(summary(language, &result.findings));
+    report.extend(summary(result.language, &result.findings));
     Ok(Value::Object(report).to_string())
 }
 

@@ -58,6 +58,18 @@ function compilerEnv() {
   };
 }
 
+// Some grammars (C, C#) compile the libc sources tree-sitter-language names in its build
+// metadata, and version 0.1.9 ships ones that refuse tree-sitter 0.25. Cargo lets a `links`
+// override replace that metadata, so point it at our sysroot; libc_shim.rs has the symbols.
+function grammarLibcOverrides() {
+  const sysroot = path.join(root, 'crates', 'codechisel-wasm', 'wasm-sysroot');
+  const key = `target.${TARGET}.tree-sitter-language`;
+  return [
+    '--config', `${key}.wasm-headers=${JSON.stringify(path.join(sysroot, 'include'))}`,
+    '--config', `${key}.wasm-src=${JSON.stringify(path.join(sysroot, 'src'))}`,
+  ];
+}
+
 const bindgenVersion = lockedVersion('wasm-bindgen');
 let installed = '';
 try {
@@ -72,7 +84,11 @@ if (installed !== `wasm-bindgen ${bindgenVersion}`) {
   );
 }
 
-run('cargo', ['build', '-p', 'codechisel-wasm', '--release', '--locked', '--target', TARGET], compilerEnv());
+run(
+  'cargo',
+  ['build', '-p', 'codechisel-wasm', '--release', '--locked', '--target', TARGET, ...grammarLibcOverrides()],
+  compilerEnv(),
+);
 rmSync(outDir, { recursive: true, force: true });
 const wasm = path.join(root, 'target', TARGET, 'release', 'codechisel_wasm.wasm');
 run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section', '--remove-producers-section', '--out-dir', outDir, wasm]);

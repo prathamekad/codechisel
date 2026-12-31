@@ -29,6 +29,15 @@ fn resolves_languages_from_file_names_and_extensions() {
         (".tsx", "snippet.tsx", Language::Tsx),
         ("mjs", "snippet.mjs", Language::JavaScript),
         (" loader.py ", "loader.py", Language::Python),
+        ("net/packet.c", "net/packet.c", Language::C),
+        ("h", "snippet.h", Language::C),
+        ("billing/pricing.cpp", "billing/pricing.cpp", Language::Cpp),
+        (".hpp", "snippet.hpp", Language::Cpp),
+        (
+            "Services/OrderService.cs",
+            "Services/OrderService.cs",
+            Language::CSharp,
+        ),
     ] {
         assert_eq!(
             resolve_language(name),

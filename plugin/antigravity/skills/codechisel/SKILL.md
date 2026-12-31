@@ -1,7 +1,7 @@
 ---
 name: codechisel
 description: >-
-  Write clean, idiomatic TypeScript, JavaScript, Python, Go, Rust, Java, and Kotlin code free
+  Write clean, idiomatic TypeScript, JavaScript, Python, Go, Rust, Java, Kotlin, C, C++, and C# code free
   of AI-generated bloat, and deterministically scan, clean, and verify diffs using CodeChisel.
   Use when implementing new features or refactors to match repository conventions and reuse
   existing utilities, or when cleaning AI slop from a git diff or target files before opening

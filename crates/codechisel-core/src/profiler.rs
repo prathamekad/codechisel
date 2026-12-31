@@ -1,7 +1,7 @@
 use crate::config::{IgnoreMatcher, ProfileConfig};
 use crate::diff::walk_directory_with_ignore;
 use crate::error::{ChiselError, Result};
-use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_source};
+use crate::lang::{CommentSyntax, adapter_for, extract_public_exports, parse_file};
 use crate::model::{Language, LanguageFamily, RepoConventions, TargetFile, UtilitySymbol};
 use crate::rules::normalize_symbol_name;
 use std::collections::HashSet;
@@ -121,14 +121,14 @@ pub fn profile_repository_with(
         let Ok(source) = fs::read_to_string(&target.abs_path) else {
             continue;
         };
-        let Ok(parsed) = parse_source(&source, target.language) else {
+        let Ok((language, parsed)) = parse_file(&target.rel_path, &source, target.language) else {
             continue;
         };
         if parsed.parse_errors > 0 {
             continue;
         }
         files_sampled += 1;
-        let adapter = adapter_for(target.language);
+        let adapter = adapter_for(language);
         let syntax = adapter.comment_syntax();
 
         for line in source.lines() {
@@ -150,7 +150,7 @@ pub fn profile_repository_with(
             &mut total_fn_lines,
         );
 
-        if target.language.is_js_like() {
+        if language.is_js_like() {
             collect_js_style(
                 &source,
                 &mut js_stmts_with_semi,
@@ -249,16 +249,16 @@ fn extract_file_utilities(target: &TargetFile) -> Vec<UtilitySymbol> {
     let Ok(source) = fs::read_to_string(&target.abs_path) else {
         return Vec::new();
     };
-    let Ok(parsed) = parse_source(&source, target.language) else {
+    let Ok((language, parsed)) = parse_file(&target.rel_path, &source, target.language) else {
         return Vec::new();
     };
     if parsed.parse_errors > 0 {
         return Vec::new();
     }
-    let adapter = adapter_for(target.language);
+    let adapter = adapter_for(language);
     let mut seen = HashSet::new();
     let mut utils = Vec::new();
-    for exp in extract_public_exports(&source, &parsed.tree, target.language) {
+    for exp in extract_public_exports(&source, &parsed.tree, language) {
         if !adapter.export_fn_kinds().contains(&exp.kind.as_str()) || exp.name.is_empty() {
             continue;
         }
@@ -276,7 +276,7 @@ fn extract_file_utilities(target: &TargetFile) -> Vec<UtilitySymbol> {
             name: exp.name,
             file: target.rel_path.clone(),
             line,
-            language: target.language,
+            language,
         });
     }
     utils
@@ -314,6 +314,10 @@ fn is_utility_module_path(
     }) || file.starts_with("test_")
         || file.ends_with("_test.py")
         || file.ends_with("_test.go")
+        || (matches!(
+            language.family(),
+            LanguageFamily::CCpp | LanguageFamily::CSharp
+        ) && is_c_family_test_path(&lower))
         || file.contains(".test.")
         || file.contains(".spec.")
         || file == "__init__.py"
@@ -349,6 +353,18 @@ fn is_utility_module_path(
             .iter()
             .any(|word| names_utility(word) && !is_gradle_root(word))
     })
+}
+
+/// `cache_test.cc`, `CacheTests.cs`, and .NET test projects such as `App.Tests/`.
+fn is_c_family_test_path(lower_path: &str) -> bool {
+    let (dirs, file) = lower_path.rsplit_once('/').unwrap_or(("", lower_path));
+    let stem = file.split('.').next().unwrap_or(file);
+    stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || (file.ends_with(".cs") && stem.ends_with("tests"))
+        || dirs
+            .split('/')
+            .any(|dir| dir.ends_with(".tests") || dir.ends_with(".test"))
 }
 
 /// Splits `rel_path` around the first `src/` directory into the build module before it

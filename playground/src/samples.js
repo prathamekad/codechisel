@@ -312,6 +312,135 @@ fun parseTimeout(raw: String): Int {
 `,
   },
   {
+    id: 'c-packet',
+    label: 'C packet validation',
+    file: 'net/packet.c',
+    source: `#include <stdbool.h>
+#include <stddef.h>
+
+// ==========================================
+// Packet helpers
+// ==========================================
+
+/**
+ * Checks whether the port is valid.
+ * @param port the port
+ */
+bool is_valid_port(int port) {
+    // ✨ Ports above 1024 are unprivileged
+    if (port > 1024) {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+int compute_checksum(int header, int payload) {
+    // Add header and payload
+    int total = header + payload;
+    return total;
+}
+
+void log_drop(int code) {
+    if (code < 0) {
+        return;
+    } else {
+    }
+}
+`,
+  },
+  {
+    id: 'cpp-pricing',
+    label: 'C++ pricing rules',
+    file: 'billing/pricing.cpp',
+    source: `#include <stdexcept>
+
+// ==========================================
+// Pricing helpers
+// ==========================================
+
+bool is_eligible(int qty) {
+    // ✨ Bulk orders qualify for a discount
+    if (qty >= 10) {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+int parse_cents(const char* raw) {
+    try {
+        auto parsed = raw ? 100 : 0;
+        return parsed;
+    } catch (...) {
+        throw;
+    }
+}
+
+void record_audit(int count) {
+    if (count > 0) {
+        return;
+    } else {
+    }
+}
+`,
+  },
+  {
+    id: 'csharp-orders',
+    label: 'C# order service',
+    file: 'Services/OrderService.cs',
+    source: `using System;
+
+// ==========================================
+// Order helpers
+// ==========================================
+
+public class OrderService
+{
+    /// <summary>
+    /// Checks whether the quantity is eligible.
+    /// </summary>
+    /// <param name="quantity">The quantity</param>
+    public static bool IsEligible(int quantity)
+    {
+        // ✨ Bulk orders qualify automatically
+        if (quantity >= 10)
+        {
+            return true;
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    public static int ParseQuantity(string raw)
+    {
+        try
+        {
+            var parsed = int.Parse(raw.Trim());
+            return parsed;
+        }
+        catch (FormatException)
+        {
+            throw;
+        }
+    }
+
+    public static void ValidateCount(int count)
+    {
+        if (count < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count));
+        }
+        else
+        {
+        }
+    }
+}
+`,
+  },
+  {
     id: 'human-control',
     label: 'Clean human code (negative control)',
     file: 'billing.ts',

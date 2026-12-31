@@ -21,7 +21,7 @@ use crate::diff::discover_targets_with_ignore;
 #[cfg(feature = "native")]
 use crate::error::ChiselError;
 use crate::error::Result;
-use crate::lang::{extract_public_exports, parse_source};
+use crate::lang::{extract_public_exports, parse_file, parse_source};
 use crate::model::{CleanFileResult, Finding, Language, Span, Tier};
 #[cfg(feature = "native")]
 use crate::model::{
@@ -157,11 +157,11 @@ fn scan_one_target(
         });
     };
 
-    let parsed = parse_source(&source, target.language)?;
+    let (language, parsed) = parse_file(&target.rel_path, &source, target.language)?;
     if parsed.parse_errors > 0 {
         return Ok(FileReport {
             path: target.rel_path.clone(),
-            language: target.language,
+            language,
             status: FileStatus::SkippedParseError,
             parse_errors: parsed.parse_errors,
             parse_error_span: parsed.first_error,
@@ -174,12 +174,12 @@ fn scan_one_target(
         &target.rel_path,
         &source,
         &parsed.tree,
-        target.language,
+        language,
         existing_utils,
         options,
     );
     let mut suppression_warnings =
-        rules::collect_suppression_warnings(&source, parsed.tree.root_node(), target.language);
+        rules::collect_suppression_warnings(&source, parsed.tree.root_node(), language);
     config.apply_rule_modes(&mut findings);
     if let Some(ref changed_lines) = target.changed_lines {
         findings.retain(|f| f.span.overlaps_lines(changed_lines));
@@ -188,7 +188,7 @@ fn scan_one_target(
 
     Ok(FileReport {
         path: target.rel_path.clone(),
-        language: target.language,
+        language,
         status: FileStatus::Scanned,
         parse_errors: 0,
         parse_error_span: None,
@@ -310,7 +310,7 @@ fn clean_one_target(
         )));
     };
 
-    let baseline_parsed = parse_source(&original, target.language)?;
+    let (language, baseline_parsed) = parse_file(&target.rel_path, &original, target.language)?;
     if baseline_parsed.parse_errors > 0 {
         return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
             target.rel_path.clone(),
@@ -321,15 +321,14 @@ fn clean_one_target(
             ),
         )));
     }
-    let baseline_exports =
-        extract_public_exports(&original, &baseline_parsed.tree, target.language);
+    let baseline_exports = extract_public_exports(&original, &baseline_parsed.tree, language);
 
     let mut current = original.clone();
     let mut current_changed_lines = target.changed_lines.clone();
     let mut rule_counts = BTreeMap::<String, usize>::new();
 
     for _pass in 0..config.thresholds.max_clean_passes {
-        let parsed = parse_source(&current, target.language)?;
+        let parsed = parse_source(&current, language)?;
         if parsed.parse_errors > 0 {
             break;
         }
@@ -337,7 +336,7 @@ fn clean_one_target(
             &target.rel_path,
             &current,
             &parsed.tree,
-            target.language,
+            language,
             existing_utils,
             options,
         );
@@ -384,7 +383,7 @@ fn clean_one_target(
 
     // Post-rewrite fail-closed safety gate: re-parse and verify public exports per file.
     // Skipped files never contaminate or roll back other cleanly verified files.
-    let after_parsed = parse_source(&current, target.language)?;
+    let after_parsed = parse_source(&current, language)?;
     if after_parsed.parse_errors > 0 {
         return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
             target.rel_path.clone(),
@@ -393,7 +392,7 @@ fn clean_one_target(
         )));
     }
 
-    let after_exports = extract_public_exports(&current, &after_parsed.tree, target.language);
+    let after_exports = extract_public_exports(&current, &after_parsed.tree, language);
     let export_diffs = diff_exports(&target.rel_path, &baseline_exports, &after_exports);
     if !export_diffs.is_empty() {
         return Ok(CleanOutcome::Skipped(CleanFileResult::skipped(
@@ -594,7 +593,7 @@ pub fn verify_workspace_with_timeout(
 
     for target in targets {
         if let Ok(source) = fs::read_to_string(&target.abs_path) {
-            let parsed = parse_source(&source, target.language)?;
+            let (_, parsed) = parse_file(&target.rel_path, &source, target.language)?;
             if parsed.parse_errors > 0 {
                 syntax_ok = false;
                 errors.push(format!(
@@ -646,7 +645,7 @@ pub fn analyze_source_snippet(
     source: &str,
     language: crate::model::Language,
 ) -> Result<Vec<Finding>> {
-    let parsed = parse_source(source, language)?;
+    let (language, parsed) = parse_file(file, source, language)?;
     if parsed.parse_errors > 0 {
         return Ok(Vec::new());
     }
@@ -719,7 +718,7 @@ pub fn clean_source_snippet(
     source: &str,
     language: Language,
 ) -> Result<SnippetCleanResult> {
-    let baseline = parse_source(source, language)?;
+    let (language, baseline) = parse_file(file, source, language)?;
     let mut result = SnippetCleanResult {
         language,
         parse_errors: baseline.parse_errors,

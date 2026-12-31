@@ -1,6 +1,11 @@
 #ifndef TREE_SITTER_WASM_ASSERT_H_
 #define TREE_SITTER_WASM_ASSERT_H_
 
+// C11 7.2: used by the C++ grammar's external scanner.
+#if !defined(__cplusplus) && !defined(static_assert)
+#define static_assert _Static_assert
+#endif
+
 #ifdef NDEBUG
 #define assert(e) ((void)0)
 #else

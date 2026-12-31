@@ -13,11 +13,30 @@ const ALL_LANGUAGES: &[&str] = &[
     "rust",
     "java",
     "kotlin",
+    "c",
+    "cpp",
+    "csharp",
 ];
 
-const WRAPPER_LANGUAGES: &[&str] = &["typescript", "javascript", "python", "go", "rust"];
+const WRAPPER_LANGUAGES: &[&str] = &[
+    "typescript",
+    "javascript",
+    "python",
+    "go",
+    "rust",
+    "c",
+    "cpp",
+];
 
-const TRY_CATCH_LANGUAGES: &[&str] = &["typescript", "javascript", "python", "java", "kotlin"];
+const TRY_CATCH_LANGUAGES: &[&str] = &[
+    "typescript",
+    "javascript",
+    "python",
+    "java",
+    "kotlin",
+    "cpp",
+    "csharp",
+];
 
 const PYTHON_ONLY: &[&str] = &["python"];
 
@@ -46,7 +65,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Private helper only forwards to a single call and is called once.",
         help: "Inline the wrapper at its only call site unless the name documents a domain concept.",
         why: "AI agents frequently introduce thin one-line pass-through helpers that add indirection without encapsulating logic, state, or reuse.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Skips exported/public functions (TS/JS `export function`, capitalized Go names, any Rust visibility, Python names without a leading `_`), Go `main`/`init`, Rust `main` and `#[...]` attributed functions, Python `@decorator` functions, class and receiver methods, closure-returning helpers, bodies that return an `await` or `?` expression, forwards that pass closures, and multi-call chains.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Skips exported/public functions (TS/JS `export function`, capitalized Go names, any Rust visibility, Python names without a leading `_`, non-`static` C/C++ functions outside anonymous namespaces, and C/C++ header files), Go `main`/`init`, Rust `main` and `#[...]` attributed functions, Python `@decorator` functions, class and receiver methods, closure-returning helpers, bodies that return an `await` or `?` expression, forwards that pass closures, and multi-call chains.",
         example_before: "function normalizeCode(code: string) {\n  return code.trim();\n}\nexport const clean = normalizeCode(raw);",
         example_after: "export const clean = raw.trim();",
     },
@@ -130,7 +149,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "try/catch only rethrows the caught error unchanged.",
         help: "Remove the try/catch by hand after checking scoping and surrounding control flow.",
         why: "A `try/catch` or `try/except` whose sole handler rethrows the exact caught exception adds indentation without handling or enriching errors.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten) because unwrapping can affect JS block scoping/ASI, Python multiline string indentation or tracebacks, Java checked-exception signatures, or Kotlin expression values. Skips blocks with `finally`, Python `else`/`except*`, multiple catches, or comments inside the handler.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten) because unwrapping can affect JS block scoping/ASI, Python multiline string indentation or tracebacks, Java checked-exception signatures, Kotlin expression values, C++ constructor function-try-blocks, or C# stack traces. Skips blocks with `finally`, Python `else`/`except*`, C# `when` catch filters, C++/C# `throw e;` (which slices or resets stack traces; only bare `throw;` is flagged), multiple catches, or comments inside the handler.",
         example_before: "export function readConfig(raw: string) {\n  try {\n    return parse(raw);\n  } catch (err) {\n    throw err;\n  }\n}",
         example_after: "export function readConfig(raw: string) {\n  return parse(raw);\n}",
     },
@@ -142,7 +161,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Unnecessary else block after an if branch that unconditionally exits.",
         help: "Drop the else wrapper and unindent its body to keep control flow flat.",
         why: "Wrapping multi-statement or nested logic inside an `else` after an early `return`, `throw`, `break`, or `continue` increases indentation without changing execution.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Requires a braced `else` block (or Python `else:` suite) containing 2+ statements or a single nested control-flow statement (except Python's lone nested `if` inside `else:`, treated as a longhand `elif` chain). Skips `else if` / `elif` chains, braceless outer statements in TS/JS and Java, value-producing or unterminated `if/else` in Rust and Kotlin, Go `if` initializers (whose bindings stay in scope across `else`), empty `else` blocks (`syntax/empty-block`), and simple single-statement `else` branches (such as symmetric `if (c) return a; else return b;`).",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Requires a braced `else` block (or Python `else:` suite) containing 2+ statements or a single nested control-flow statement (except Python's lone nested `if` inside `else:`, treated as a longhand `elif` chain). Skips `else if` / `elif` chains, braceless outer statements, C++ `if constexpr` and `if` initializers, C# pattern-binding and `out var` conditions, C/C++/C# preprocessor conditionals, value-producing or unterminated `if/else` in Rust and Kotlin, Go `if` initializers (whose bindings stay in scope across `else`), empty `else` blocks (`syntax/empty-block`), and simple single-statement `else` branches (such as symmetric `if (c) return a; else return b;`).",
         example_before: "export function loadUser(id: string | null) {\n  if (!id) {\n    return null;\n  } else {\n    const record = db.find(id);\n    return normalize(record);\n  }\n}",
         example_after: "export function loadUser(id: string | null) {\n  if (!id) {\n    return null;\n  }\n  const record = db.find(id);\n  return normalize(record);\n}",
     },
@@ -154,7 +173,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Statement immediately follows an unconditional exit in the same block.",
         help: "Remove the dead statement or fix the misplaced early return/throw/break/continue.",
         why: "Statements directly after `return`, `throw`/`raise`, `break`, or `continue` in the same block can never run and typically remain after incomplete AI edits.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Reports once per unreachable block tail and skips hoisted declarations (TS/JS functions/types), Rust block items, Java/Kotlin local type declarations, Go `goto` labels, empty statements, and standalone Python `pass` (handled by `syntax/redundant-pass`).",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Reports once per unreachable block tail and skips hoisted declarations (TS/JS functions/types), Rust block items, Java/Kotlin local type declarations, C# local functions, Go/C/C++/C# `goto` labels and switch cases, preprocessor directives, empty statements, and standalone Python `pass` (handled by `syntax/redundant-pass`).",
         example_before: "export function parsePort(raw: string) {\n  return Number(raw);\n  const fallback = 8080;\n}",
         example_after: "export function parsePort(raw: string) {\n  return Number(raw);\n}",
     },
@@ -178,7 +197,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Function duplicates an existing shared utility.",
         help: "Call the existing utility instead of maintaining a second copy.",
         why: "AI coding agents often rewrite common helpers locally instead of importing an existing utility already maintained in the repository.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Matches only within the same language family (Java and Kotlin share one). Test files and test source sets (`src/*Test/`, `src/testFixtures/`) are left out of the utility index, and Rust also skips `#[cfg(test)]` code. Instance methods, `@Override`/`override`/`expect`/`actual` declarations, and generic entrypoint/CRUD verbs are skipped. Under the default `utility_dirs`, JVM module roots (`shared/` or `common/` before `src/`) and Gradle source sets (`commonMain/`, `jvmSharedMain/`) do not mark a file as a utility unless an inner path matches `utility_dirs`, while explicit `utils` packages such as `packages/utils/src/` are still indexed.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Matches only within the same language family (Java/Kotlin and C/C++ each share one). Test files and test source sets (`src/*Test/`, `src/testFixtures/`) are left out of the utility index, and Rust also skips `#[cfg(test)]` code. Instance methods, `@Override`/`override`/`expect`/`actual` declarations, and generic entrypoint/CRUD verbs are skipped. Under the default `utility_dirs`, JVM module roots (`shared/` or `common/` before `src/`) and Gradle source sets (`commonMain/`, `jvmSharedMain/`) do not mark a file as a utility unless an inner path matches `utility_dirs`, while explicit `utils` packages such as `packages/utils/src/` are still indexed.",
         example_before: "// src/features/report.ts (while src/utils/dates.ts exports formatDate)\nfunction formatDate(d: Date) { return d.toISOString(); }",
         example_after: "import { formatDate } from '../utils/dates';",
     },
@@ -190,7 +209,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Provably boolean expression is redundantly compared against true or false.",
         help: "Safe auto-fix: `codechisel clean --apply` simplifies the redundant literal comparison.",
         why: "Comparing an expression that is already boolean against `true` or `false` (such as `(a > b) === true` or `(x is Foo) == false`) adds noise without changing the result.",
-        safety_guards: "Only rewrites single-line, comment-free comparisons where the other operand is statically guaranteed to be a non-null boolean (never arbitrary identifiers, calls, Kotlin `Boolean?`, Java boxed `Boolean`, Go `any`/named bools, Rust `PartialEq<bool>` types, TS union/truthy values, or Python chained/rich comparisons), preserving operator precedence.",
+        safety_guards: "Only rewrites single-line, comment-free comparisons where the other operand is statically guaranteed to be a non-null boolean (never arbitrary identifiers, calls, Kotlin `Boolean?`, Java boxed `Boolean`, Go `any`/named bools, Rust `PartialEq<bool>` types, TS union/truthy values, Python chained/rich comparisons, C preprocessor/macro-redefined `true`/`false` or `sizeof`, C++ user-defined types with overloaded operators or `<=>`, or C# nullable `bool?`, `SqlBoolean`, or pattern-binding `is`), preserving operator precedence.",
         example_before: "export function isAdult(age: number): boolean {\n  return (age >= 18) === true;\n}",
         example_after: "export function isAdult(age: number): boolean {\n  return age >= 18;\n}",
     },
@@ -202,7 +221,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Branches only to return true or false.",
         help: "Safe auto-fix when the condition is provably boolean: `codechisel clean --apply` returns the condition directly.",
         why: "Writing `if (cond) return true; else return false;` when `cond` is already a strict boolean adds noise without changing runtime behavior.",
-        safety_guards: "Auto-rewrites only single-line, comment-free, provably boolean conditions (never JS truthy values, Python rich comparisons like `>`/`==` that may return NumPy/ORM objects, Go named bool types or rebound `true`/`false`, Rust `if let` or temporary-extending tails, Java boxed `Boolean`, Kotlin platform `Boolean!`/labeled returns, `else if` chains, or multi-guard ladders such as `equals()`). Python rich-comparison cases are reported as Tier 2 diagnostics instead.",
+        safety_guards: "Auto-rewrites only single-line, comment-free, provably boolean conditions (never JS truthy values, Python rich comparisons like `>`/`==` that may return NumPy/ORM objects, Go named bool types or rebound `true`/`false`, Rust `if let` or temporary-extending tails, Java boxed `Boolean`, Kotlin platform `Boolean!`/labeled returns, C `int` truthiness or preprocessor conditionals, C++ `if constexpr`/`auto` returns/user-defined overloaded operators, C# `bool?`/pattern bindings/overloaded comparisons, `else if` chains, or multi-guard ladders such as `equals()`). Python rich comparisons and C++/C# non-primitive comparisons are reported as Tier 2 diagnostics instead.",
         example_before: "export function isAdult(age: number) {\n  if (age >= 18) {\n    return true;\n  } else {\n    return false;\n  }\n}",
         example_after: "export function isAdult(age: number) {\n  return age >= 18;\n}",
     },
@@ -214,7 +233,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Variable is assigned and immediately returned.",
         help: "Return the expression directly unless the variable name adds domain meaning.",
         why: "Assigning an expression to a generic temporary variable and returning it on the very next line adds boilerplate without improving clarity.",
-        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Skips explicitly type-annotated variables in TS/JS, Python, and Rust, Rust tail expressions (pre-2024 temporary drop order), Rust `let mut` bindings, Go named result shadowing, and Kotlin delegated properties.",
+        safety_guards: "Tier 2 diagnostic only (never auto-rewritten). Skips explicitly type-annotated variables in TS/JS, Python, Rust, C++ (non-`auto`), and C# (non-`var`, `using var`, `const`, `ref`), C `static`/`extern`/`volatile` locals, Rust tail expressions (pre-2024 temporary drop order), Rust `let mut` bindings, Go named result shadowing, and Kotlin delegated properties.",
         example_before: "export function build(id: string) {\n  const result = buildQuery(id);\n  return result;\n}",
         example_after: "export function build(id: string) {\n  return buildQuery(id);\n}",
     },
@@ -226,7 +245,7 @@ pub const KNOWN_RULES: &[KnownRule] = &[
         summary: "Empty else block.",
         help: "Safe auto-fix: `codechisel clean --apply` deletes the empty branch.",
         why: "Empty `else {}` or `else: pass` branches have zero runtime effect and are leftover scaffolding.",
-        safety_guards: "Only removes comment-free empty `else` branches in statement position where removal can never re-attach a dangling `else`, alter JS ASI after braceless statements, or change the value type of expression-oriented `if` in Rust or Kotlin.",
+        safety_guards: "Only removes comment-free empty `else` branches in statement position where removal can never re-attach a dangling `else`, alter JS ASI after braceless statements, break C/C++/C# preprocessor conditionals or C++ `if constexpr`, or change the value type of expression-oriented `if` in Rust or Kotlin.",
         example_before: "if (isInvalid(x)) {\n  throw new Error('invalid');\n} else {\n}",
         example_after: "if (isInvalid(x)) {\n  throw new Error('invalid');\n}",
     },

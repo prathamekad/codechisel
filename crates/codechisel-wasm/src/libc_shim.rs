@@ -98,6 +98,12 @@ unsafe extern "C" fn strncmp(left: *const c_char, right: *const c_char, n: usize
     0
 }
 
+/// Needed by the C# grammar's external scanner.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn strcmp(left: *const c_char, right: *const c_char) -> c_int {
+    unsafe { strncmp(left, right, usize::MAX) }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn iswalpha(wc: u32) -> c_int {
     c_int::from(char::from_u32(wc).is_some_and(char::is_alphabetic))

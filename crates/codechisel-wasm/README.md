@@ -17,6 +17,7 @@
 Use `node playground/scripts/build-wasm.mjs`. Tree-sitter 0.25 and its grammars are C code that expects a libc, which `wasm32-unknown-unknown` lacks:
 
 - `wasm-sysroot/include/` has the minimal headers they include (most are from `tree-sitter-language`, MIT).
+- `wasm-sysroot/src/` has empty `stdio.c`, `stdlib.c`, and `string.c` files. The C and C# grammars compile whatever libc sources `tree-sitter-language` points them at, and the ones it ships reject tree-sitter 0.25, so `build-wasm.mjs` points them here instead.
 - `src/libc_shim.rs` defines the symbols they link against. Allocation goes to Rust's allocator. The stdio functions are stubs because only tree-sitter's debug output uses them.
 
 The build fails if the bundle imports anything except wasm-bindgen glue, which is what a newly needed but missing libc symbol looks like.
