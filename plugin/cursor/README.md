@@ -5,7 +5,7 @@ Copy the `.cursor/` directory into your project root:
 | File | What it does |
 | --- | --- |
 | `.cursor/mcp.json` | Registers the `codechisel mcp` server. Merge the `codechisel` entry if the file exists, or put it in `~/.cursor/mcp.json` for every project. |
-| `.cursor/rules/codechisel.mdc` | Clean coding rules, attached when the agent works on TypeScript, JavaScript, Python, Go, Rust, Java, or Kotlin files. |
+| `.cursor/rules/codechisel.mdc` | Clean coding rules, attached when the agent works on TypeScript, JavaScript, Python, Go, Rust, Java, Kotlin, C, C++, or C# files. |
 
 ```bash
 mkdir -p .cursor/rules

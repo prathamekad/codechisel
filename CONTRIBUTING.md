@@ -24,5 +24,8 @@ cargo test --all-targets
 
 - `crates/codechisel-core` — Git diff scoping, Tree-sitter parsers, Tier 1/2 rules, repo convention profiler, byte-exact rewriter, verification harness, and local cleanup history.
 - `crates/codechisel-mcp` — Lightweight stdio MCP JSON-RPC 2.0 server.
-- `crates/codechisel-cli` — Single binary entrypoint (`scan`, `clean`, `conventions`, `stats`, `mcp`, `hook`).
+- `crates/codechisel-wasm` — WebAssembly bindings for the browser playground.
+- `crates/codechisel-cli` — Single binary entrypoint (`scan`, `clean`, `explain`, `init`, `check-config`, `conventions`, `stats`, `lsp`, `mcp`, `hook`).
+- `playground/` — Static browser playground powered by `codechisel-wasm`.
+- `packages/`, `packaging/`, `plugin/`, `skills/` — npm/PyPI/Homebrew distribution wrappers, editor/agent integration packs, and portable agent skills.
 - `fixtures/` — Synthetic AI-slop test files and strict negative controls.

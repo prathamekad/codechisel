@@ -5,8 +5,8 @@ These files mirror the layout of a workspace `.kiro/` directory. Copy them into 
 | File | Copy to | What it does |
 | --- | --- | --- |
 | `hooks/codechisel.json` | `.kiro/hooks/codechisel.json` | `UserPromptSubmit` records findings that already exist; `Stop` hands the agent any new SAFE-FIX findings it introduced, which starts one more turn. Works in Kiro IDE 1.x and Kiro CLI. |
-| `settings/mcp.json` | `.kiro/settings/mcp.json` | Starts the `codechisel mcp` server (`scan_slop`, `clean_safe`, `repo_conventions`, `verify_changes`). Merge the `codechisel` entry if the file exists. |
-| `steering/codechisel.md` | `.kiro/steering/codechisel.md` | Clean coding rules, included when the agent works on TypeScript, JavaScript, Python, Go, Rust, Java, or Kotlin files. |
+| `settings/mcp.json` | `.kiro/settings/mcp.json` | Starts the `codechisel mcp` server (`scan_slop`, `clean_safe`, `explain_rule`, `repo_conventions`, `verify_changes`). Merge the `codechisel` entry if the file exists. |
+| `steering/codechisel.md` | `.kiro/steering/codechisel.md` | Clean coding rules, included when the agent works on TypeScript, JavaScript, Python, Go, Rust, Java, Kotlin, C, C++, or C# files. |
 
 ```bash
 mkdir -p .kiro/hooks .kiro/settings .kiro/steering

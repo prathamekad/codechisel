@@ -81,6 +81,15 @@ export function parseAge(raw: string): number {
 
 ---
 
+## Known Limits (C and C++)
+
+CodeChisel parses C and C++ without running the preprocessor or reading included headers.
+
+- **Unparseable files are skipped.** A C or C++ file that the Tree-sitter grammar cannot parse (mostly macro-heavy code) is skipped and never modified.
+- **Lowercase macros from other files are invisible.** A lowercase macro defined in another file or header cannot be distinguished from a regular function or variable. Review the `clean` diff, or use `--verify`, in codebases that rely on such macros.
+
+---
+
 ## Install & Build
 
 Requires Rust **1.88+** (`edition = "2024"`).
@@ -174,7 +183,7 @@ An invalid file (bad TOML, unknown key or rule ID, out-of-range value, or a diag
 
 ## Inline Suppressions
 
-Silence a finding where it occurs with a comment in the file's own syntax, in all seven languages: `//`, a single-line `/* ... */`, or `#` in Python.
+Silence a finding where it occurs with a comment in the file's own syntax, in all ten languages: `//`, a single-line `/* ... */`, or `#` in Python.
 
 ```ts
 const user = loadUser(id); // codechisel-ignore

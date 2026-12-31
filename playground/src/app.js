@@ -110,7 +110,7 @@ function analyze() {
     el.gutter.innerHTML = renderGutter(source, []);
     el.findings.innerHTML = '';
     el.stats.innerHTML = '';
-    setStatus(`${err.message}. Use a file name ending in .ts, .tsx, .js, .jsx, .py, .go, .rs, .java, .kt, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, or .cs.`, 'error');
+    setStatus(`${err.message}. Use a file name ending in .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs, .py, .pyi, .go, .rs, .java, .kt, .kts, .c, .h, .cpp, .cc, .cxx, .hpp, .hh, .hxx, or .cs.`, 'error');
     return;
   }
   const elapsed = performance.now() - started;
