@@ -2,10 +2,11 @@ use crate::lang::{
     CommentSyntax, LanguageAdapter, node_text, signature_text, signature_text_until,
 };
 use crate::model::{ExportSignature, Finding, Language, Severity, Span, UtilitySymbol};
+use crate::rules::c_rules::{bool_literal, function_macro_names, is_macro_call};
 use crate::rules::java_rules::find_call_shaped_line;
 use crate::rules::{
     NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util,
-    count_identifiers, diagnostic, empty_catch, has_descendant_kind,
+    count_identifiers, diagnostic, drop_edits_since, empty_catch, has_descendant_kind,
     has_same_line_trailing_comment, identical_branches, is_fail_callee, nodes_structurally_equal,
     non_comment_named_children, noop_try_catch, parroting_doc, parrots_signature, redundant_else,
     safe_fix, single_use_return_temp, single_use_wrapper, span_covering, unreachable_code,
@@ -82,6 +83,17 @@ const CONTROL_KINDS: &[&str] = &[
     "try_statement",
 ];
 
+/// A name declared directly inside one of these goes out of scope where it ends.
+const DECL_SCOPE_KINDS: &[&str] = &[
+    "compound_statement",
+    "if_statement",
+    "for_statement",
+    "for_range_loop",
+    "while_statement",
+    "switch_statement",
+    "catch_clause",
+];
+
 const UNREACHABLE_SKIP_KINDS: &[&str] = &[
     "empty_statement",
     "type_definition",
@@ -107,8 +119,30 @@ const PREPROC_GROUPS: &[&str] = &[
 ];
 
 const PRIMITIVE_TYPE_KEYWORDS: &[&str] = &[
-    "bool", "char", "short", "int", "long", "float", "double", "wchar_t", "char8_t", "char16_t",
+    "bool",
+    "char",
+    "short",
+    "int",
+    "long",
+    "float",
+    "double",
+    "wchar_t",
+    "char8_t",
+    "char16_t",
     "char32_t",
+    "size_t",
+    "ssize_t",
+    "ptrdiff_t",
+    "intptr_t",
+    "uintptr_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
 ];
 
 const NON_THIN_KINDS: &[&str] = &[
@@ -214,9 +248,13 @@ impl Slot {
     }
 }
 
+/// Primitive locals and parameters of one function, with the byte ranges where each is in
+/// scope. Outside them the same name may be a member or global of a user-defined type.
+pub(super) type PrimitiveVars<'a> = HashMap<&'a str, Vec<(usize, usize)>>;
+
 struct FnScope<'a> {
     returns_bool: bool,
-    primitive_vars: HashSet<&'a str>,
+    primitive_vars: PrimitiveVars<'a>,
 }
 
 struct WalkFrame<'a> {
@@ -224,13 +262,14 @@ struct WalkFrame<'a> {
     parent_kind: &'static str,
     slot: Slot,
     scope: Option<usize>,
-    in_unevaluated: bool,
+    in_opaque: bool,
 }
 
 struct RuleContext<'a> {
     file: &'a str,
     source: &'a str,
     bools_redefined: bool,
+    macros: HashSet<&'a str>,
 }
 
 fn check_cpp(
@@ -253,6 +292,7 @@ fn check_cpp(
         file,
         source,
         bools_redefined: redefines_bool_macros(root, source),
+        macros: function_macro_names(root, source),
     };
     let mut scopes: Vec<FnScope<'_>> = Vec::new();
     let mut stack = vec![WalkFrame {
@@ -260,15 +300,19 @@ fn check_cpp(
         parent_kind: "",
         slot: Slot::Other,
         scope: None,
-        in_unevaluated: false,
+        in_opaque: false,
     }];
     let mut cursor = root.walk();
 
     while let Some(frame) = stack.pop() {
         let child_scope = enter_fn_scope(frame.node, source, frame.scope, &mut scopes);
         let active_scope = child_scope.map(|idx| &scopes[idx]);
+        let first_finding = findings.len();
         visit_node(&ctx, &frame, active_scope, findings);
-        push_walk_children(frame, child_scope, &mut cursor, &mut stack);
+        if frame.in_opaque {
+            drop_edits_since(findings, first_finding);
+        }
+        push_walk_children(&ctx, frame, child_scope, &mut cursor, &mut stack);
     }
 }
 
@@ -295,6 +339,8 @@ fn enter_fn_scope<'a>(
             scopes.push(scope);
             Some(scopes.len() - 1)
         }
+        // Members of a local class hide the enclosing function's locals.
+        "class_specifier" | "struct_specifier" | "union_specifier" => None,
         _ => current,
     }
 }
@@ -309,7 +355,7 @@ fn visit_node(
     let kind = node.kind();
     match kind {
         "if_statement" => visit_if_statement(ctx, node, frame.slot, scope, findings),
-        "binary_expression" if !ctx.bools_redefined && !frame.in_unevaluated => {
+        "binary_expression" if !ctx.bools_redefined => {
             check_bool_literal_compare(ctx, node, frame.parent_kind, scope, findings);
         }
         "try_statement" => {
@@ -352,6 +398,7 @@ fn visit_if_statement(
 }
 
 fn push_walk_children<'a>(
+    ctx: &RuleContext<'_>,
     frame: WalkFrame<'a>,
     child_scope: Option<usize>,
     cursor: &mut tree_sitter::TreeCursor<'a>,
@@ -359,11 +406,12 @@ fn push_walk_children<'a>(
 ) {
     let node = frame.node;
     let kind = node.kind();
-    let child_unevaluated = frame.in_unevaluated
+    let child_opaque = frame.in_opaque
         || matches!(
             kind,
-            "sizeof_expression" | "alignof_expression" | "decltype"
-        );
+            "sizeof_expression" | "alignof_expression" | "decltype" | "requires_expression"
+        )
+        || is_macro_call(node, ctx.source, &ctx.macros);
     let alternative_id = (kind == "if_statement")
         .then(|| node.child_by_field_name("alternative").map(|n| n.id()))
         .flatten();
@@ -390,7 +438,7 @@ fn push_walk_children<'a>(
             parent_kind: kind,
             slot: child_slot,
             scope: child_scope,
-            in_unevaluated: child_unevaluated,
+            in_opaque: child_opaque,
         });
     }
     stack[first..].reverse();
@@ -462,6 +510,10 @@ fn is_builtin_primitive_type(ty: Node<'_>, source: &str) -> bool {
         "sized_type_specifier" => ty
             .child_by_field_name("type")
             .is_none_or(|inner| is_builtin_primitive_type(inner, source)),
+        // Every `_t` name in the list is an integer or character type in `std` too.
+        "qualified_identifier" => node_text(ty, source)
+            .strip_prefix("std::")
+            .is_some_and(|name| name.ends_with("_t") && PRIMITIVE_TYPE_KEYWORDS.contains(&name)),
         _ => false,
     }
 }
@@ -515,12 +567,16 @@ fn record_typed_declarator<'a>(
     ty: Option<Node<'_>>,
     declarator: Node<'_>,
     source: &'a str,
-    primitives: &mut HashSet<&'a str>,
+    scope_end: usize,
+    primitives: &mut PrimitiveVars<'a>,
     non_primitives: &mut HashSet<&'a str>,
 ) {
     let is_prim = ty.is_some_and(|t| is_builtin_primitive_type(t, source));
     if is_prim && let Some(name) = plain_or_ref_ident(declarator, source) {
-        primitives.insert(name);
+        primitives
+            .entry(name)
+            .or_default()
+            .push((declarator.start_byte(), scope_end));
     } else {
         collect_declarator_idents(declarator, source, non_primitives);
     }
@@ -529,7 +585,8 @@ fn record_typed_declarator<'a>(
 fn record_parameter_list<'a>(
     params: Node<'_>,
     source: &'a str,
-    primitives: &mut HashSet<&'a str>,
+    scope_end: usize,
+    primitives: &mut PrimitiveVars<'a>,
     non_primitives: &mut HashSet<&'a str>,
 ) {
     let mut cursor = params.walk();
@@ -547,6 +604,7 @@ fn record_parameter_list<'a>(
             param.child_by_field_name("type"),
             declarator,
             source,
+            scope_end,
             primitives,
             non_primitives,
         );
@@ -556,38 +614,65 @@ fn record_parameter_list<'a>(
 fn record_local_declaration<'a>(
     decl: Node<'_>,
     source: &'a str,
-    primitives: &mut HashSet<&'a str>,
+    scope_end: usize,
+    primitives: &mut PrimitiveVars<'a>,
     non_primitives: &mut HashSet<&'a str>,
 ) {
     let ty = decl.child_by_field_name("type");
     let mut cursor = decl.walk();
     for declarator in decl.children_by_field_name("declarator", &mut cursor) {
-        record_typed_declarator(ty, declarator, source, primitives, non_primitives);
+        record_typed_declarator(
+            ty,
+            declarator,
+            source,
+            scope_end,
+            primitives,
+            non_primitives,
+        );
     }
 }
 
-fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> HashSet<&'a str> {
-    let mut primitives = HashSet::new();
+pub(super) fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> PrimitiveVars<'a> {
+    let mut primitives = PrimitiveVars::new();
     let mut non_primitives = HashSet::new();
 
     if let Some(params) = fn_parameter_list(fn_node) {
-        record_parameter_list(params, source, &mut primitives, &mut non_primitives);
+        record_parameter_list(
+            params,
+            source,
+            fn_node.end_byte(),
+            &mut primitives,
+            &mut non_primitives,
+        );
     }
-    let Some(body) = fn_node.child_by_field_name("body") else {
-        primitives.retain(|name| !non_primitives.contains(name));
-        return primitives;
-    };
 
-    let mut stack = vec![body];
-    let mut cursor = body.walk();
-    while let Some(n) = stack.pop() {
-        match n.kind() {
+    let mut stack: Vec<(Node<'_>, usize)> = fn_node
+        .child_by_field_name("body")
+        .map(|body| (body, body.end_byte()))
+        .into_iter()
+        .collect();
+    let mut cursor = fn_node.walk();
+    while let Some((n, outer_end)) = stack.pop() {
+        let kind = n.kind();
+        let scope_end = if DECL_SCOPE_KINDS.contains(&kind) {
+            n.end_byte()
+        } else {
+            outer_end
+        };
+        match kind {
             "lambda_expression"
             | "function_definition"
             | "class_specifier"
-            | "struct_specifier" => continue,
+            | "struct_specifier"
+            | "union_specifier" => continue,
             "declaration" => {
-                record_local_declaration(n, source, &mut primitives, &mut non_primitives);
+                record_local_declaration(
+                    n,
+                    source,
+                    scope_end,
+                    &mut primitives,
+                    &mut non_primitives,
+                );
             }
             "for_range_loop" => {
                 if let Some(declarator) = n.child_by_field_name("declarator") {
@@ -595,6 +680,7 @@ fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> HashSet<&'a
                         n.child_by_field_name("type"),
                         declarator,
                         source,
+                        scope_end,
                         &mut primitives,
                         &mut non_primitives,
                     );
@@ -602,15 +688,38 @@ fn collect_primitive_vars<'a>(fn_node: Node<'_>, source: &'a str) -> HashSet<&'a
             }
             "catch_clause" => {
                 if let Some(params) = n.child_by_field_name("parameters") {
-                    record_parameter_list(params, source, &mut primitives, &mut non_primitives);
+                    record_parameter_list(
+                        params,
+                        source,
+                        scope_end,
+                        &mut primitives,
+                        &mut non_primitives,
+                    );
                 }
+            }
+            // A block-scope enumerator or `using ns::name;` can shadow a primitive.
+            "enumerator" => {
+                if let Some(name) = n.child_by_field_name("name") {
+                    non_primitives.insert(node_text(name, source));
+                }
+            }
+            "using_declaration" => {
+                let text = node_text(n, source).trim_end_matches(';').trim_end();
+                // `using enum E;` brings in names that are not visible here.
+                if text.split_whitespace().nth(1) == Some("enum") {
+                    return PrimitiveVars::new();
+                }
+                non_primitives.insert(text.rsplit([':', ' ']).next().unwrap_or(text));
             }
             _ => {}
         }
-        stack.extend(n.named_children(&mut cursor));
+        stack.extend(
+            n.named_children(&mut cursor)
+                .map(|child| (child, scope_end)),
+        );
     }
 
-    primitives.retain(|name| !non_primitives.contains(name));
+    primitives.retain(|name, _| !non_primitives.contains(name));
     primitives
 }
 
@@ -644,11 +753,16 @@ fn is_signed_number_literal(node: Node<'_>, source: &str) -> bool {
     op_ok && arg_ok
 }
 
-fn is_builtin_bool_leaf(node: Node<'_>, source: &str, primitive_vars: &HashSet<&str>) -> bool {
+fn is_builtin_bool_leaf(node: Node<'_>, source: &str, primitive_vars: &PrimitiveVars<'_>) -> bool {
     match node.kind() {
-        "number_literal" | "char_literal" | "true" | "false" | "sizeof_expression"
-        | "alignof_expression" => true,
-        "identifier" => primitive_vars.contains(node_text(node, source)),
+        "number_literal" | "char_literal" | "sizeof_expression" | "alignof_expression" => true,
+        "true" | "false" => bool_literal(node, source).is_some(),
+        "identifier" => primitive_vars
+            .get(node_text(node, source))
+            .is_some_and(|scopes| {
+                let at = node.start_byte();
+                scopes.iter().any(|&(start, end)| start <= at && at < end)
+            }),
         "unary_expression" => is_signed_number_literal(node, source),
         _ => false,
     }
@@ -657,10 +771,10 @@ fn is_builtin_bool_leaf(node: Node<'_>, source: &str, primitive_vars: &HashSet<&
 /// True ONLY for built-in comparison/logical/not expressions whose leaves are all literals,
 /// `sizeof`/`alignof`, or locally proven primitive variables (never `<=>`, calls, member
 /// accesses, subscripts, or potentially overloaded user types).
-fn is_strictly_builtin_cpp_bool(
+pub(super) fn is_strictly_builtin_cpp_bool(
     expr: Node<'_>,
     source: &str,
-    primitive_vars: &HashSet<&str>,
+    primitive_vars: &PrimitiveVars<'_>,
 ) -> bool {
     let top = unwrap_parens(expr);
     if !is_comparison_or_logical_cpp(top, source) {
@@ -807,30 +921,22 @@ fn check_empty_else(file: &str, source: &str, node: Node<'_>, findings: &mut Vec
     ));
 }
 
-fn bool_literal(node: Node<'_>) -> Option<bool> {
-    match node.kind() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
-fn return_bool(stmt: Node<'_>) -> Option<bool> {
+fn return_bool(stmt: Node<'_>, source: &str) -> Option<bool> {
     if stmt.kind() != "return_statement" {
         return None;
     }
     match non_comment_named_children(stmt, COMMENT)[..] {
-        [val] => bool_literal(val),
+        [val] => bool_literal(val, source),
         _ => None,
     }
 }
 
-fn branch_return_bool(branch: Node<'_>) -> Option<bool> {
+fn branch_return_bool(branch: Node<'_>, source: &str) -> Option<bool> {
     if branch.kind() != "compound_statement" {
-        return return_bool(branch);
+        return return_bool(branch, source);
     }
     match non_comment_named_children(branch, COMMENT)[..] {
-        [stmt] => return_bool(stmt),
+        [stmt] => return_bool(stmt, source),
         _ => None,
     }
 }
@@ -853,7 +959,10 @@ fn check_bool_literal_compare(
     if !matches!(op, "==" | "!=" | "not_eq") {
         return;
     }
-    let (lit_val, other) = match (bool_literal(left), bool_literal(right)) {
+    let (lit_val, other) = match (
+        bool_literal(left, ctx.source),
+        bool_literal(right, ctx.source),
+    ) {
         (Some(_), Some(_)) | (None, None) => return,
         (Some(val), None) => (val, right),
         (None, Some(val)) => (val, left),
@@ -866,7 +975,7 @@ fn check_bool_literal_compare(
         return;
     }
     let inner = unwrap_parens(other);
-    let empty_vars = HashSet::new();
+    let empty_vars = PrimitiveVars::new();
     let primitive_vars = scope.map_or(&empty_vars, |s| &s.primitive_vars);
     if !is_strictly_builtin_cpp_bool(inner, ctx.source, primitive_vars) {
         return;
@@ -979,9 +1088,10 @@ fn check_redundant_bool_if(
     ) else {
         return;
     };
-    let (Some(then_bool), Some(else_bool)) =
-        (branch_return_bool(cons), branch_return_bool(alt_stmt))
-    else {
+    let (Some(then_bool), Some(else_bool)) = (
+        branch_return_bool(cons, ctx.source),
+        branch_return_bool(alt_stmt, ctx.source),
+    ) else {
         return;
     };
     if then_bool == else_bool || has_descendant_kind(node, COMMENT) || has_preproc(node) {
@@ -998,12 +1108,12 @@ fn check_redundant_bool_if(
     );
 }
 
-fn is_bool_guard(stmt: Node<'_>) -> bool {
+fn is_bool_guard(stmt: Node<'_>, source: &str) -> bool {
     stmt.kind() == "if_statement"
         && stmt.child_by_field_name("alternative").is_none()
         && stmt
             .child_by_field_name("consequence")
-            .is_some_and(|cons| branch_return_bool(cons).is_some())
+            .is_some_and(|cons| branch_return_bool(cons, source).is_some())
 }
 
 fn check_statement_pairs(
@@ -1027,7 +1137,7 @@ fn check_statement_pairs(
         }
         in_guard_ladder = match first.kind() {
             "declaration" => in_guard_ladder,
-            _ => is_bool_guard(first),
+            _ => is_bool_guard(first, ctx.source),
         };
     }
 }
@@ -1054,7 +1164,7 @@ fn check_case_redundant_bool_tail(
         }
         in_guard_ladder = match first.kind() {
             "declaration" => in_guard_ladder,
-            _ => is_bool_guard(first),
+            _ => is_bool_guard(first, ctx.source),
         };
     }
 }
@@ -1081,7 +1191,10 @@ fn check_redundant_bool_tail(
     let Some(cond) = cond_clause.child_by_field_name("value") else {
         return;
     };
-    let (Some(then_bool), Some(after_bool)) = (branch_return_bool(cons), return_bool(ret)) else {
+    let (Some(then_bool), Some(after_bool)) = (
+        branch_return_bool(cons, ctx.source),
+        return_bool(ret, ctx.source),
+    ) else {
         return;
     };
     if then_bool == after_bool
@@ -2863,5 +2976,111 @@ int use_wrappers(int v) {
             "{:?}",
             findings(src)
         );
+    }
+
+    #[test]
+    fn primitive_locals_count_only_inside_their_scope() {
+        let src = "\
+struct S {
+    Money x;
+    bool after_block() {
+        { int x = 0; use(x); }
+        return (x == 1) == true;
+    }
+    bool after_loop() {
+        for (int x = 0; x < 3; ++x) { use(x); }
+        if (x == 1) { return true; }
+        return false;
+    }
+    bool before_declaration() {
+        bool r = (x == 1) == true;
+        int x = 0;
+        return r;
+    }
+    bool enumerator(int x) {
+        { enum Local { x }; return (x == 1) == true; }
+    }
+    bool using_name(int x) {
+        { using ns::x; return (x == 1) == true; }
+    }
+};
+";
+        assert!(
+            findings(src).iter().all(|f| f.edit.is_none()),
+            "{:?}",
+            findings(src)
+        );
+        let inside = "\
+bool f(int a) {
+    for (int i = 0; i < a; ++i) {
+        if ((i == a) == true) { return use(i); }
+    }
+    int n = 1, m = (n == a) == true;
+    return m;
+}
+";
+        assert_eq!(count(inside, "expr/bool-literal-compare"), 2);
+    }
+
+    #[test]
+    fn uppercase_bool_macros_and_macro_arguments_are_left_alone() {
+        let src = "\
+#define str(x) #x
+bool lt(int a, int b) {
+    if (a < b) { return TRUE; }
+    return FALSE;
+}
+bool eq(int a, int b) { return (a < b) == TRUE; }
+bool leaf(int a) { return (a == 1 && TRUE) == true; }
+void args(int a, int b) {
+    puts(str((a < b) == true));
+    REQUIRE((a < b) == true);
+}
+";
+        assert!(findings(src).is_empty(), "{:?}", findings(src));
+    }
+
+    #[test]
+    fn local_classes_requires_expressions_and_macro_calls_are_not_rewritten() {
+        let src = "\
+bool in_struct() {
+    int x = 0;
+    struct L { Money x; bool b = (x < 1) == true; };
+    return L{}.b;
+}
+bool in_union() {
+    int x = 0;
+    union L { Money x; bool b = (x < 1) == true; };
+    return L{}.b;
+}
+template <class T> bool in_requires(int x) {
+    return requires (T x) { (x < 1) == true; };
+}
+void in_macro(int a, int b) {
+    assert((a < b) == true);
+    RUN([](int a, int b) -> bool { if (a < b) { return true; } else { return false; } });
+    RUN([](int a, int b) -> bool { if (a < b) { a = 1; } else {} return a; });
+}
+";
+        let found = findings(src);
+        assert!(found.iter().all(|f| f.edit.is_none()), "{found:?}");
+        let ok = "bool f(size_t a, uint32_t b) { if (a < b) { return true; } return false; }\n";
+        assert_eq!(
+            cleaned(ok),
+            "bool f(size_t a, uint32_t b) { return a < b; }\n"
+        );
+    }
+
+    #[test]
+    fn std_integer_types_are_primitive_and_using_enum_hides_everything() {
+        let ok = "bool f(std::size_t a, std::uint32_t b) { if (a < b) { return true; } return false; }\n";
+        assert_eq!(
+            cleaned(ok),
+            "bool f(std::size_t a, std::uint32_t b) { return a < b; }\n"
+        );
+        let other = "bool f(std::string a, my::size_t b) { return (a == b) == true; }\n";
+        assert!(findings(other).is_empty());
+        let hidden = "bool f(int x) { using enum E; return (x < 1) == true; }\n";
+        assert!(findings(hidden).is_empty());
     }
 }

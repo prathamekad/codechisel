@@ -362,7 +362,7 @@ fn mask_split_extern_c(source: &str) -> Cow<'_, str> {
     }
     let mut masks: Vec<(usize, usize)> = Vec::new();
     let mut group: Option<Vec<(usize, usize)>> = None;
-    let (mut opens, mut closes, mut pos) = (0usize, 0usize, 0usize);
+    let mut pos = 0usize;
     for line in source.split_inclusive('\n') {
         let text = line.trim();
         let start = pos + (line.len() - line.trim_start().len());
@@ -370,16 +370,13 @@ fn mask_split_extern_c(source: &str) -> Cow<'_, str> {
         if let Some(directive) = text.strip_prefix('#').map(str::trim_start) {
             if directive.starts_with("endif") {
                 // A group holding both halves, or neither, already nests.
-                if let Some(found) = group.take()
-                    && let [only] = found[..]
-                {
-                    if source[only.0..].starts_with('}') {
-                        closes += 1;
-                    } else {
-                        opens += 1;
-                    }
-                    masks.push(only);
-                }
+                masks.extend(
+                    group
+                        .take()
+                        .filter(|found| found.len() == 1)
+                        .into_iter()
+                        .flatten(),
+                );
             } else {
                 let names_cplusplus = matches!(
                     directive.split_whitespace().collect::<String>().as_str(),
@@ -402,7 +399,11 @@ fn mask_split_extern_c(source: &str) -> Cow<'_, str> {
             }
         }
     }
-    if opens != closes || masks.is_empty() {
+    let closes = masks
+        .iter()
+        .filter(|(start, _)| source[*start..].starts_with('}'))
+        .count();
+    if closes * 2 != masks.len() || masks.is_empty() {
         return Cow::Borrowed(source);
     }
     let mut masked = source.to_string();

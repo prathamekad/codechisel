@@ -1095,3 +1095,49 @@ fn lsp_relative_root_ignores_unsaved_files_refreshes_utils_and_keeps_valid_confi
     client.send(&json!({ "jsonrpc": "2.0", "method": "exit" }));
     assert_eq!(client.wait().code(), Some(0));
 }
+
+#[test]
+fn lsp_header_language_is_resolved_again_after_every_edit() {
+    let ws = TempWorkspace::new("header_language");
+    let mut client = LspClient::spawn(Some(ws.path()));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "capabilities": {} }
+    }));
+    let _ = client.recv();
+
+    let uri = path_to_file_uri(&ws.path().join("gate.h"));
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": {
+                "uri": uri,
+                "languageId": "c",
+                "version": 1,
+                "text": "class Gate {\npublic:\n    int level;\n};\n"
+            }
+        }
+    }));
+    assert_eq!(client.recv()["params"]["diagnostics"], json!([]));
+
+    // `new` is an ordinary name in C but a keyword in C++.
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "int swap(int old, int new);\n// ==========\nint level;\n" }]
+        }
+    }));
+    let update = client.recv();
+    let codes: Vec<&Value> = update["params"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| &d["code"])
+        .collect();
+    assert_eq!(codes, ["comment/divider-banner"]);
+}

@@ -5,13 +5,13 @@ use crate::model::{ExportSignature, Finding, Language, Severity, Span, UtilitySy
 use crate::rules::java_rules::find_call_shaped_line;
 use crate::rules::{
     NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util, diagnostic,
-    empty_catch, has_descendant_kind, has_same_line_trailing_comment, identical_branches,
-    jvm_doc_prose, nodes_structurally_equal, non_comment_named_children, noop_try_catch,
-    parroting_doc, parrots_signature, redundant_else, safe_fix, single_use_return_temp,
-    span_covering, unreachable_code, utility_map, would_merge_adjacent_token,
+    drop_edits_since, empty_catch, has_descendant_kind, has_same_line_trailing_comment,
+    identical_branches, jvm_doc_prose, nodes_structurally_equal, non_comment_named_children,
+    noop_try_catch, parroting_doc, parrots_signature, redundant_else, safe_fix,
+    single_use_return_temp, span_covering, unreachable_code, utility_map,
+    would_merge_adjacent_token,
 };
 use std::collections::HashMap;
-use std::rc::Rc;
 use tree_sitter::Node;
 
 const COMMENTS: &[&str] = &["comment", "documentation_comment"];
@@ -63,6 +63,16 @@ const CSHARP_NESTING: NestingKinds = NestingKinds {
 
 /// Statement lists where an `if` can never capture a following outer `else`.
 const STATEMENT_LISTS: &[&str] = &["block", "switch_section", "global_statement"];
+
+/// A local declared directly inside one of these is only in scope there.
+const DECL_SCOPE_KINDS: &[&str] = &[
+    "block",
+    "for_statement",
+    "foreach_statement",
+    "using_statement",
+    "fixed_statement",
+    "switch_body",
+];
 
 const TYPE_DECLARATIONS: &[&str] = &[
     "class_declaration",
@@ -201,26 +211,72 @@ enum PrimKind {
 /// mapped to `None` (poisoned) and never treated as primitive.
 #[derive(Default)]
 struct LocalPrimVars {
-    vars: HashMap<String, Option<PrimKind>>,
+    vars: HashMap<String, LocalVar>,
+    /// Index of the function scope this lambda or local function can see into. Linked rather
+    /// than copied, so many lambdas in one large method stay linear.
+    outer: Option<usize>,
+}
+
+#[derive(Clone)]
+struct LocalVar {
+    kind: Option<PrimKind>,
+    /// Byte ranges where the local is in scope. Outside them the same name may be a field of
+    /// a user-defined type.
+    scopes: Vec<(usize, usize)>,
 }
 
 impl LocalPrimVars {
-    fn kind(&self, name: &str) -> Option<PrimKind> {
-        self.vars.get(name).copied().flatten()
-    }
-
-    fn record(&mut self, name: &str, kind: Option<PrimKind>) {
+    fn record(&mut self, name: &str, kind: Option<PrimKind>, scope: (usize, usize)) {
         match self.vars.get_mut(name) {
-            Some(existing) if *existing != kind => *existing = None,
-            Some(_) => {}
+            Some(existing) => {
+                if existing.kind != kind {
+                    existing.kind = None;
+                }
+                existing.scopes.push(scope);
+            }
             None => {
-                self.vars.insert(name.to_string(), kind);
+                let scopes = vec![scope];
+                self.vars
+                    .insert(name.to_string(), LocalVar { kind, scopes });
             }
         }
     }
 
     fn poison(&mut self, name: &str) {
-        self.vars.insert(name.to_string(), None);
+        let var = LocalVar {
+            kind: None,
+            scopes: Vec::new(),
+        };
+        self.vars.insert(name.to_string(), var);
+    }
+}
+
+/// One function scope together with the scopes it can see into.
+#[derive(Clone, Copy)]
+struct VarScope<'a> {
+    scopes: &'a [LocalPrimVars],
+    index: usize,
+}
+
+impl VarScope<'_> {
+    /// Kind of the variable that `ident` refers to. The innermost scope that declares the name
+    /// anywhere decides.
+    fn kind(self, ident: Node<'_>, source: &str) -> Option<PrimKind> {
+        let name = node_text(ident, source);
+        let at = ident.start_byte();
+        let mut index = Some(self.index);
+        while let Some(scope) = index.map(|i| &self.scopes[i]) {
+            if let Some(var) = scope.vars.get(name) {
+                return var
+                    .scopes
+                    .iter()
+                    .any(|&(start, end)| start <= at && at < end)
+                    .then_some(var.kind)
+                    .flatten();
+            }
+            index = scope.outer;
+        }
+        None
     }
 }
 
@@ -229,7 +285,15 @@ struct WalkFrame<'a> {
     parent_kind: &'static str,
     slot: Slot,
     enclosing_returns_bool: bool,
-    vars: Rc<LocalPrimVars>,
+    /// Inside an assertion call, which may capture its argument's text for the failure message
+    /// through `[CallerArgumentExpression]`.
+    in_assertion: bool,
+    /// The spelling of this expression can be observed: `[CallerArgumentExpression]` captures
+    /// argument and receiver text, and expression lambdas and queries may become expression
+    /// trees. Statement blocks can only be captured as text by the assertions above.
+    is_observable: bool,
+    /// Index of the function scope.
+    vars: usize,
 }
 
 fn check_csharp(
@@ -240,29 +304,44 @@ fn check_csharp(
     findings: &mut Vec<Finding>,
 ) {
     let util_map = utility_map(existing_utils, file);
-    let empty_vars = Rc::new(LocalPrimVars::default());
-    let root_vars = Rc::new(collect_scope_vars(root, source, None));
+    let mut scopes = vec![
+        LocalPrimVars::default(),
+        collect_scope_vars(root, source, None),
+    ];
     let mut stack = vec![WalkFrame {
         node: root,
         parent_kind: "",
         slot: Slot::Other,
         enclosing_returns_bool: false,
-        vars: root_vars,
+        in_assertion: false,
+        is_observable: false,
+        vars: 1,
     }];
     let mut cursor = root.walk();
 
     while let Some(frame) = stack.pop() {
         let node = frame.node;
         let kind = node.kind();
-        dispatch_node(file, source, &frame, &util_map, findings);
+        let first_finding = findings.len();
+        let vars = VarScope {
+            scopes: &scopes,
+            index: frame.vars,
+        };
+        dispatch_node(file, source, &frame, vars, &util_map, findings);
+        if frame.in_assertion {
+            drop_edits_since(findings, first_finding);
+        }
+        let in_assertion = frame.in_assertion || is_assertion_call(node, source);
 
         let (child_returns_bool, child_vars) = next_scope(
             node,
             source,
             frame.enclosing_returns_bool,
-            &frame.vars,
-            &empty_vars,
+            frame.vars,
+            &mut scopes,
         );
+        let is_observable =
+            kind != "block" && (frame.is_observable || makes_spelling_observable(node));
         let alternative = (kind == "if_statement")
             .then(|| node.child_by_field_name("alternative"))
             .flatten();
@@ -274,10 +353,40 @@ fn check_csharp(
                 parent_kind: kind,
                 slot: child_slot,
                 enclosing_returns_bool: child_returns_bool,
-                vars: Rc::clone(&child_vars),
+                in_assertion,
+                is_observable,
+                vars: child_vars,
             });
         }
         stack[first..].reverse();
+    }
+}
+
+/// `Debug.Assert(x)`, `Assert.IsTrue(x)`, or an unqualified `Assert(x)`.
+fn is_assertion_call(node: Node<'_>, source: &str) -> bool {
+    if node.kind() != "invocation_expression" {
+        return false;
+    }
+    let names_assert = |n: Node<'_>| node_text(n, source).to_ascii_lowercase().contains("assert");
+    let Some(callee) = node.child_by_field_name("function") else {
+        return false;
+    };
+    match callee.kind() {
+        "identifier" => names_assert(callee),
+        "member_access_expression" => {
+            let target =
+                callee
+                    .child_by_field_name("expression")
+                    .and_then(|target| match target.kind() {
+                        "identifier" => Some(target),
+                        // `NUnit.Framework.Assert.That(x)`
+                        "member_access_expression" => target.child_by_field_name("name"),
+                        _ => None,
+                    });
+            target.is_some_and(names_assert)
+                || callee.child_by_field_name("name").is_some_and(names_assert)
+        }
+        _ => false,
     }
 }
 
@@ -285,22 +394,16 @@ fn dispatch_node(
     file: &str,
     source: &str,
     frame: &WalkFrame<'_>,
+    vars: VarScope<'_>,
     util_map: &HashMap<&str, &UtilitySymbol>,
     findings: &mut Vec<Finding>,
 ) {
     let node = frame.node;
     let kind = node.kind();
     match kind {
-        "if_statement" => check_if_statement(file, source, frame, findings),
-        "binary_expression" => {
-            check_bool_literal_compare(
-                file,
-                source,
-                node,
-                frame.parent_kind,
-                &frame.vars,
-                findings,
-            );
+        "if_statement" => check_if_statement(file, source, frame, vars, findings),
+        "binary_expression" if !frame.is_observable => {
+            check_bool_literal_compare(file, source, node, frame.parent_kind, vars, findings);
         }
         "try_statement" => {
             check_noop_try_catch(file, node, findings);
@@ -323,7 +426,7 @@ fn dispatch_node(
             source,
             node,
             frame.enclosing_returns_bool,
-            &frame.vars,
+            vars,
             findings,
         );
     }
@@ -333,6 +436,7 @@ fn check_if_statement(
     file: &str,
     source: &str,
     frame: &WalkFrame<'_>,
+    vars: VarScope<'_>,
     findings: &mut Vec<Finding>,
 ) {
     let node = frame.node;
@@ -347,7 +451,7 @@ fn check_if_statement(
             source,
             node,
             frame.enclosing_returns_bool,
-            &frame.vars,
+            vars,
             findings,
         );
     }
@@ -368,36 +472,48 @@ fn next_slot(kind: &str, slot: Slot, alternative: Option<Node<'_>>, child: Node<
     }
 }
 
+fn makes_spelling_observable(node: Node<'_>) -> bool {
+    match node.kind() {
+        "argument" | "member_access_expression" | "query_expression" => true,
+        "lambda_expression" => node
+            .child_by_field_name("body")
+            .is_none_or(|body| body.kind() != "block"),
+        _ => false,
+    }
+}
+
+/// Index in `scopes` of the scope that holds nothing, used inside type declarations.
+const EMPTY_SCOPE: usize = 0;
+
 fn next_scope(
     node: Node<'_>,
     source: &str,
     current_returns_bool: bool,
-    current_vars: &Rc<LocalPrimVars>,
-    empty_vars: &Rc<LocalPrimVars>,
-) -> (bool, Rc<LocalPrimVars>) {
-    match node.kind() {
-        "method_declaration" => (
-            has_strict_bool_type_field(node, "returns", source),
-            Rc::new(collect_scope_vars(node, source, None)),
+    current: usize,
+    scopes: &mut Vec<LocalPrimVars>,
+) -> (bool, usize) {
+    let (returns_bool, sees_outer) = match node.kind() {
+        "method_declaration" => (has_strict_bool_type_field(node, "returns", source), false),
+        "local_function_statement" => (
+            has_strict_bool_type_field(node, "type", source),
+            !has_modifier(node, source, "static"),
         ),
-        "local_function_statement" => {
-            let base = (!has_modifier(node, source, "static")).then_some(current_vars.as_ref());
-            (
-                has_strict_bool_type_field(node, "type", source),
-                Rc::new(collect_scope_vars(node, source, base)),
-            )
-        }
         "constructor_declaration"
         | "operator_declaration"
         | "conversion_operator_declaration"
-        | "accessor_declaration" => (false, Rc::new(collect_scope_vars(node, source, None))),
+        | "accessor_declaration" => (false, false),
         "lambda_expression" | "anonymous_method_expression" => {
-            let base = (!has_modifier(node, source, "static")).then_some(current_vars.as_ref());
-            (false, Rc::new(collect_scope_vars(node, source, base)))
+            (false, !has_modifier(node, source, "static"))
         }
-        kind if TYPE_DECLARATIONS.contains(&kind) => (false, Rc::clone(empty_vars)),
-        _ => (current_returns_bool, Rc::clone(current_vars)),
-    }
+        kind if TYPE_DECLARATIONS.contains(&kind) => return (false, EMPTY_SCOPE),
+        _ => return (current_returns_bool, current),
+    };
+    scopes.push(collect_scope_vars(
+        node,
+        source,
+        sees_outer.then_some(current),
+    ));
+    (returns_bool, scopes.len() - 1)
 }
 
 fn is_nested_scope_boundary(kind: &str) -> bool {
@@ -414,35 +530,34 @@ fn is_nested_scope_boundary(kind: &str) -> bool {
     ) || TYPE_DECLARATIONS.contains(&kind)
 }
 
-fn collect_scope_vars(
-    scope: Node<'_>,
-    source: &str,
-    outer: Option<&LocalPrimVars>,
-) -> LocalPrimVars {
-    let mut locals = LocalPrimVars::default();
+fn collect_scope_vars(scope: Node<'_>, source: &str, outer: Option<usize>) -> LocalPrimVars {
+    let mut locals = LocalPrimVars {
+        outer,
+        ..LocalPrimVars::default()
+    };
     collect_scope_params(scope, source, &mut locals);
 
     let mut stack = Vec::new();
     let mut cursor = scope.walk();
     for child in scope.named_children(&mut cursor) {
         if child.kind() != "parameter_list" {
-            stack.push(child);
+            stack.push((child, (scope.start_byte(), scope.end_byte())));
         }
     }
-    while let Some(node) = stack.pop() {
+    while let Some((node, outer)) = stack.pop() {
         let kind = node.kind();
         if is_nested_scope_boundary(kind) {
             continue;
         }
-        record_decl_node(node, source, &mut locals);
-        stack.extend(node.named_children(&mut cursor));
+        let range = if DECL_SCOPE_KINDS.contains(&kind) {
+            (node.start_byte(), node.end_byte())
+        } else {
+            outer
+        };
+        record_decl_node(node, source, range, &mut locals);
+        stack.extend(node.named_children(&mut cursor).map(|child| (child, range)));
     }
 
-    if let Some(outer) = outer {
-        for (name, kind) in &outer.vars {
-            locals.vars.entry(name.clone()).or_insert(*kind);
-        }
-    }
     locals
 }
 
@@ -471,21 +586,41 @@ fn collect_scope_params(scope: Node<'_>, source: &str, locals: &mut LocalPrimVar
         let kind = param
             .child_by_field_name("type")
             .and_then(|ty| prim_type_kind(ty, source));
-        locals.record(node_text(name, source), kind);
+        locals.record(
+            node_text(name, source),
+            kind,
+            (scope.start_byte(), scope.end_byte()),
+        );
     }
 }
 
-fn record_decl_node(node: Node<'_>, source: &str, locals: &mut LocalPrimVars) {
+fn record_decl_node(
+    node: Node<'_>,
+    source: &str,
+    range: (usize, usize),
+    locals: &mut LocalPrimVars,
+) {
     match node.kind() {
-        "variable_declaration" => record_variable_declaration(node, source, locals),
-        "foreach_statement" => record_foreach_binding(node, source, locals),
+        "variable_declaration" => record_variable_declaration(node, source, range, locals),
+        "foreach_statement" => record_foreach_binding(node, source, range, locals),
         "catch_declaration"
         | "declaration_pattern"
         | "var_pattern"
         | "declaration_expression"
         | "recursive_pattern"
-        | "list_pattern" => {
+        | "list_pattern"
+        | "from_clause"
+        | "let_clause"
+        | "join_clause"
+        | "join_into_clause" => {
             if let Some(name) = node.child_by_field_name("name") {
+                locals.poison(node_text(name, source));
+            }
+        }
+        // `select x into y` puts the continuation variables on the query itself.
+        "query_expression" => {
+            let mut cursor = node.walk();
+            for name in node.children_by_field_name("name", &mut cursor) {
                 locals.poison(node_text(name, source));
             }
         }
@@ -502,7 +637,12 @@ fn record_decl_node(node: Node<'_>, source: &str, locals: &mut LocalPrimVars) {
     }
 }
 
-fn record_variable_declaration(decl: Node<'_>, source: &str, locals: &mut LocalPrimVars) {
+fn record_variable_declaration(
+    decl: Node<'_>,
+    source: &str,
+    range: (usize, usize),
+    locals: &mut LocalPrimVars,
+) {
     let kind = decl
         .child_by_field_name("type")
         .and_then(|ty| prim_type_kind(ty, source));
@@ -512,12 +652,17 @@ fn record_variable_declaration(decl: Node<'_>, source: &str, locals: &mut LocalP
             continue;
         }
         if let Some(name) = child.child_by_field_name("name") {
-            locals.record(node_text(name, source), kind);
+            locals.record(node_text(name, source), kind, range);
         }
     }
 }
 
-fn record_foreach_binding(stmt: Node<'_>, source: &str, locals: &mut LocalPrimVars) {
+fn record_foreach_binding(
+    stmt: Node<'_>,
+    source: &str,
+    range: (usize, usize),
+    locals: &mut LocalPrimVars,
+) {
     let Some(left) = stmt.child_by_field_name("left") else {
         return;
     };
@@ -525,7 +670,7 @@ fn record_foreach_binding(stmt: Node<'_>, source: &str, locals: &mut LocalPrimVa
         let kind = stmt
             .child_by_field_name("type")
             .and_then(|ty| prim_type_kind(ty, source));
-        locals.record(node_text(left, source), kind);
+        locals.record(node_text(left, source), kind, range);
     }
 }
 
@@ -606,13 +751,13 @@ fn bool_literal(node: Node<'_>, source: &str) -> Option<bool> {
     }
 }
 
-fn prim_operand_kind(raw: Node<'_>, source: &str, vars: &LocalPrimVars) -> Option<PrimKind> {
+fn prim_operand_kind(raw: Node<'_>, source: &str, vars: VarScope<'_>) -> Option<PrimKind> {
     let node = unwrap_parens(raw);
     match node.kind() {
         "boolean_literal" => Some(PrimKind::Bool),
         "integer_literal" | "real_literal" | "character_literal" => Some(PrimKind::Num),
         "string_literal" | "verbatim_string_literal" | "raw_string_literal" => Some(PrimKind::Str),
-        "identifier" => vars.kind(node_text(node, source)),
+        "identifier" => vars.kind(node, source),
         "prefix_unary_expression" if matches!(prefix_unary_op(node, source), Some("+" | "-")) => {
             let operand = unwrap_parens(node.named_child(0)?);
             matches!(operand.kind(), "integer_literal" | "real_literal").then_some(PrimKind::Num)
@@ -625,7 +770,7 @@ fn prim_operand_kind(raw: Node<'_>, source: &str, vars: &LocalPrimVars) -> Optio
 /// return `bool?` or custom boolean structs such as `SqlBoolean`. Bare identifiers are
 /// rejected at the top level (`flag == true` is idiomatic for `bool?`), while `!`, `&&`,
 /// and `||` accept locally proven `bool` variables as operands.
-fn is_strictly_csharp_bool(root: Node<'_>, source: &str, vars: &LocalPrimVars) -> bool {
+fn is_strictly_csharp_bool(root: Node<'_>, source: &str, vars: VarScope<'_>) -> bool {
     let mut stack = vec![(root, false)];
     while let Some((raw, allow_leaf)) = stack.pop() {
         let node = unwrap_parens(raw);
@@ -640,7 +785,7 @@ fn check_strict_bool_node<'a>(
     node: Node<'a>,
     allow_leaf: bool,
     source: &str,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     stack: &mut Vec<(Node<'a>, bool)>,
 ) -> bool {
     if allow_leaf && is_strict_bool_leaf(node, source, vars) {
@@ -661,16 +806,15 @@ fn check_strict_bool_node<'a>(
     }
 }
 
-fn is_strict_bool_leaf(node: Node<'_>, source: &str, vars: &LocalPrimVars) -> bool {
+fn is_strict_bool_leaf(node: Node<'_>, source: &str, vars: VarScope<'_>) -> bool {
     node.kind() == "boolean_literal"
-        || (node.kind() == "identifier"
-            && vars.kind(node_text(node, source)) == Some(PrimKind::Bool))
+        || (node.kind() == "identifier" && vars.kind(node, source) == Some(PrimKind::Bool))
 }
 
 fn check_strict_bool_binary<'a>(
     node: Node<'a>,
     source: &str,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     stack: &mut Vec<(Node<'a>, bool)>,
 ) -> bool {
     let (Some(left), Some(op_node), Some(right)) = (
@@ -769,7 +913,7 @@ fn check_bool_literal_compare(
     source: &str,
     node: Node<'_>,
     parent_kind: &str,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     findings: &mut Vec<Finding>,
 ) {
     let (Some(left), Some(op_node), Some(right)) = (
@@ -860,7 +1004,7 @@ fn emit_redundant_bool(
     cond: Node<'_>,
     then_bool: bool,
     enclosing_returns_bool: bool,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     form: &str,
     findings: &mut Vec<Finding>,
 ) {
@@ -905,7 +1049,7 @@ fn check_redundant_bool_if(
     source: &str,
     node: Node<'_>,
     enclosing_returns_bool: bool,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     findings: &mut Vec<Finding>,
 ) {
     let (Some(cond), Some(cons), Some(alt)) = (
@@ -998,7 +1142,7 @@ fn check_statement_pairs(
     source: &str,
     list: Node<'_>,
     enclosing_returns_bool: bool,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     findings: &mut Vec<Finding>,
 ) {
     let stmts = list_statements(list);
@@ -1043,7 +1187,7 @@ fn check_redundant_bool_tail(
     if_stmt: Node<'_>,
     ret: Node<'_>,
     enclosing_returns_bool: bool,
-    vars: &LocalPrimVars,
+    vars: VarScope<'_>,
     findings: &mut Vec<Finding>,
 ) {
     if if_stmt.child_by_field_name("alternative").is_some() {
@@ -2117,5 +2261,106 @@ internal class InternalOnly
             exports,
             extract_public_exports(&edited, &reparsed.tree, Language::CSharp)
         );
+    }
+
+    #[test]
+    fn primitive_locals_count_only_inside_their_scope() {
+        let src = "\
+class S {
+    Money x;
+    bool AfterBlock() {
+        { int x = 0; Use(x); }
+        return (x == 1) == true;
+    }
+    bool AfterLoop() {
+        for (int x = 0; x < 3; x++) { Use(x); }
+        if (x == 1) { return true; }
+        return false;
+    }
+    bool AfterSwitch(int a) {
+        switch (a) { case 1: int x = 0; Use(x); break; }
+        return (x == 1) == true;
+    }
+}
+";
+        assert!(
+            findings(src).iter().all(|f| f.edit.is_none()),
+            "{:?}",
+            findings(src)
+        );
+        let inside = "\
+class S {
+    bool F(int a) {
+        for (int i = 0; i < a; i++) {
+            if ((i == a) == true) { Use(i); }
+        }
+        Func<bool> g = () => { return (a == 1) == true; };
+        return g();
+    }
+}
+";
+        assert_eq!(count(inside, "expr/bool-literal-compare"), 2);
+    }
+
+    #[test]
+    fn query_variables_and_assertion_arguments_are_not_rewritten() {
+        let src = "\
+class P {
+    bool F(List<Money> ms) {
+        int x = 0, v = 0, w = 0, z = 0;
+        Func<bool> a = () => (from x in ms where (x == 1) == true select x).Any();
+        Func<bool> b = () => (from m in ms let x = m where (x == 1) == true select m).Any();
+        Func<bool> c = () => (from m in ms join z in ms on m equals z where (z == 1) == true select m).Any();
+        Func<bool> d = () => (from m in ms join n in ms on m equals n into w where (w == 1) == true select m).Any();
+        Func<bool> e = () => (from m in ms select m into v where (v == 1) == true select v).Any();
+        Debug.Assert((x > 1) == true);
+        Assert.IsTrue((x > 1) == true);
+        return a();
+    }
+}
+";
+        let found = findings(src);
+        assert!(found.iter().all(|f| f.edit.is_none()), "{found:?}");
+    }
+
+    #[test]
+    fn spelling_that_a_callee_or_expression_tree_can_see_is_kept() {
+        let src = "\
+class P {
+    void F(int a, int b) {
+        NUnit.Framework.Assert.That((a > b) == true);
+        Guard.IsTrue((a > b) == true);
+        ((a > b) == true).Should().BeTrue();
+        NUnit.Framework.Assert.That(() => { if (a > b) { b++; } else {} });
+        Expression<Func<bool>> e = () => (a > 1) == true;
+        var q = from m in db.Items where (a > 1) == true select m;
+    }
+}
+";
+        let found = findings(src);
+        assert!(found.iter().all(|f| f.edit.is_none()), "{found:?}");
+        let ok = "\
+class P {
+    void F(int a) {
+        Run(() => { bool k = (a > 1) == true; if ((a > 1) == true) { Use(k); } else {} });
+    }
+}
+";
+        assert_eq!(count(ok, "expr/bool-literal-compare"), 2);
+        assert_eq!(count(ok, "syntax/empty-block"), 1);
+    }
+
+    #[test]
+    fn many_lambdas_beside_many_locals_stay_linear() {
+        let mut src = String::from("class P { void F() {\n");
+        for i in 0..3000 {
+            src.push_str(&format!(
+                "int v{i} = {i}; Action f{i} = () => {{ bool k = (v{i} > 0) == true; }};\n"
+            ));
+        }
+        src.push_str("} }\n");
+        let started = std::time::Instant::now();
+        assert_eq!(count(&src, "expr/bool-literal-compare"), 3000);
+        assert!(started.elapsed().as_secs() < 15, "{:?}", started.elapsed());
     }
 }

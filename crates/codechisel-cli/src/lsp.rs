@@ -466,7 +466,8 @@ impl LspServer {
             (
                 doc.text.clone(),
                 doc.version,
-                doc.language,
+                // Not `doc.language`: an edit can turn a `.h` file read as C++ back into C.
+                Language::from_path(&doc.path).unwrap_or(doc.language),
                 doc.path.clone(),
             )
         }) else {

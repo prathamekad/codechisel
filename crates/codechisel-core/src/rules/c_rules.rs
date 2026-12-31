@@ -2,16 +2,19 @@ use crate::lang::{
     CommentSyntax, LanguageAdapter, field_text, node_text, normalize_sig, signature_text,
     signature_text_until,
 };
-use crate::model::{ExportSignature, Finding, Language, Span, UtilitySymbol};
+use crate::model::{ExportSignature, Finding, Language, Severity, Span, UtilitySymbol};
+use crate::rules::cpp_rules::{
+    PrimitiveVars, collect_primitive_vars, is_strictly_builtin_cpp_bool,
+};
 use crate::rules::java_rules::find_call_shaped_line;
 use crate::rules::{
     NestingKinds, bool_literal_compare, check_deep_nesting, check_reinvented_util,
-    count_identifiers, has_descendant_kind, identical_branches, nodes_structurally_equal,
-    non_comment_named_children, parroting_doc, parrots_signature, redundant_else, safe_fix,
-    single_use_return_temp, single_use_wrapper, span_covering, unreachable_code, utility_map,
-    would_merge_adjacent_token,
+    count_identifiers, diagnostic, drop_edits_since, has_descendant_kind, identical_branches,
+    nodes_structurally_equal, non_comment_named_children, parroting_doc, parrots_signature,
+    redundant_else, safe_fix, single_use_return_temp, single_use_wrapper, span_covering,
+    unreachable_code, utility_map, would_merge_adjacent_token,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 const COMMENT: &[&str] = &["comment"];
@@ -53,6 +56,8 @@ const C_NESTING: NestingKinds = NestingKinds {
 };
 
 const REDUNDANT_BOOL_RATIONALE: &str = "Comparison and logical operators in C always yield `0` or `1`, so returning the condition directly is equivalent to branching on `true`/`false`.";
+
+const REDUNDANT_BOOL_DIAG_RATIONALE: &str = "An operand is a macro whose expansion is not known to be a single value, or this header may be included from C++ where the comparison can be overloaded, so this redundant boolean branch is reported instead of auto-rewritten.";
 
 const BOOL_LITERAL_COMPARE_RATIONALE: &str = "Comparison and logical operators in C always yield `0` or `1`, so comparing against `true` or `false` is redundant.";
 
@@ -156,6 +161,26 @@ impl Slot {
     }
 }
 
+/// What the boolean rules need to know about the code around an expression.
+#[derive(Clone, Copy)]
+struct BoolContext<'a> {
+    file: &'a str,
+    source: &'a str,
+    bools_redefined: bool,
+    operands: &'a OperandNames<'a>,
+    /// Primitive locals of the enclosing function; collected for `.h` files only.
+    header_vars: Option<&'a PrimitiveVars<'a>>,
+}
+
+struct WalkFrame<'a> {
+    node: Node<'a>,
+    parent_kind: &'static str,
+    slot: Slot,
+    in_opaque: bool,
+    /// Index into the per-function primitive locals.
+    vars: Option<usize>,
+}
+
 fn check_c(
     file: &str,
     source: &str,
@@ -165,23 +190,43 @@ fn check_c(
 ) {
     let ident_counts = count_identifiers(root, source);
     let util_map = utility_map(existing_utils, file);
+    let macros = function_macro_names(root, source);
+    let operands = OperandNames::collect(root, source);
     let bools_redefined = redefines_bool_macros(root, source);
+    let is_header = is_header(file);
 
-    let mut stack = vec![(root, "", Slot::Other, false)];
+    let mut fn_vars: Vec<PrimitiveVars<'_>> = Vec::new();
+    let mut stack = vec![WalkFrame {
+        node: root,
+        parent_kind: "",
+        slot: Slot::Other,
+        in_opaque: false,
+        vars: None,
+    }];
     let mut cursor = root.walk();
-    while let Some((node, parent_kind, slot, in_unevaluated)) = stack.pop() {
+    while let Some(mut frame) = stack.pop() {
+        let node = frame.node;
         let kind = node.kind();
-        let next_unevaluated = in_unevaluated || UNEVALUATED_EXPR_KINDS.contains(&kind);
+        if is_header && kind == "function_definition" {
+            fn_vars.push(collect_primitive_vars(node, source));
+            frame.vars = Some(fn_vars.len() - 1);
+        }
+        let ctx = BoolContext {
+            file,
+            source,
+            bools_redefined,
+            operands: &operands,
+            header_vars: frame.vars.map(|idx| &fn_vars[idx]),
+        };
+        let first_finding = findings.len();
 
         match kind {
-            "if_statement" => {
-                check_if_statement(file, source, node, slot, bools_redefined, findings);
-            }
-            "binary_expression" if !bools_redefined && !next_unevaluated => {
-                check_bool_literal_compare(file, source, node, parent_kind, findings);
+            "if_statement" => check_if_statement(&ctx, node, frame.slot, findings),
+            "binary_expression" if !bools_redefined => {
+                check_bool_literal_compare(&ctx, node, frame.parent_kind, findings);
             }
             "compound_statement" => {
-                check_statement_pairs(file, source, node, bools_redefined, findings);
+                check_statement_pairs(&ctx, node, findings);
                 check_unreachable_code(file, node, findings);
             }
             "case_statement" => {
@@ -192,22 +237,26 @@ fn check_c(
             }
             _ => {}
         }
+        if frame.in_opaque {
+            drop_edits_since(findings, first_finding);
+        }
 
         if is_doc_container(kind) {
             check_fn_docs(file, source, node, findings);
         }
 
-        push_children(node, slot, next_unevaluated, &mut cursor, &mut stack);
+        frame.in_opaque |=
+            UNEVALUATED_EXPR_KINDS.contains(&kind) || is_macro_call(node, source, &macros);
+        push_children(&frame, &mut cursor, &mut stack);
     }
 }
 
 fn push_children<'a>(
-    node: Node<'a>,
-    slot: Slot,
-    in_unevaluated: bool,
+    frame: &WalkFrame<'a>,
     cursor: &mut tree_sitter::TreeCursor<'a>,
-    stack: &mut Vec<(Node<'a>, &'static str, Slot, bool)>,
+    stack: &mut Vec<WalkFrame<'a>>,
 ) {
+    let node = frame.node;
     let kind = node.kind();
     let alt_id = (kind == "if_statement")
         .then(|| node.child_by_field_name("alternative").map(|n| n.id()))
@@ -222,9 +271,13 @@ fn push_children<'a>(
     let first = stack.len();
     for child in node.named_children(cursor) {
         let child_id = child.id();
-        let child_slot = child_slot_for(kind, slot, child_id, alt_id, case_val_id);
-        let child_uneval = in_unevaluated || preproc_cond_id == Some(child_id);
-        stack.push((child, kind, child_slot, child_uneval));
+        stack.push(WalkFrame {
+            node: child,
+            parent_kind: kind,
+            slot: child_slot_for(kind, frame.slot, child_id, alt_id, case_val_id),
+            in_opaque: frame.in_opaque || preproc_cond_id == Some(child_id),
+            vars: frame.vars,
+        });
     }
     stack[first..].reverse();
 }
@@ -250,23 +303,21 @@ fn child_slot_for(
 }
 
 fn check_if_statement(
-    file: &str,
-    source: &str,
+    ctx: &BoolContext<'_>,
     node: Node<'_>,
     slot: Slot,
-    bools_redefined: bool,
     findings: &mut Vec<Finding>,
 ) {
     if slot.allows_empty_else_removal() {
-        check_empty_else(file, source, node, findings);
+        check_empty_else(ctx.file, ctx.source, node, findings);
     }
     let is_else_if = matches!(slot, Slot::ElseBranch { .. });
-    let identical = !is_else_if && check_identical_branches(file, source, node, findings);
-    if !is_else_if && !bools_redefined {
-        check_redundant_bool_if(file, source, node, findings);
+    let identical = !is_else_if && check_identical_branches(ctx.file, ctx.source, node, findings);
+    if !is_else_if && !ctx.bools_redefined {
+        check_redundant_bool_if(ctx, node, findings);
     }
     if matches!(slot, Slot::Statement) && !identical {
-        check_redundant_else(file, node, findings);
+        check_redundant_else(ctx.file, node, findings);
     }
 }
 
@@ -438,12 +489,143 @@ fn unwrap_parens(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
-fn bool_literal(node: Node<'_>) -> Option<bool> {
-    match node.kind() {
-        "true" => Some(true),
-        "false" => Some(false),
+/// The grammar also parses `TRUE` and `FALSE` as literals, but those are ordinary macros that a
+/// header may define as anything (`-1` is common), so only the lowercase spellings count.
+pub(super) fn bool_literal(node: Node<'_>, source: &str) -> Option<bool> {
+    match node_text(node, source) {
+        "true" if node.kind() == "true" => Some(true),
+        "false" if node.kind() == "false" => Some(false),
         _ => None,
     }
+}
+
+/// Names of function-like macros defined in this file.
+pub(super) fn function_macro_names<'a>(root: Node<'_>, source: &'a str) -> HashSet<&'a str> {
+    let mut names = HashSet::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    while let Some(node) = stack.pop() {
+        if node.kind() == "preproc_function_def"
+            && let Some(name) = node.child_by_field_name("name")
+        {
+            names.insert(node_text(name, source));
+        }
+        stack.extend(node.named_children(&mut cursor));
+    }
+    names
+}
+
+/// A macro can stringify or decompose its arguments (`assert(x)`, `REQUIRE(a == b)`), so their
+/// spelling is observable. Macros from other files are recognized by an all-caps or
+/// assert-like name.
+pub(super) fn is_macro_call(node: Node<'_>, source: &str, macros: &HashSet<&str>) -> bool {
+    if node.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = node
+        .child_by_field_name("function")
+        .filter(|callee| callee.kind() == "identifier")
+    else {
+        return false;
+    };
+    let name = node_text(callee, source);
+    macros.contains(name) || is_all_caps(name) || name.to_ascii_lowercase().contains("assert")
+}
+
+fn is_all_caps(name: &str) -> bool {
+    name.contains(|c: char| c.is_ascii_uppercase())
+        && !name.contains(|c: char| c.is_ascii_lowercase())
+}
+
+/// Which names in this file stand for one value. A macro such as `#define B 1 || c` regroups
+/// the expression around it, so a comparison that uses it may not be a boolean at all.
+#[derive(Default)]
+struct OperandNames<'a> {
+    single_value: HashSet<&'a str>,
+    regrouping: HashSet<&'a str>,
+}
+
+impl<'a> OperandNames<'a> {
+    fn collect(root: Node<'_>, source: &'a str) -> Self {
+        let mut names = Self::default();
+        let mut stack = vec![root];
+        let mut cursor = root.walk();
+        while let Some(node) = stack.pop() {
+            let name = || {
+                node.child_by_field_name("name")
+                    .map(|n| node_text(n, source))
+            };
+            match node.kind() {
+                "enumerator" => names.single_value.extend(name()),
+                "preproc_def" => {
+                    let is_single = node
+                        .child_by_field_name("value")
+                        .is_some_and(|v| is_single_value_body(node_text(v, source).trim()));
+                    if is_single {
+                        names.single_value.extend(name());
+                    } else {
+                        names.regrouping.extend(name());
+                    }
+                }
+                "preproc_function_def" => names.regrouping.extend(name()),
+                _ => {}
+            }
+            stack.extend(node.named_children(&mut cursor));
+        }
+        names
+    }
+
+    /// Whether every name in `expr` stands for one value. An all-caps name this file does not
+    /// define is assumed to be a macro with an unknown body.
+    fn are_single_values(&self, expr: Node<'_>, source: &str) -> bool {
+        let mut stack = vec![expr];
+        let mut cursor = expr.walk();
+        while let Some(node) = stack.pop() {
+            let is_known = match node.kind() {
+                "identifier" => {
+                    let name = node_text(node, source);
+                    let looks_like_macro = name.len() > 1 && is_all_caps(name);
+                    !self.regrouping.contains(name)
+                        && (!looks_like_macro || self.single_value.contains(name))
+                }
+                "true" | "false" => bool_literal(node, source).is_some(),
+                _ => true,
+            };
+            if !is_known {
+                return false;
+            }
+            stack.extend(node.named_children(&mut cursor));
+        }
+        true
+    }
+}
+
+/// A number, optionally signed, or one fully parenthesized expression.
+fn is_single_value_body(body: &str) -> bool {
+    let digits = body.trim_start_matches(['+', '-']);
+    if body.len() - digits.len() <= 1
+        && digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.')
+    {
+        return true;
+    }
+    if !body.starts_with('(') || body.contains(['"', '\'', '/']) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for (at, c) in body.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return at + 1 == body.len();
+        }
+    }
+    false
 }
 
 /// In C, comparison, logical `&&`/`||`, and unary `!` always produce `0` or `1`, whereas
@@ -464,6 +646,22 @@ fn is_provable_c_bool(cond: Node<'_>, source: &str) -> bool {
     }
 }
 
+/// Beyond being a boolean shape, no operand may be a macro that regroups the expression. A
+/// `.h` file that parses as C may also be included from C++, where `a == b` can call an
+/// overloaded operator, so headers need operands that are locally proven primitive.
+fn is_rewritable_c_bool(ctx: &BoolContext<'_>, cond: Node<'_>) -> bool {
+    is_provable_c_bool(cond, ctx.source)
+        && ctx.operands.are_single_values(cond, ctx.source)
+        && (!is_header(ctx.file)
+            || ctx
+                .header_vars
+                .is_some_and(|vars| is_strictly_builtin_cpp_bool(cond, ctx.source, vars)))
+}
+
+fn is_header(file: &str) -> bool {
+    file.to_ascii_lowercase().ends_with(".h")
+}
+
 /// If `node` is `!x` where `x` is itself provably boolean, returns the unwrapped text of `x`.
 fn unwrap_provable_not(node: Node<'_>, source: &str) -> Option<String> {
     let inner = unwrap_parens(node);
@@ -480,40 +678,69 @@ fn unwrap_provable_not(node: Node<'_>, source: &str) -> Option<String> {
     is_provable_c_bool(arg, source).then(|| node_text(arg, source).trim().to_string())
 }
 
-fn return_bool(stmt: Node<'_>) -> Option<bool> {
+fn return_bool(stmt: Node<'_>, source: &str) -> Option<bool> {
     if stmt.kind() != "return_statement" {
         return None;
     }
     match non_comment_named_children(stmt, COMMENT)[..] {
-        [expr] => bool_literal(expr),
+        [expr] => bool_literal(expr, source),
         _ => None,
     }
 }
 
-fn branch_return_bool(branch: Node<'_>) -> Option<bool> {
+fn branch_return_bool(branch: Node<'_>, source: &str) -> Option<bool> {
     if branch.kind() != "compound_statement" {
-        return return_bool(branch);
+        return return_bool(branch, source);
     }
     match non_comment_named_children(branch, COMMENT)[..] {
-        [stmt] => return_bool(stmt),
+        [stmt] => return_bool(stmt, source),
         _ => None,
     }
 }
 
-fn bool_return(source: &str, cond: Node<'_>, value: bool) -> Option<String> {
+/// Tier 1 when the condition is provably `0` or `1`, Tier 2 when it only looks boolean.
+fn emit_redundant_bool(
+    ctx: &BoolContext<'_>,
+    cond: Node<'_>,
+    then_bool: bool,
+    span: Span,
+    form: &str,
+    findings: &mut Vec<Finding>,
+) {
     let inner = unwrap_parens(cond);
-    if !is_provable_c_bool(inner, source) {
-        return None;
+    let text = node_text(inner, ctx.source).trim();
+    if text.contains(['\n', '\r']) || !is_provable_c_bool(inner, ctx.source) {
+        return;
     }
-    let text = node_text(inner, source).trim();
-    if text.contains(['\n', '\r']) {
-        return None;
+    if !is_rewritable_c_bool(ctx, inner) {
+        findings.push(diagnostic(
+            "expr/redundant-bool",
+            Severity::Low,
+            ctx.file,
+            span,
+            format!(
+                "Redundant boolean {form}; simplify to a direct return if every operand is a plain value."
+            ),
+            REDUNDANT_BOOL_DIAG_RATIONALE,
+        ));
+        return;
     }
-    if value {
-        return Some(format!("return {text};"));
-    }
-    let negated = unwrap_provable_not(inner, source).unwrap_or_else(|| format!("!({text})"));
-    Some(format!("return {negated};"))
+    let value = if then_bool {
+        text.to_string()
+    } else {
+        unwrap_provable_not(inner, ctx.source).unwrap_or_else(|| format!("!({text})"))
+    };
+    let replacement = format!("return {value};");
+    let range = (span.start_byte, span.end_byte);
+    findings.push(safe_fix(
+        "expr/redundant-bool",
+        ctx.file,
+        span,
+        range,
+        replacement.clone(),
+        format!("Simplify redundant boolean {form} to `{replacement}`."),
+        REDUNDANT_BOOL_RATIONALE,
+    ));
 }
 
 /// Tier 1 Safe: drop comment-free empty `else {}` when `consequence` is a braced block in a
@@ -553,7 +780,7 @@ fn check_empty_else(file: &str, source: &str, node: Node<'_>, findings: &mut Vec
 }
 
 /// Tier 1 Safe: `if (<cond>) { return true; } else { return false; }` becomes `return <cond>;`.
-fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &mut Vec<Finding>) {
+fn check_redundant_bool_if(ctx: &BoolContext<'_>, node: Node<'_>, findings: &mut Vec<Finding>) {
     let (Some(cond), Some(cons), Some(alt_clause)) = (
         node.child_by_field_name("condition"),
         node.child_by_field_name("consequence"),
@@ -564,32 +791,28 @@ fn check_redundant_bool_if(file: &str, source: &str, node: Node<'_>, findings: &
     let [alt_stmt] = non_comment_named_children(alt_clause, COMMENT)[..] else {
         return;
     };
-    let (Some(then_bool), Some(else_bool)) =
-        (branch_return_bool(cons), branch_return_bool(alt_stmt))
-    else {
+    let (Some(then_bool), Some(else_bool)) = (
+        branch_return_bool(cons, ctx.source),
+        branch_return_bool(alt_stmt, ctx.source),
+    ) else {
         return;
     };
     if then_bool == else_bool || has_descendant_kind(node, COMMENT) || has_preproc(node) {
         return;
     }
-    let Some(replacement) = bool_return(source, cond, then_bool) else {
-        return;
-    };
-    findings.push(safe_fix(
-        "expr/redundant-bool",
-        file,
+    emit_redundant_bool(
+        ctx,
+        cond,
+        then_bool,
         Span::from_node(node),
-        (node.start_byte(), node.end_byte()),
-        replacement.clone(),
-        format!("Simplify redundant boolean if/else to `{replacement}`."),
-        REDUNDANT_BOOL_RATIONALE,
-    ));
+        "if/else",
+        findings,
+    );
 }
 
 /// Tier 1 Safe: simplify `<provable-bool> == true` / `!= false` / `== false` / `!= true`.
 fn check_bool_literal_compare(
-    file: &str,
-    source: &str,
+    ctx: &BoolContext<'_>,
     node: Node<'_>,
     parent_kind: &str,
     findings: &mut Vec<Finding>,
@@ -601,11 +824,14 @@ fn check_bool_literal_compare(
     ) else {
         return;
     };
-    let op = node_text(op_node, source);
+    let op = node_text(op_node, ctx.source);
     if !matches!(op, "==" | "!=") {
         return;
     }
-    let (lit_val, other) = match (bool_literal(left), bool_literal(right)) {
+    let (lit_val, other) = match (
+        bool_literal(left, ctx.source),
+        bool_literal(right, ctx.source),
+    ) {
         (Some(_), Some(_)) | (None, None) => return,
         (Some(val), None) => (val, right),
         (None, Some(val)) => (val, left),
@@ -618,11 +844,11 @@ fn check_bool_literal_compare(
         return;
     }
     let inner = unwrap_parens(other);
-    if bool_literal(inner).is_some() || !is_provable_c_bool(inner, source) {
+    if bool_literal(inner, ctx.source).is_some() || !is_rewritable_c_bool(ctx, inner) {
         return;
     }
     let keep_positive = (op == "==" && lit_val) || (op == "!=" && !lit_val);
-    let inner_text = node_text(inner, source).trim();
+    let inner_text = node_text(inner, ctx.source).trim();
     let safe_bare = matches!(
         parent_kind,
         "parenthesized_expression"
@@ -633,7 +859,7 @@ fn check_bool_literal_compare(
     );
     let (expr, needs_parens) = if keep_positive {
         (inner_text.to_string(), true)
-    } else if let Some(unwrapped) = unwrap_provable_not(inner, source) {
+    } else if let Some(unwrapped) = unwrap_provable_not(inner, ctx.source) {
         (unwrapped, true)
     } else {
         (format!("!({inner_text})"), false)
@@ -643,11 +869,11 @@ fn check_bool_literal_compare(
     } else {
         expr
     };
-    if would_merge_adjacent_token(source, node, &replacement) {
+    if would_merge_adjacent_token(ctx.source, node, &replacement) {
         replacement = format!("({replacement})");
     }
     findings.push(bool_literal_compare(
-        file,
+        ctx.file,
         node,
         replacement,
         BOOL_LITERAL_COMPARE_RATIONALE,
@@ -656,44 +882,37 @@ fn check_bool_literal_compare(
 
 /// Adjacent statement pairs in a `compound_statement`:
 /// `if (cond) return true; return false;` (Tier 1) and `T x = expr; return x;` (Tier 2).
-fn check_statement_pairs(
-    file: &str,
-    source: &str,
-    block: Node<'_>,
-    bools_redefined: bool,
-    findings: &mut Vec<Finding>,
-) {
+fn check_statement_pairs(ctx: &BoolContext<'_>, block: Node<'_>, findings: &mut Vec<Finding>) {
     let stmts = non_comment_named_children(block, COMMENT);
     let mut in_guard_ladder = false;
     for pair in stmts.windows(2) {
         let (first, second) = (pair[0], pair[1]);
         match first.kind() {
-            "if_statement" if !bools_redefined && !in_guard_ladder => {
-                check_redundant_bool_tail(file, source, first, second, findings);
+            "if_statement" if !ctx.bools_redefined && !in_guard_ladder => {
+                check_redundant_bool_tail(ctx, first, second, findings);
             }
             "declaration" => {
-                check_return_temp(file, source, first, second, findings);
+                check_return_temp(ctx.file, ctx.source, first, second, findings);
             }
             _ => {}
         }
         in_guard_ladder = match first.kind() {
             "declaration" => in_guard_ladder,
-            _ => is_bool_guard(first),
+            _ => is_bool_guard(first, ctx.source),
         };
     }
 }
 
-fn is_bool_guard(stmt: Node<'_>) -> bool {
+fn is_bool_guard(stmt: Node<'_>, source: &str) -> bool {
     stmt.kind() == "if_statement"
         && stmt.child_by_field_name("alternative").is_none()
         && stmt
             .child_by_field_name("consequence")
-            .is_some_and(|cons| branch_return_bool(cons).is_some())
+            .is_some_and(|cons| branch_return_bool(cons, source).is_some())
 }
 
 fn check_redundant_bool_tail(
-    file: &str,
-    source: &str,
+    ctx: &BoolContext<'_>,
     if_stmt: Node<'_>,
     ret: Node<'_>,
     findings: &mut Vec<Finding>,
@@ -707,7 +926,10 @@ fn check_redundant_bool_tail(
     ) else {
         return;
     };
-    let (Some(then_bool), Some(after_bool)) = (branch_return_bool(cons), return_bool(ret)) else {
+    let (Some(then_bool), Some(after_bool)) = (
+        branch_return_bool(cons, ctx.source),
+        return_bool(ret, ctx.source),
+    ) else {
         return;
     };
     if then_bool == after_bool
@@ -718,24 +940,21 @@ fn check_redundant_bool_tail(
     {
         return;
     }
-    let gap_is_blank = source
+    let gap_is_blank = ctx
+        .source
         .get(if_stmt.end_byte()..ret.start_byte())
         .is_some_and(|gap| gap.trim().is_empty());
     if !gap_is_blank {
         return;
     }
-    let Some(replacement) = bool_return(source, cond, then_bool) else {
-        return;
-    };
-    findings.push(safe_fix(
-        "expr/redundant-bool",
-        file,
+    emit_redundant_bool(
+        ctx,
+        cond,
+        then_bool,
         span_covering(if_stmt, ret),
-        (if_stmt.start_byte(), ret.end_byte()),
-        replacement.clone(),
-        format!("Simplify redundant boolean if/return to `{replacement}`."),
-        REDUNDANT_BOOL_RATIONALE,
-    ));
+        "if/return",
+        findings,
+    );
 }
 
 /// Tier 2 Diagnostic: `T var = expr;` immediately followed by `return var;`.
@@ -958,7 +1177,7 @@ fn check_single_use_wrapper(
     ident_counts: &HashMap<String, usize>,
     findings: &mut Vec<Finding>,
 ) {
-    if file.to_ascii_lowercase().ends_with(".h") || name == "main" {
+    if is_header(file) || name == "main" {
         return;
     }
     let Some(body) = fn_node.child_by_field_name("body") else {
@@ -1812,5 +2031,105 @@ static int hidden_var = 2;
         chain.push_str("    else {}\n}\n");
         let out = cleaned(&chain);
         assert!(!out.contains("else {}"), "trailing empty else removed");
+    }
+
+    #[test]
+    fn uppercase_bool_macros_and_macro_arguments_are_left_alone() {
+        let src = "\
+#define str(x) #x
+int lt(int a, int b) {
+    if (a < b) {
+        return TRUE;
+    }
+    return FALSE;
+}
+int eq(int a, int b) {
+    return (a < b) == TRUE;
+}
+void args(int a, int b) {
+    puts(str((a < b) == true));
+    REQUIRE((a < b) == true);
+}
+";
+        assert!(findings(src).is_empty(), "{:?}", findings(src));
+        let call = "int f(int a) { return use((a < 1) == true); }\n";
+        assert_eq!(cleaned(call), "int f(int a) { return use(a < 1); }\n");
+    }
+
+    #[test]
+    fn headers_need_locally_proven_primitive_operands() {
+        let src = "\
+static inline int same(Vec a, Vec b) { return (a == b) == true; }
+static inline int differ(Vec a, Vec b) {
+    if (a == b) { return false; }
+    return true;
+}
+";
+        let in_header = findings_at("inc/vec.h", src);
+        assert_eq!(in_header.len(), 1, "{in_header:?}");
+        assert!(in_header[0].edit.is_none(), "{in_header:?}");
+        assert_eq!(count(src, "expr/bool-literal-compare"), 1);
+        assert_eq!(count(src, "expr/redundant-bool"), 1);
+        let ints = "static inline int lt(size_t a, uint32_t b) { return (a < b) == true; }\n";
+        assert_eq!(findings_at("inc/vec.h", ints).len(), 1);
+    }
+
+    #[test]
+    fn operands_that_may_be_regrouping_macros_are_reported_not_rewritten() {
+        let src = "\
+#define B 1 || c
+#define LIMIT 10
+#define NEG (-1)
+#define PAIR (1) + (2)
+enum { ST_OK };
+int compare(int a, int c) { return a < B == true; }
+int pair(int a) { return (a < PAIR) == true; }
+int unknown(int a) { if (a < MAX_LEN) { return true; } return false; }
+int known(int a) { if (a == ST_OK || a > NEG || a < LIMIT) { return true; } return false; }
+int one_letter(int N) { return (N < 3) == true; }
+";
+        let found = findings(src);
+        let fixed: Vec<usize> = found
+            .iter()
+            .filter(|f| f.edit.is_some())
+            .map(|f| f.span.start_line)
+            .collect();
+        assert_eq!(fixed, [9, 10], "{found:?}");
+        let reported: Vec<usize> = found
+            .iter()
+            .filter(|f| f.edit.is_none())
+            .map(|f| f.span.start_line)
+            .collect();
+        assert_eq!(reported, [8], "{found:?}");
+    }
+
+    #[test]
+    fn no_rule_rewrites_code_inside_a_macro_call() {
+        let src = "\
+void f(int a, int b) {
+    assert((a < b) == true);
+    RUN({ if (a < b) { g(); } else {} });
+    RUN({ if (a < b) { return true; } return false; });
+}
+";
+        let parsed = parse_source(src, Language::C).unwrap();
+        let found = analyze_tree("src/app.c", src, &parsed.tree, Language::C, &[]);
+        assert!(found.iter().all(|f| f.edit.is_none()), "{found:?}");
+    }
+
+    #[test]
+    fn comment_line_after_a_line_continuation_is_kept() {
+        for eol in ["\n", "\r\n"] {
+            let src = "#define M(a) \\\n  a; \\\n  /* x */ \\\n// ==============\nint z;\n"
+                .replace('\n', eol);
+            assert!(findings(&src).is_empty(), "{:?}", findings(&src));
+        }
+        assert_eq!(
+            count(
+                "int y;\n// ==============\nint z;\n",
+                "comment/divider-banner"
+            ),
+            1
+        );
     }
 }

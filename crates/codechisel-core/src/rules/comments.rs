@@ -1,5 +1,5 @@
 use crate::lang::{CommentSyntax, adapter_for, node_text};
-use crate::model::{Finding, Language, Severity, Span, TextEdit, Tier};
+use crate::model::{Finding, Language, LanguageFamily, Severity, Span, TextEdit, Tier};
 use crate::rules::suppressions::is_suppression_comment;
 use crate::rules::{standalone_line_span, starts_with_any_ignore_case};
 use std::collections::{BTreeMap, BTreeSet};
@@ -194,6 +194,13 @@ pub fn check_comments(
             continue;
         }
 
+        // Removing this line would splice the next one onto the line above.
+        if language.family() == LanguageFamily::CCpp
+            && follows_line_continuation(source, node.start_byte())
+        {
+            continue;
+        }
+
         // Rule 1: Decorative AI divider banners (`// ======`, `# ------`).
         // Never remove license box borders, heading underlines, or ASCII tables.
         if is_divider_comment(trimmed) {
@@ -288,6 +295,14 @@ pub fn check_comments(
             }
         }
     }
+}
+
+/// Whether the line before the one holding `at` ends in a backslash, which joins the two.
+fn follows_line_continuation(source: &str, at: usize) -> bool {
+    let before = source.get(..at).unwrap_or_default();
+    before
+        .rfind('\n')
+        .is_some_and(|newline| before[..newline].trim_end().ends_with('\\'))
 }
 
 /// Iterative tree walk so deeply nested ASTs never overflow the call stack.

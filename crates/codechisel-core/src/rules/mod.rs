@@ -584,6 +584,13 @@ pub(crate) fn bool_literal_compare(
 /// True when replacing `node` with `replacement` would glue an adjacent identifier/keyword
 /// before `node.start_byte()` or after `node.end_byte()` onto `replacement` (for example
 /// `return(a > b) == true` -> `returna > b`, or `True == (x is None)and y` -> `x is Noneand y`).
+/// Removes the Tier 1 findings added since `start`, for code whose spelling is observable or
+/// whose meaning is unknown. Diagnostics stay.
+pub(crate) fn drop_edits_since(findings: &mut Vec<Finding>, start: usize) {
+    let added = findings.split_off(start);
+    findings.extend(added.into_iter().filter(|f| f.edit.is_none()));
+}
+
 pub(crate) fn would_merge_adjacent_token(source: &str, node: Node<'_>, replacement: &str) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
     let merges_before = source
